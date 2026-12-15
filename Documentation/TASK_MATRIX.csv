@@ -1,0 +1,21 @@
+id,gate,status,dependencies,task,acceptance,test,requirements
+W-01,M0,VERIFIED,none,Archive audit and engineering baseline,47 hashes match two columns; mirrors valid; no pre-existing file change; previous study indexed,T-ARCHIVE,R-02;R-03;R-05;R-06;R-25;R-28;R-29;R-31;R-32
+W-02,M1,VERIFIED,W-01,Runtime board contract,"Verify serial aliases, CPU topology and selected panel timings without exposing boot identifiers",T-REG,R-04
+W-03,M1,VERIFIED,W-01,Image extraction,"All five current partitions, two boot ramdisks, eight OTA outputs; classify all transferred blocks",T-EXTRACT,R-16
+W-04,M2,VERIFIED,W-01,ACK acquisition and two TCG boots,Two clean guest poweroffs after the same GKI and Binder protocol result,T-ARM,R-10;R-30;R-34
+W-05,M2,VERIFIED,W-01,Virtual storage,"Read both valid synthetic GPTs through two independent overlays, preserve base hash",T-DISK,R-21
+W-06,M4,VERIFIED,W-03,Framing subset and JVM implementation,"Five static factory fixtures and corrupt/fractional frame tests, emit DEX",T-JAVA,R-07;R-14;R-37
+W-07,M7,PARTIAL,W-02,BSP donor comparison,Audit 45 groups and 58 prior drivers; next compile K706-specific DT with no unknown required nodes,T-PROD,R-08;R-17
+W-08,M1,PARTIAL,W-03,HAL and app assessment,"Static inventory now; next map every essential IOCTL, service dependency and permission to a tested replacement",T-EXTRACT,R-20
+W-09,M2,TODO,W-04;W-05,Android-capable virtual I/O,"Guest discovers block, console and separate virtual UART; binding and debugger logs retained",T-VIRT,R-35
+W-10,M3,BLOCKED,W-09,AOSP ARM64 virtual target,"Boot completed, API and kernel read back, touch + display, isolated network and service restart logged",T-ANDROID,R-09;R-36
+W-11,M4,PARTIAL,W-01,Instruction emulation,Startup memory matches and negative controls; require UART activity with real interrupt delivery for closure,T-MCU,R-12;R-38;R-39
+W-12,M5,TODO,W-06;W-10;W-11,Bidirectional integration,"Match at least boot, heartbeat and volume with real guest and binary; timeout followed by resync",T-END,R-13;R-40;R-41
+W-13,M5,PARTIAL,W-06;W-11,DSP and tuner models,"Separate register models and Android audio; validate initialization, routing, tune and missing-device failure",T-AUDIO,R-15;R-19
+W-14,M7,PARTIAL,W-02;W-07,Production graphics,"Validate portrait timing, transform, first frame and GPU/display DMA handoff on supported fixture",T-GFX,R-18
+W-15,M5,PARTIAL,W-06,Panel and transferable cases,HTTP tests now; remaining operations require guest integration and linked proof for all supported cases,T-REG,R-22;R-23;R-24;R-42
+W-16,M6,NOT TESTED,W-09;W-11,Optional ARM64 board,"Record authorized Pi profile, KVM capability, identical fixtures and power/thermal results",T-PI,R-11
+W-17,M7,BLOCKED,W-07,UMS512 BSP build,"Obtain OEM dependencies or replacements; build boot, display, power, audio, peripherals and reverse path from pins",T-PROD,R-43;R-44;R-45
+W-18,M8,BLOCKED,W-08;W-12;W-13;W-14;W-17,Production integration,"Repeat offline image build, pass VINTF and format checks and mandatory functional cases",T-PROD,R-01;R-33;R-46
+W-19,M9,BLOCKED,W-01,Recovery feasibility,Manufacturer support and documented tested restore on authorized sacrificial equivalent; none authorized now,T-REVIEW,R-27
+W-20,M9,BLOCKED,W-18;W-19,Deployment review only,"Signed review of supported install, restore, stop criteria and independent future authorization",T-REVIEW,R-26;R-47
