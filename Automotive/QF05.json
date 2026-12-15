@@ -1,8 +1,8 @@
 {
-  "schema": 1,
+  "schema": 2,
   "name": "QF001 / K706 Android 10 QF framework protocol",
   "evidence": "E-DEX",
-  "scope": "VERIFIED statically in the named Android routines; NOT TESTED on hardware or against a running MCU UART.",
+  "scope": "Static Android framing plus unpatched application under an F0-compatible synthetic profile. No Android runtime or physical UART.",
   "port": {
     "default": "/dev/ttyS0",
     "baud": 115200,
@@ -76,5 +76,34 @@
     "retry policy across message classes",
     "volume limits",
     "RX command semantics beyond evidence"
-  ]
+  ],
+  "binary_observations": {
+    "evidence": [
+      "E-S2-UART",
+      "E-S2-ACK",
+      "E-S2-GUEST",
+      "E-S2-JAVA"
+    ],
+    "uart1": {
+      "target_baud": 115200,
+      "brr": 104,
+      "irq": 27,
+      "rdr_pc": "0x0800aac0",
+      "tdr_pc": "0x0800aacc"
+    },
+    "rx_bodies_for_test_vectors": {
+      "boot_complete": "021000",
+      "sleep": "021001",
+      "wake": "021002",
+      "volume-example": "02830c",
+      "mute-example": "028201"
+    },
+    "observed_startup_type_1_cids": [
+      "25",
+      "23",
+      "22"
+    ],
+    "ack_fixture": "For only these three observed CIDs, the legacy Android 02 CID ACK fixture suppressed their first repeat within the comparison window.",
+    "limitations": "No universal acknowledgment rule, electrical timing, heartbeat or DSP-side success inferred."
+  }
 }

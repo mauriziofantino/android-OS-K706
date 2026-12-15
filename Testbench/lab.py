@@ -96,6 +96,13 @@ def evidence():
 
 class Bench:
     def __init__(self):
+        self.mode = 'behavioral'
+        self.provider = None
+        self.tape = None
+        self.record = None
+        self.position = 0
+        self.samples = (60, 224, 224, 224, 224, 224, 224)
+        self.factor = 31
         self.audio = AudioModel()
         self.radio = RadioModel()
         self.wire = MemoryWire()
@@ -151,15 +158,102 @@ class Bench:
             raise ValueError(str(error)) from error
         return self.snapshot()
 
+    def switch(self, mode):
+        if mode not in ('behavioral', 'firmware', 'replay'):
+            raise ValueError('no such target; physical transport unavailable')
+        # Build replacement providers before dropping current state.
+        replacement = None
+        tape = None
+        record = None
+        if mode != 'behavioral':
+            from MCU.runtime import FirmwareLink, replay_trace
+            if mode == 'firmware':
+                replacement = FirmwareLink(self.samples, self.factor)
+            else:
+                record, tape = replay_trace()
+        self.mode = mode
+        self.provider = replacement
+        self.tape = tape
+        self.record = record
+        self.position = 0
+        self.wire.reset()
+        self.decoder = Decoder('tx')
+        self.audio.reset()
+        self.radio.reset()
+        self.fault = 'none'
+        self.power = 'off'
+        self.inputs = {key: False for key in self.inputs}
+        self.mcu = None
+        self.events.clear()
+        self.sequence = 0
+        self.log(mode, 'new session', None)
+
+    def run_binary(self, op, value):
+        link = self.provider
+        if op == 'adc':
+            from MCU.runtime import check_samples, FirmwareLink
+            if not isinstance(value, dict) or set(value) != {'samples', 'factor'}:
+                raise ValueError('exactly seven samples and one factor required')
+            samples = check_samples(value['samples'])
+            factor = value['factor']
+            replacement = FirmwareLink(samples, factor)
+            self.provider = replacement
+            self.samples = samples
+            self.factor = factor
+            self.events.clear()
+            self.fault = 'none'
+            self.log('firmware', 'reset with ADC fixture', list(samples))
+            return
+        if op == 'step':
+            if type(value) is not int or value not in (32000, 160000, 330000):
+                raise ValueError('unsupported step budget')
+            link.advance(value)
+        elif op in ('boot_complete', 'sleep', 'wake', 'volume', 'mute'):
+            packet = command(op, value).encode()
+            link.fault = self.fault
+            link.write(packet)
+            self.log('fixture to firmware', op, link.vm.uarts[0].input_packets[-1][1])
+            self.fault = 'none'
+            link.advance(330000)
+        else:
+            raise ValueError('not an evidenced firmware operation')
+        data = link.read(4096)
+        self.log('firmware USART1', 'out' if data else 'no TX in window', data.hex(' '))
+        if link.vm.reason or link.vm.unknown:
+            self.log('strict peripheral boundary', 'halted', link.vm.reason or link.vm.end)
+
+    def runtime_state(self):
+        if self.mode == 'behavioral':
+            return None
+        from MCU.runtime import display_trace
+        if self.mode == 'replay':
+            return display_trace(self.tape, self.position)
+        return display_trace(self.provider.vm.report())
+
     def apply(self, op, value):
         if type(op) is not str:
             raise ValueError('operation required')
+        if op == 'mode':
+            self.switch(value)
+            return
         if op == 'reset':
-            self.__init__()
-            self.log('bench', 'reset', None)
-        elif op == 'fault' and value in ('none', 'truncate', 'corrupt'):
+            self.switch(self.mode)
+            self.log(self.mode, 'reset', None)
+            return
+        if self.mode == 'replay':
+            if op != 'next':
+                raise ValueError('read-only replay: choose next or reset')
+            total = len(self.tape['uart'][0]['frames'])
+            if self.position >= total:
+                raise ValueError('end of verified recording')
+            self.position += 1
+            self.log('replay only', 'frame', self.position)
+            return
+        if op == 'fault' and value in ('none', 'truncate', 'corrupt'):
             self.fault = value
             self.log('bench', 'next TX', value)
+        elif self.mode == 'firmware':
+            self.run_binary(op, value)
         elif op in self.inputs and type(value) is bool:
             self.inputs[op] = value
             self.log('vehicle fixture', op, value)
@@ -202,10 +296,19 @@ class Bench:
             raise ValueError('unsupported action')
 
     def snapshot(self):
-        return dict(target='A / SIL component bench', fidelity='simulation; no Android or physical UART',
-                    power=self.power, inputs=dict(self.inputs), camera=self.inputs['reverse'] and self.power == 'on',
-                    audio=asdict(self.audio), radio=asdict(self.radio), next_fault=self.fault,
-                    events=list(self.events), mcu=self.mcu, evidence=self.archive)
+        labels = {
+            'behavioral': 'Simulated controls, no physical effects',
+            'firmware': 'Original QF05 application / modeled hardware / no Android',
+            'replay': 'Stored guest exchange / no execution / final peripheral state',
+        }
+        return dict(target='A / SIL component bench', mode=self.mode, fidelity=labels[self.mode],
+                    runtime=self.runtime_state(), receipt=self.record, physical=False,
+                    power=self.power if self.mode == 'behavioral' else None,
+                    inputs=dict(self.inputs) if self.mode == 'behavioral' else {},
+                    camera=self.inputs['reverse'] and self.power == 'on' if self.mode == 'behavioral' else None,
+                    audio=asdict(self.audio) if self.mode == 'behavioral' else None,
+                    radio=asdict(self.radio) if self.mode == 'behavioral' else None,
+                    next_fault=self.fault, events=list(self.events), mcu=self.mcu, evidence=self.archive)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -250,6 +353,8 @@ class Handler(BaseHTTPRequestHandler):
             result = self.server.bench.dispatch(request.get('op'), request.get('value'))
         except (ValueError, TypeError) as err:
             return self.answer(422, {'error': str(err)})
+        except (RuntimeError, zipfile.BadZipFile, KeyError) as err:
+            return self.answer(503, {'error': 'model or replay failed: ' + type(err).__name__})
         except (FileNotFoundError, ImportError):
             return self.answer(503, {'error': 'original/engine unavailable'})
         self.answer(200, result)

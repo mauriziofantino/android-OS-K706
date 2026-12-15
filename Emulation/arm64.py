@@ -1,9 +1,12 @@
 """Offline smoke boot. No disks, no firmware passthrough, no network, no debug listeners."""
 from pathlib import Path
+import argparse
 import gzip
 import hashlib
 import json
 import os
+import platform
+import shutil
 import stat
 import struct
 import subprocess
@@ -127,8 +130,39 @@ def ramdisk():
     return gzip.compress(output, mtime=0)
 
 
-def smoke():
-    qemu = LOCAL / 'qemu' / 'qemu-system-aarch64.exe'
+def guest_args(qemu, kernel, rd, kvm=False):
+    model = 'virt,gic-version=host' if kvm else 'virt,gic-version=3'
+    return [str(qemu), '-machine', model, '-accel', 'kvm' if kvm else 'tcg',
+            '-cpu', 'host' if kvm else 'max', '-smp', '2', '-m', '1024', '-display', 'none',
+            '-no-reboot', '-nodefaults', '-nic', 'none', '-serial', 'stdio', '-monitor', 'none',
+            '-kernel', str(kernel), '-initrd', str(rd), '-append',
+            'console=ttyAMA0,115200 earlycon=pl011,0x9000000 loglevel=7 rdinit=/init panic=-1']
+
+
+def check_accel(kvm):
+    if kvm:
+        if platform.system() != 'Linux' or platform.machine() != 'aarch64':
+            raise RuntimeError('ARM64 KVM needs a native ARM64 Linux host, not x86-64')
+        if not os.access('/dev/kvm', os.R_OK | os.W_OK):
+            raise RuntimeError('No accessible KVM; stop without altering permissions')
+        if os.sysconf('SC_PAGE_SIZE') != 4096:
+            raise RuntimeError('The qualified host profile requires 4 KiB pages')
+    if os.name == 'nt':
+        binary = LOCAL / 'qemu' / 'qemu-system-aarch64.exe'
+        expected = '399ac9b06da6f18c88759b8bd7cb92e25af2f10f65cea6be2e9856f361726de4'
+        if hashlib.sha256(binary.read_bytes()).hexdigest() != expected:
+            raise RuntimeError('Unexpected portable QEMU')
+    else:
+        path = shutil.which('qemu-system-aarch64')
+        if not path:
+            raise RuntimeError('Requires an existing ARM64 system QEMU')
+        binary = Path(path)
+    return binary
+
+
+def smoke(kvm=False):
+    qemu = check_accel(kvm)
+    (LOCAL / 'tmp').mkdir(parents=True, exist_ok=True)
     kernel = LOCAL / 'Image'
     raw = kernel.read_bytes()
     if hashlib.sha256(raw).hexdigest() != IMAGE_HASH:
@@ -139,15 +173,17 @@ def smoke():
         if option not in config.splitlines():
             raise ValueError(option)
     initrd = ramdisk()
+    expected = 'bdf424c9b0c5428bd2c9fd6310d5ab84780f4f3238c2771745ecb2e73d4a4123'
+    # CPython/zlib may vary the gzip OS byte. Check the decompressed CPIO
+    # independently so a differing packer is not mistaken for a new program.
+    cpio_hash = hashlib.sha256(gzip.decompress(initrd)).hexdigest()
+    if cpio_hash != '1d6cab90195a85597e99084d1cecc867ade2d2051658e3c671a1e2402649368d':
+        raise ValueError('Different diagnostic payload')
     label = time.strftime('arm64/%Y%m%dT%H%M%SZ', time.gmtime()) + '-' + str(os.getpid())
     with tempfile.TemporaryDirectory(dir=LOCAL / 'tmp') as scratch:
         rd = Path(scratch) / 'initrd'
         rd.write_bytes(initrd)
-        args = [str(qemu), '-machine', 'virt,gic-version=3', '-accel', 'tcg', '-cpu', 'max',
-                '-smp', '2', '-m', '1024', '-display', 'none', '-no-reboot', '-nodefaults',
-                '-nic', 'none', '-serial', 'stdio', '-monitor', 'none', '-kernel', str(kernel),
-                '-initrd', str(rd), '-append', 'console=ttyAMA0,115200 earlycon=pl011,0x9000000 '
-                'loglevel=7 rdinit=/init panic=-1']
+        args = guest_args(qemu, kernel, rd, kvm)
         start = time.monotonic()
         try:
             child = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -162,7 +198,13 @@ def smoke():
                 b'K706:BINDERFS-MOUNTED', b'K706:BINDER-PROTOCOL-8', b'K706:success')
     good = rc == 0 and all(s in stream for s in required) and b'Kernel panic' not in stream
     result = {
-        'test': 'T-ARM', 'target': 'A / QEMU virt ARM64', 'hardware': 'virtual PL011 + GICv3',
+        'test': 'T-PI' if kvm else 'T-ARM',
+        'target': 'B / ARM KVM' if kvm else 'A / QEMU virt ARM64',
+        'hardware': 'PL011 + host GIC' if kvm else 'virtual PL011 + GICv3',
+        'host': [platform.system(), platform.release(), platform.machine(), platform.python_version()],
+        'qemu_version': subprocess.check_output([qemu, '--version'], text=True, timeout=12).splitlines()[0],
+        'cpio_sha256': cpio_hash,
+        'identical_compressed_stream': hashlib.sha256(initrd).hexdigest() == expected,
         'guest': '6.12.38-android16-5 / custom PID 1', 'mcu': 'absent',
         'limits': 'No Android framework, disk, network, UMS512 or timing claim',
         'cmd': args, 'host_seconds': time.monotonic() - start, 'return': rc,
@@ -171,7 +213,7 @@ def smoke():
         'script_hash': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         'passed': good, 'record': label,
     }
-    with zipfile.ZipFile(LOCAL / 'Session.zip', 'a', zipfile.ZIP_DEFLATED) as archive:
+    with zipfile.ZipFile(LOCAL / 'S2.zip', 'a', zipfile.ZIP_DEFLATED) as archive:
         archive.writestr(label + '/console.log', stream)
         archive.writestr(label + '/guest.config', config)
         archive.writestr(label + '/initrd.gz', initrd)
@@ -182,4 +224,11 @@ def smoke():
 
 
 if __name__ == '__main__':
-    raise SystemExit(0 if smoke() else 1)
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--kvm', action='store_true', help='native ARM64 Linux host only')
+    parser.add_argument('--plan', action='store_true', help='show command template; no VM is opened')
+    args = parser.parse_args()
+    if args.plan:
+        print(json.dumps(guest_args('qemu-system-aarch64', 'Image', '<private scratch>/initrd', args.kvm)))
+    else:
+        raise SystemExit(0 if smoke(args.kvm) else 1)

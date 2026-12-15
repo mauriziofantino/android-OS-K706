@@ -1,61 +1,266 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>K706 NEXT · Signal bench</title>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>K706 NEXT · Serial lab</title>
 <style>
-*{box-sizing:border-box}body{margin:auto;max-width:1360px;background:#10191f;color:#e6eeef;font:15px/1.5 system-ui;padding:26px}header,.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}header{justify-content:space-between}h1{font-size:25px;letter-spacing:1px;margin:0}h2{font-size:15px;color:#bad2da;margin:0 0 14px}h3{font-size:12px;color:#87a4b5;text-transform:uppercase;letter-spacing:1.3px}small,footer{color:#93a8af}strong,.green{color:#6bedc8}main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(350px,100%),1fr));gap:16px;margin:20px 0}article{background:#19262f;border:1px solid #2f424e;border-radius:15px;padding:19px;min-width:0}button,select,input[type=number]{font:inherit;color:#dfebef;background:#223744;padding:8px 12px;border-radius:7px;border:1px solid #395564;cursor:pointer}button:hover{background:#345260}button.on{border-color:#65dabc;background:#18483f;color:#a0f5dc}input{accent-color:#6bedc8}input[type=number]{width:103px}pre,output{display:block;white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.5 ui-monospace,monospace;color:#bcdae5}pre{max-height:310px;overflow:auto}#notice{color:#ffc278;min-height:1.6em}.row{margin:8px 0}#power{font-size:21px;text-transform:uppercase}#events{min-height:160px}label{color:#b9cdd4}footer{margin:20px 0}
-</style></head><body>
-<header><div><h1>K706 <strong>NEXT</strong> / Signal bench</h1><small>Target A · SIL components · no Android session · no physical link</small></div><div class="row"><strong id="power">connecting</strong><button data-op="reset">Reset bench</button></div></header>
-<div id="notice" role="status"></div><main>
-<article><h2>01  /  Vehicle fixture</h2><div class="row" id="inputs"></div><output id="camera"></output>
-<h3>Steering controls</h3><div class="row"><button data-op="key" data-value="minus">−</button><button data-op="key" data-value="plus">+</button><button data-op="key" data-value="mute">Mute</button></div>
-<h3>Fault on next virtual transmission</h3><div class="row"><select id="fault"><option>none</option><option>corrupt</option><option>truncate</option></select><button id="arm">Apply</button></div><small>ACC drives a model policy, not the car’s power circuit.</small></article>
-<article><h2>02  /  Audio and tuner models</h2><div class="row"><label for="vol">Volume</label><input id="vol" type="range" min="0" max="40"><strong id="level"></strong><button id="mute">Mute</button></div>
-<div class="row"><select id="route"><option>media</option><option>radio</option><option>navigation</option><option>phone</option></select><button id="routeSet">Route</button></div>
-<div class="row" id="eq"></div><h3>Lab radio · kHz</h3><div class="row"><button id="tuner">Initialize</button><select id="band"><option>FM</option><option>AM</option></select><input id="khz" type="number" value="99500"><button id="setFreq">Tune</button></div><output id="audio"></output><small>No RF, audio rendering or I²C slave response.</small></article>
-<article><h2>03  /  Serial monitor</h2><small>Memory TX → streaming decoder · newest first</small><pre id="events"></pre></article>
-<article><h2>04  /  QF05 original instructions</h2><small>Independent, bounded Unicorn runs · not attached to models above.</small><div class="row"><button data-op="mcu_reset" data-value="strict">Reset / strict</button><button data-op="mcu_reset" data-value="alias">Reset / alias</button></div><pre id="cpu"></pre></article>
-<article><h2>05  /  Recorded MCU bus</h2><small>Candidate PB6/PB7 interpretation · passive, no slave</small><pre id="wire"></pre></article>
-<article><h2>06  /  Recorded ARM64 and tests</h2><button data-op="evidence">Refresh evidence</button><pre id="boot"></pre></article>
-</main><footer>UIS7862S · QF001 / K706 · development only. No production driver or recovery claim.</footer>
+:root{color-scheme:dark;--bg:#0b131c;--card:#121f2a;--edge:#293b49;--muted:#9bb0be;--ink:#edf4f7;--mint:#57e4c3;--blue:#92c4ff;--warm:#f1c37b;--mono:ui-monospace,Consolas,monospace}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:1510px;background:var(--bg);color:var(--ink);font:14px/1.48 system-ui,sans-serif;padding:24px 32px 32px}
+header,nav,.row,.spread{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header,.spread{justify-content:space-between}
+h1,h2,h3,p,pre{margin:0}h1{font-size:22px;letter-spacing:.35px;font-weight:660}h1 em{color:var(--mint);font-style:normal}h2{font-size:15px;font-weight:640}h3{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:1.35px;font-weight:620;margin:14px 0 6px}
+header small{display:block;margin-top:3px}small,.muted,footer{color:var(--muted);font-size:12px}header strong{font:12px var(--mono);color:var(--mint);border:1px solid #2c5e5a;background:#12302f;border-radius:20px;padding:7px 13px}header strong:before{content:'●';margin-right:8px}
+nav{gap:6px;margin:21px 0 0;padding-bottom:12px;border-bottom:1px solid var(--edge)}nav #reset{margin-left:auto}
+button,select,input{font:inherit;border-radius:6px;color:var(--ink);background:#1b2c39;border:1px solid #344957;padding:8px 11px;min-height:36px;max-width:100%}
+button{cursor:pointer}button:hover:not(:disabled){background:#2c4252;border-color:#80a0b1}button:disabled{opacity:.45;cursor:not-allowed}input[type=number]{font:13px var(--mono);width:80px}
+nav button{background:transparent;border:1px solid transparent;font-weight:560;padding:9px 15px}nav .active,button.on,button.primary{background:#143b38;color:#75f4d9;border-color:#307769}
+label{font-size:12px;color:var(--muted)}input[type=range]{accent-color:var(--mint);padding:0;min-height:20px;vertical-align:middle}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--mint);outline-offset:3px}
+#notice{min-height:21px;color:var(--warm);font:13px/1.5 var(--mono)}#fidelity{color:var(--muted);font-size:13px}#headline{margin:11px 0 14px}#headline span:first-child{font-weight:650;color:var(--mint)}
+.bench{display:grid;grid-template-columns:minmax(285px,.95fr) minmax(385px,1.54fr) minmax(257px,.94fr);gap:14px;align-items:start}
+.column{display:grid;gap:14px;min-width:0}section{background:var(--card);border:1px solid var(--edge);border-radius:10px;padding:17px;min-width:0}
+section .row{margin-top:10px;gap:8px}section h2 .num{font:12px var(--mono);color:var(--mint);margin-right:10px}
+pre,.mono,output{font:12.5px/1.6 var(--mono);color:#bbcfda;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word}pre{max-height:242px;overflow:auto;margin-top:6px}#bus{max-height:185px}#activity{max-height:185px}
+.statline{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-bottom:14px}
+.metric{border:1px solid var(--edge);border-radius:8px;padding:12px 15px;background:#101d27;min-width:0}.metric b{font:600 22px/1.35 var(--mono);display:block;overflow-wrap:anywhere}.metric small{display:block;margin-bottom:4px;color:var(--muted)}.metric:nth-child(2) b{color:var(--mint)}
+.history{display:grid;gap:8px;margin-top:12px}.packet{background:#0d1922;border:1px solid #273947;border-left:2px solid var(--mint);padding:9px 12px;border-radius:6px;min-width:0}.packet code,.packet small{font:12px var(--mono);color:var(--muted)}.packet code{display:block;margin-top:6px;overflow-wrap:anywhere;line-height:1.5;color:#aac1cf;letter-spacing:.25px}.packet b{font-weight:570;font-size:13px;color:var(--ink);overflow-wrap:anywhere}.packet small{color:var(--mint)}
+.tag{font:11px var(--mono);color:var(--blue);padding:3px 7px;border-radius:5px;background:#1c3145}#adcFields{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}#adcFields input{width:100%;padding:5px 7px;min-height:30px;margin-top:3px}
+#milestones{display:grid;gap:3px;margin-top:12px}#milestones div{display:flex;align-items:center;justify-content:space-between;gap:10px;font:12px/1.6 var(--mono)}#milestones span{color:#9db4c3}#milestones b{font-weight:500;color:#d2e6ef}#milestones b:before{content:'· ';color:var(--mint)}
+footer{margin-top:19px;padding-top:13px;border-top:1px solid var(--edge)}.critical{color:#ffb88c}#result{color:var(--mint)}#next{margin-top:15px}#controls input{max-width:132px}#model{margin:10px 0 0;color:#b9d5e4}#mcuWire{max-height:108px}#gpio{color:var(--warm)}
+[hidden]{display:none!important} @media(max-width:1070px){.bench{grid-template-columns:1fr 1.5fr}.bench>.column:last-child{grid-column:1/-1;grid-template-columns:repeat(2,1fr)}body{padding:20px}}@media(max-width:745px){.bench,.bench>.column:last-child{grid-template-columns:1fr}.metric b{font-size:16px}body{padding:14px}nav button{padding:7px;font-size:13px}nav #reset{margin-left:0}header strong{font-size:11px}.metric{padding:8px}.statline{gap:5px}}
+</style>
+</head>
+<body>
+<header>
+  <div><h1>K706 <em>NEXT</em> <span class="muted"> &nbsp; / &nbsp; ENGINEERING BENCH</span></h1>
+  <small>QF001 &nbsp; · &nbsp; UIS7862S / UMS512 &nbsp; · &nbsp; Target A</small></div>
+  <strong id="mode">CONNECTING</strong>
+</header>
+<nav aria-label="Execution mode">
+  <button data-mode="behavioral">Behavioral simulator</button>
+  <button data-mode="firmware">Original QF05 binary</button>
+  <button data-mode="replay">Trace replay</button>
+  <button disabled title="No hardware endpoint is registered">Physical · unavailable</button>
+  <button id="reset" data-op="reset">Reset mode</button>
+</nav>
+<div class="spread" id="headline"><div><span id="state">Local only</span> &nbsp; <span id="fidelity"></span></div><div id="notice" role="status"></div></div>
+<div class="statline">
+ <div class="metric"><small id="label1">Execution</small><b id="count">—</b></div>
+ <div class="metric"><small id="label2">Decoded frames</small><b id="frames">—</b></div>
+ <div class="metric"><small id="label3">Interrupts</small><b id="interrupts">—</b></div>
+</div>
+<main class="bench">
+ <div class="column">
+  <section id="controls">
+   <h2><span class="num">01</span><span id="controller">Inputs</span></h2>
+   <div id="sim">
+    <div class="row" id="inputs"></div>
+    <h3>Vehicle fixture</h3><output id="camera"></output>
+    <div class="row"><button data-op="key" data-value="minus">Key −</button><button data-op="key" data-value="plus">Key +</button><button data-op="key" data-value="mute">Key mute</button></div>
+   </div>
+   <div id="binary" hidden>
+    <div class="row"><button id="bootComplete" class="primary" data-op="boot_complete">Boot complete</button><button data-op="sleep">Sleep</button><button data-op="wake">Wake</button></div>
+    <div class="row"><button data-op="step" data-value="160000">Advance 160k visits</button></div>
+    <h3>Firmware input</h3>
+   </div>
+   <div id="transportControls">
+    <div class="row"><label for="vol">Volume</label><input type="number" min="0" max="40" value="12" id="vol"><button id="sendVolume">Send</button></div>
+    <div class="row"><button id="muteOn" data-op="mute" data-value="true">Mute</button><button data-op="mute" data-value="false">Unmute</button></div>
+    <h3>Next request</h3>
+    <div class="row"><select aria-label="Fault" id="fault"><option value="none">Intact</option><option value="corrupt">Corrupt XOR</option><option value="truncate">Truncate</option></select><button id="arm">Arm fault</button></div>
+    <small id="faultNote"></small>
+   </div>
+   <div id="tape" hidden><h3>Read-only guest recording</h3><output id="record"></output>
+    <div class="row"><button id="next" class="primary" data-op="next">Next frame</button></div>
+    <p class="muted">Only the frame cursor advances. Registers and counters are from the final snapshot.</p>
+   </div>
+  </section>
+  <section id="fixture">
+   <h2><span class="num">02</span>ADC fixture</h2>
+   <h3>8-bit samples / 7-bit calibration</h3>
+   <div id="adcFields"></div><div class="row"><button id="applyADC">Apply and reset</button></div>
+   <pre id="scans"></pre>
+  </section>
+  <section id="models">
+   <h2><span class="num">02</span>DSP &amp; tuner models</h2>
+   <div class="row"><select aria-label="Route" id="route"><option>media</option><option>radio</option><option>navigation</option><option>phone</option></select><button id="routeSet">Route</button></div>
+   <div id="eq"></div>
+   <div class="row"><button id="tuner" data-op="radio_init" data-value="true">Initialize</button><select id="band" aria-label="Band"><option>FM</option><option>AM</option></select><input aria-label="Frequency in kHz" id="khz" type="number" value="99500"><button id="setFreq">Tune</button></div>
+   <pre id="model"></pre><small>Logical controls only. No PCM, RF or physical DSP.</small>
+  </section>
+  <section><h2>Peripheral status</h2><pre id="gpio"></pre><pre id="bus"></pre></section>
+ </div>
+ <div class="column">
+  <section><div class="spread"><h2><span class="num">03</span>Serial monitor</h2><span class="tag" id="link">Memory wire</span></div>
+   <div class="history" id="packets"></div>
+   <div id="wireGroup"><h3>AP → MCU · consumed bytes</h3><pre id="hostWire"></pre><h3>MCU → AP · transmitted bytes</h3><pre id="mcuWire"></pre></div>
+   <h3>Activity · latest first</h3><pre id="activity"></pre>
+  </section>
+  <section><div class="spread"><h2>Unsupported accesses</h2><span class="tag" id="trapCount">—</span></div><pre id="traps"></pre></section>
+ </div>
+ <div class="column">
+  <section><div class="spread"><h2><span class="num">04</span>Execution</h2><span id="source" class="tag"></span></div><div id="milestones"></div><pre id="registers"></pre></section>
+  <section id="timerBox"><h2>Clock &amp; interrupts</h2><pre id="timers"></pre><h3>Last IRQ transitions</h3><pre id="irq"></pre></section>
+  <section id="traceBox"><h2>Peripheral accesses</h2><pre id="access"></pre></section>
+  <section id="historic"><h2>Recorded Linux diagnostic</h2><pre id="guest"></pre><button data-op="evidence">Refresh receipt</button></section>
+ </div>
+</main>
+<footer class="spread"><span>No physical connector · No guest network · No Android framework session</span><span id="result">Local REST v1</span></footer>
 <script>
-const el=id=>document.getElementById(id), pretty=v=>JSON.stringify(v,null,2);
-let current;
-async function update(op,value){
- try {
-  const reply=await fetch(op?'/v1/action':'/v1/state',op?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op,value})}:{});
-  let s=await reply.json();
-  el('notice').textContent=reply.ok?'':s.error;
-  if(!reply.ok) s=await (await fetch('/v1/state')).json();
-  current=s; el('power').textContent=s.power;
-  el('inputs').replaceChildren();
-  for(const [key,value] of Object.entries(s.inputs)){
-   const b=document.createElement('button'); b.textContent=key.toUpperCase(); b.className=value?'on':'';
-   b.onclick=()=>update(key,!value); el('inputs').appendChild(b);
+const el = id => document.getElementById(id);
+const display = (id, value) => { el(id).textContent = value; };
+const count = n => Number(n).toLocaleString('en-US');
+const octets = hex => (hex.match(/../g) || []).join(' ').toUpperCase();
+const modeLabels = {behavioral:'BEHAVIORAL SIMULATOR', firmware:'ORIGINAL QF05 BINARY', replay:'RECORDED TRACE REPLAY'};
+let current, busy = false;
+function element(tag, value) {
+  const node = document.createElement(tag);
+  node.textContent = value;
+  return node;
+}
+function card(heading, detail, bytes) {
+  const node = element('div','');
+  node.className = 'packet';
+  const row = element('div','');
+  row.className = 'spread';
+  row.append(element('b',heading), element('small',detail));
+  node.append(row,element('code',bytes));
+  el('packets').append(node);
+}
+function render(s) {
+  const sim = s.mode === 'behavioral';
+  const replay = s.mode === 'replay';
+  const r = s.runtime;
+  current = s;
+  document.body.dataset.mode = s.mode;
+  document.querySelectorAll('[data-mode]').forEach(b => {
+    b.classList.toggle('active',b.dataset.mode === s.mode);
+    b.setAttribute('aria-pressed',String(b.dataset.mode === s.mode));
+  });
+  for (const id of ['sim','models','historic']) el(id).hidden = !sim;
+  for (const id of ['timerBox','traceBox','wireGroup']) el(id).hidden = sim;
+  el('fixture').hidden = sim || replay;
+  el('transportControls').hidden = replay;
+  el('binary').hidden = s.mode !== 'firmware';
+  el('tape').hidden = !replay;
+  display('mode', modeLabels[s.mode]);
+  display('fidelity', s.fidelity);
+  display('state', sim ? 'Fixture' : replay ? 'Read only' : r.stop === 'budget' ? 'Paused' : 'Halted');
+  display('controller',sim ? 'Vehicle controls' : replay ? 'Playback' : 'Send a request');
+  display('faultNote','Next TX: '+s.next_fault);
+  el('fault').value = s.next_fault;
+  el('packets').replaceChildren();
+  el('milestones').replaceChildren();
+  display('activity', s.events.slice(0,8).map(e=>`${e.seq}  ${e.source} / ${e.kind}\n${JSON.stringify(e.value)}`).join('\n') || 'Ready.');
+  if (sim) {
+    display('label1','Modeled power'); display('count',s.power.toUpperCase());
+    display('label2','Modeled volume'); display('frames',String(s.audio.volume));
+    display('label3','Reverse request'); display('interrupts',s.camera?'ACTIVE':'INACTIVE');
+    el('inputs').replaceChildren();
+    for (const [name,value] of Object.entries(s.inputs)) {
+      const button = element('button',name.toUpperCase());
+      button.id = 'vehicle-'+name;
+      button.classList.toggle('on',value);
+      button.onclick = ()=>update(name,!value);
+      el('inputs').append(button);
+    }
+    display('camera', s.camera ? 'Video requested, no image' : 'No reverse request');
+    el('route').value = s.audio.route;
+    el('vol').value = s.audio.volume;
+    document.querySelectorAll('#eq input').forEach((item,index)=>{item.value=s.audio.eq[index];});
+    display('model',`${s.audio.mute?'Muted':'Unmuted'} · ${s.audio.route}\n${s.radio.ready?s.radio.band+' '+s.radio.khz+' kHz':'Tuner offline'}`);
+    display('gpio','DSP and tuner: behavioral only'); display('bus','No MCU bus attached.');
+    display('link','Memory wire'); display('source','SIM');
+    display('registers','No binary is running in this mode.');
+    display('trapCount','N/A'); display('traps','Switch to original binary for live peripheral traps.');
+    display('guest',(s.evidence.markers || ['No prior kernel receipt']).join('\n'));
+    for (const e of s.events.filter(e=>e.source==='memory TX').slice(0,6)) card(e.kind,'MODEL TX',e.value);
+    if (!el('packets').childElementCount) card('No modeled requests','SIMULATOR','Turn ACC on to generate a local frame.');
+  } else {
+    display('label1',replay?'Recorded visits':'Instruction visits'); display('count',count(r.visits));
+    display('label2',replay?'Replay cursor':'Firmware frames'); display('frames',replay?`${r.frame_cursor} / ${r.total_frames}`:String(r.total_frames));
+    display('label3','TIM3 / USART1 interrupts'); display('interrupts',`${r.irq[16] || 0} / ${r.irq[27] || 0}`);
+    display('link',`USART1 · BRR ${r.divider}`);
+    display('source',replay?'REPLAY':'UNICORN');
+    display('record',s.receipt || '');
+    el('next').disabled = r.frame_cursor >= r.total_frames;
+    [...r.adc.samples,r.adc.factor].forEach((value,index)=>{el('adc'+index).value = value;});
+    display('scans',`${count(r.adc.batches)} DMA scans\n[${r.adc.data.join(', ')}]`);
+    display('gpio',`DSP: ${r.dsp}\nTuner: ${r.tuner}`);
+    display('bus',r.i2c.map(item=>`PB6/7 · ${item.byte} · ninth bit ${item.ninth}\n${item.type}`).join('\n') || 'No decoded two-wire event.');
+    for (const frame of r.frames.slice(-8)) card(frame.meaning, count(frame.tick)+' visits',octets(frame.wire));
+    if (!r.frames.length) card('No frames in this window', replay?'REPLAY':'USART1', replay ? 'Select Next frame to inspect the exchange.' : 'Send boot complete to exercise the firmware.');
+    display('hostWire',octets(r.uart_rx)||'—');
+    display('mcuWire',octets(r.uart_tx)||'—');
+    for (const [label,step] of Object.entries(r.checkpoints)) {
+      const row = element('div','');
+      row.append(element('b',label),element('span',count(step)));
+      el('milestones').append(row);
+    }
+    display('registers',`PC ${r.registers.PC} · SP ${r.registers.SP}\nPRIMASK ${r.registers.PRIMASK} · ${r.snapshots}`);
+    const timer = r.timers.TIM3;
+    display('timers',`PSC ${timer.psc} · ARR ${timer.arr} · updates ${timer.ticks}\nNVIC enabled ${r.enabled} · active ${r.active ?? '—'}\n${count(r.mmio)} peripheral accesses`);
+    display('irq',r.irq_events.slice(-4).map(evt=>`${count(evt[0])}  ${evt[1]}  IRQ${evt[2]}  ${evt[3]}`).join('\n'));
+    display('access',r.events.slice(-9).reverse().map(evt=>`${evt[2]} ${evt[3]}  ${evt[5] ?? '—'}  ${evt[6]}`).join('\n'));
+    display('trapCount',String(r.unsupported.length));
+    display('traps',r.reason || r.unsupported.map(row=>row.join(' ')).join('\n') || 'None in this bounded run. Unknown access stops execution.');
   }
-  el('camera').textContent='Reverse request: '+(s.camera?'active':'inactive');
-  el('vol').value=s.audio.volume; el('level').textContent=s.audio.volume;
-  el('mute').className=s.audio.mute?'on':''; el('route').value=s.audio.route; el('fault').value=s.next_fault;
-  document.querySelectorAll('#eq input').forEach((x,i)=>x.value=s.audio.eq[i]);
-  el('audio').textContent=s.radio.ready?s.radio.band+' '+s.radio.khz+' kHz':'Tuner idle';
-  el('events').textContent=s.events.map(e=>`${e.seq}  ${e.source} / ${e.kind}\n${JSON.stringify(e.value)}`).join('\n\n')||'No frames yet.';
-  el('cpu').textContent=pretty(s.mcu)||'';
-  if(!s.mcu) el('cpu').textContent='Choose a reset profile to execute.';
-  el('wire').textContent=pretty(s.evidence.passive||'No recording yet');
-  el('boot').textContent=pretty({kernel:s.evidence.kernel,markers:s.evidence.markers,tests:s.evidence.tests});
- }catch(e){el('notice').textContent='Local backend unavailable: '+e.message;}
+  document.body.dataset.rendered = String(1+Number(document.body.dataset.rendered || '0'));
 }
-document.querySelectorAll('[data-op]').forEach(b=>b.onclick=()=>update(b.dataset.op,b.dataset.value));
-for(const name of ['Low','Mid','High']){
- const l=document.createElement('label'); l.textContent=name; const i=document.createElement('input');
- i.type='range'; i.min=-12; i.max=12; i.style.width='78px'; l.appendChild(i); el('eq').appendChild(l);
- i.onchange=()=>update('eq',Array.from(document.querySelectorAll('#eq input'),x=>+x.value));
+async function update(op,value) {
+  if (busy) return;
+  busy = true;
+  document.body.dataset.busy = 'true';
+  display('notice',op ? 'Running…' : 'Opening local bench…');
+  try {
+    const req = op ? {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op,value})} : {};
+    const response = await fetch(op?'/v1/action':'/v1/state',req);
+    let state = await response.json();
+    if (!response.ok) {
+      display('notice',state.error);
+      state = await (await fetch('/v1/state')).json();
+    } else {
+      display('notice','');
+    }
+    render(state);
+  } catch (err) {
+    display('notice','Local request failed: '+err.message);
+  } finally {
+    busy = false;
+    document.body.dataset.busy = 'false';
+  }
 }
-el('arm').onclick=()=>update('fault',el('fault').value);
-el('vol').onchange=()=>update('volume',+el('vol').value);
-el('mute').onclick=()=>update('mute',!current.audio.mute);
-el('routeSet').onclick=()=>update('route',el('route').value);
-el('tuner').onclick=()=>update('radio_init',true);
-el('band').onchange=()=>el('khz').value=el('band').value==='FM'?99500:999;
-el('setFreq').onclick=()=>update(el('band').value,+el('khz').value);
+for (const name of ['Low','Mid','High']) {
+  const label = element('label',name+' ');
+  label.className = 'row';
+  const input = document.createElement('input');
+  input.type = 'range'; input.min = -12; input.max = 12;
+  input.onchange = ()=>update('eq',Array.from(document.querySelectorAll('#eq input'),x=>+x.value));
+  label.append(input);
+  el('eq').append(label);
+}
+['CH1','CH4','CH5','CH6','CH7','CH8','CH9','CAL'].forEach((label,index)=>{
+  const field = element('label',label);
+  const input = document.createElement('input');
+  input.type = 'number'; input.min = 0; input.max = index === 7 ? 127 : 255; input.id = 'adc'+index;
+  field.append(input); el('adcFields').append(field);
+});
+el('applyADC').onclick = ()=>update('adc',{samples:Array.from({length:7},(_,i)=>+el('adc'+i).value),factor:+el('adc7').value});
+document.querySelectorAll('[data-mode]').forEach(b=>{b.onclick=()=>update('mode',b.dataset.mode);});
+document.querySelectorAll('[data-op]').forEach(b=>{
+  b.onclick = ()=>{
+    let value = b.dataset.value;
+    if (value === 'true' || value === 'false' || b.dataset.op === 'step') value=JSON.parse(value);
+    return update(b.dataset.op,value);
+  };
+});
+el('arm').onclick = ()=>update('fault',el('fault').value);
+el('sendVolume').onclick = ()=>update('volume',+el('vol').value);
+el('routeSet').onclick = ()=>update('route',el('route').value);
+el('band').onchange = ()=>{el('khz').value=el('band').value==='FM'?99500:999;};
+el('setFreq').onclick = ()=>update(el('band').value,+el('khz').value);
 update();
-</script></body></html>
+</script>
+</body></html>

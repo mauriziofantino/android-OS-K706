@@ -45,3 +45,8 @@
 **/*secret*
 **/*calibrat*
 **/*identifier*
+
+# Session 2: narrowly scoped, authored ARM64 sources and additive board patch only.
+!/BSP/k706_board.c
+!/BSP/ums512-k706.patch
+!/Emulation/serial_init.c
