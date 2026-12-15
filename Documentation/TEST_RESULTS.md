@@ -1,5 +1,18 @@
 # Execution receipts · K706 NEXT
 
+## Session 3 · 2026-12-15 UTC
+
+Base `929fe1a`. Private receipts are in `Local/S3.zip` (`stock/…`) and `Local/S2.zip` (`test/…`) and are indexed as `E-S3-*`. Target: QEMU 11.1.94 `virt` with TCG, a generic ARMv8.2 Cortex-A55 and GICv3, **not** a UMS512 model. Kernel: original 4.14.133 Image, unmodified. MCU: not connected in STOCK yet.
+
+|Test|Result|Scope and exclusions|
+|---|---|---|
+|T-STOCK-NEG|PASS (negative control)|`no-monitor`: Oops at `__arm_smccc_smc` from `sprd_sip_svc_init+0x48`, then panic and sysdump fault; 0 SMC served. Expected without EL3 firmware.|
+|T-STOCK-A|PASS to STOCK S2, then BLOCKED|`vsm`: PSCI 1.0 and SiP `SMC_UNK` logged; `init: init first stage started!`; first-stage mount times out on `metadata, super` (missing-peripheral-model). Authored monitor and derived DT.|
+|T-STOCK-SMP|PASS|4 CPUs booted through PSCI `CPU_ON` and init reached; real-time TCG with a single host thread.|
+|T-STOCK-DET|PASS|Two `-icount shift=0,sleep=off` runs: identical inputs, identical 331-record log including timestamps, identical SMC trace and byte-identical 1 MiB printk ring.|
+|T-REG|PASS|60 tests, 0 failures, 0 errors, 0 skips (`test/1797338786783363200/`); 50 previous and 10 new.|
+|T-PUBLIC|PASS|22 standard-library tests with `-I -S`; a subset of T-REG, not an additional count.|
+
 ## Session 2 · 2026-12-15 UTC
 
 Source implementation `6f15c49fa74129f0157629fa13398c6d49e0ecb7`. Execution records are indexed under `E-S2-*` in the [evidence register](EVIDENCE_REGISTER.csv). The private Session 2 archive is not a Git dependency of the public tests. The following summarizes measured results, not a product release.

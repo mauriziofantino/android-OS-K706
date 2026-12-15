@@ -54,6 +54,13 @@
 !/BSP/ums512-k706.patch
 !/Emulation/serial_init.c
 
+# Session 3: authored EL3 monitor and the K706 QEMU device sources / patch series.
+# Toolchains, QEMU source trees and binaries stay under Local/ and are never committed.
+!/Emulation/k706_vsm.S
+!/Emulation/QEMU/**/*.c
+!/Emulation/QEMU/**/*.patch
+!/Emulation/QEMU/**/meson.build
+
 # Never include local execution evidence or acquired assets.
 **/*.img
 **/*.bin

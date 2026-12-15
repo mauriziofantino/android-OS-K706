@@ -6,7 +6,7 @@
 
 Il progetto punta a eseguire Android 16 sulla **scheda originale**, con un kernel Linux moderno e mantenendo il microcontrollore QF05 di fabbrica. Il banco virtuale permette di verificare i componenti prima di qualsiasi prova hardware. Non è il prodotto finale.
 
-> **Stato: prototipo di laboratorio. Non è una ROM installabile.** Linux 6.12 si è avviato in QEMU. Il firmware QF05 non modificato ha risposto al guest Linux e, in una prova separata, al client Java. Android 16 non si è ancora avviato. La compatibilità fisica con la K706 non è stata verificata.
+> **Stato: prototipo di laboratorio. Non è una ROM installabile.** Linux 6.12 si è avviato in QEMU. Il firmware QF05 non modificato ha risposto al guest Linux e, in una prova separata, al client Java. Il kernel originale 4.14.133, **non modificato**, arriva ad avviare l’`init` originale di Android 10 (first stage) su QEMU, con un monitor EL3 scritto per il banco; si ferma perché manca ancora il modello dello storage eMMC. Android 16 non si è ancora avviato. La compatibilità fisica con la K706 non è stata verificata.
 
 ## Prova subito, senza autoradio
 
@@ -35,7 +35,8 @@ Il risultato atteso è `boot_complete`. Il comando analizza byte in memoria: non
 
 | Ambiente | Risultato misurato | Limite |
 |---|---|---|
-| Clone senza dati riservati | 17 test su protocollo, modelli, controlli del BSP e profilo di lancio | È un sottoinsieme dei 50 test di laboratorio, non una suite aggiuntiva |
+| Clone senza dati riservati | 22 test su protocollo, modelli, controlli del BSP, profilo di lancio e strumenti kernel (kallsyms, ring printk, DTB, contratto EL3) | È un sottoinsieme dei 60 test di laboratorio, non una suite aggiuntiva |
+| Kernel originale 4.14.133 (STOCK) su QEMU | Binario non modificato fino al first-stage init di Android 10; PSCI e 4 CPU tramite monitor EL3 del banco; esecuzione deterministica con `-icount` | Non è UMS512: Device Tree derivato e monitor non originale; mancano eMMC (`metadata`, `super`) e UART SPRD |
 | Linux ARM64 su QEMU TCG | GKI 6.12.38, PID 1 diagnostico, BinderFS e protocollo Binder 8 | Non è Android init, né un kernel di produzione |
 | Applicazione originale QF05 in Unicorn | Avvio senza patch, ADC/DMA, timer e interrupt USART1 | Periferiche modellate, silicio esatto non identificato |
 | Collegamento Linux ↔ QF05 | 18 byte letti, 71 trasmessi e 5 risposte valide per avvio e volume | Nessuna prova elettrica o acustica |

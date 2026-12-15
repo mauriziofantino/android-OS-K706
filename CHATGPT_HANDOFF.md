@@ -2,7 +2,16 @@
 
 [Guida pubblica](README.md) · [Roadmap](ROADMAP.md) · [Logbook](LOGBOOK.md) · [Stato](PROJECT_STATUS.md) · [Esiti](Documentation/TEST_RESULTS.md)
 
-## Punto di ripresa · sessione 2
+## Punto di ripresa · sessione 3
+
+Priorità corrente: **baseline STOCK** (milestone MS, checkpoint S0–S13 in [MILESTONES](Documentation/MILESTONES.md)). Mantenere separate le quattro configurazioni STOCK, ANDROID_UPGRADE, KERNEL_UPGRADE e NEXT.
+
+- **W-25, S0–S2 verificati:** `Emulation/stock.py` esegue il kernel 4.14.133 originale e il ramdisk originale, letti da `Local/Firmware.zip` e mai modificati. Usa QEMU `virt,secure=on`, il monitor EL3 del banco `Emulation/k706_vsm.S` e un DTB derivato. Distinguere sempre il binario originale dal monitor scritto per il banco (non è il `sml` UNISOC) e dal DT derivato (albero `virt` più nodo PSCI e `/chosen`, non il DT UMS512).
+- **Causa del vecchio blocco:** `sprd_sip_svc_init` esegue la SMC SiP `0x82000100`; senza EL3 diventa istruzione non definita e porta a panic e deadlock. Il profilo `no-monitor` conserva questo controllo negativo.
+- **Ostacolo attuale (S3/S4):** il first-stage init originale attende `metadata` e `super` sotto `soc/soc:ap-apb/71400000.sdio`. Il kernel originale ha solo `MMC_SPRD_SDHCR11` e USB EHCI/OHCI di piattaforma; niente virtio-blk né PCI. Serve il modello SDHC r11p1 + eMMC in un QEMU personalizzato (W-26/W-27, toolchain autorizzata in `Local/`).
+- **Lettura del log:** il kernel non ha driver PL011, quindi il log si legge dalla RAM tramite `Kernel/kallsyms.py`. Il record UNISOC ha un’intestazione di 20 byte. Con `--icount` l’esecuzione è deterministica.
+
+### Sessione 2 (ancora valido)
 
 Partire da `main`, non dalle ipotesi della prima sessione. Il codice di riferimento della seconda sessione è `6f15c49`. Il profilo pubblico e questa documentazione sono successivi. La cronologia della prima sessione è conservata in Git a `acd1997`; le prove originali restano negli archivi privati del laboratorio.
 
@@ -21,7 +30,7 @@ python -B Tests/run.py --public
 python -B Testbench/lab.py
 ```
 
-Il simulatore è accessibile su `http://127.0.0.1:8706/`. Il pulsante fisico non ha un backend. Le altre modalità richiedono dati locali. Il profilo pubblico copre 17 dei 50 casi: non sommare i conteggi.
+Il simulatore è accessibile su `http://127.0.0.1:8706/`. Il pulsante fisico non ha un backend. Le altre modalità richiedono dati locali. Il profilo pubblico copre 22 dei 60 casi: non sommare i conteggi.
 
 ## Laboratorio già predisposto · Windows x64
 
@@ -56,7 +65,12 @@ py -3.11 -B -m Emulation.bridge
 py -3.11 -B Scripts/android.py --firmware
 py -3.11 -B -m Tests.browser
 py -3.11 -B Tests/run.py
+py -3.11 -B Emulation/stock.py --profile vsm --icount --seconds 20
+py -3.11 -B Emulation/stock.py --profile no-monitor --seconds 10
+py -3.11 -B Emulation/stock.py --determinism
 ```
+
+Le esecuzioni STOCK aggiungono ricevute a `Local/S3.zip` (`stock/<profilo>-<ns>/`). Servono il QEMU portabile in `Local/qemu/` e Clang/LLD di Visual Studio (variabile `K706_LLVM` se in un altro percorso) per assemblare il monitor EL3.
 
 Le prove MCU accedono alla copia di riferimento locale tramite hash. Il guest diagnostico usa soltanto un collegamento di loopback per la seconda seriale. Il test nel browser richiede Edge e una registrazione valida del ponte. Il comando `py -3.11 -B Scripts/android.py --preflight` è separato: restituisce codice 2 quando mancano gli input Cuttlefish e non avvia Android.
 

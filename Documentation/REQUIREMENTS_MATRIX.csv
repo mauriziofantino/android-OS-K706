@@ -54,3 +54,11 @@ R-52,M7,VERIFIED,W-07,Cross-compile K706 read-only hardware preflight for ARM64 
 R-53,M4,PARTIAL,W-22,"Characterize startup acknowledgments, retries, periodic traffic and missing-peripheral behavior without invented replies",MCU/runtime.py,E-S2-ACK,T-BUS
 R-54,M3,BLOCKED,W-23,Establish a matching official API 36 ARM64 artifact pair before a full source build,Scripts/android.py,E-S2-CF,T-CF-INPUT
 R-55,M7,PARTIAL,W-24,"Build the K706 DTS and verify configuration resolution, driver symbol closure and schema on an isolated pinned source tree",BSP/ums512-k706.patch,E-S2-AUDIT,T-PROD
+R-56,MS,PARTIAL,W-25,Execute the original unmodified Linux 4.14.133 Image and original ramdisk as the STOCK reference and track checkpoints S0-S13 separately,Emulation/stock.py; Documentation/MILESTONES.md,E-S3-INIT,T-STOCK-A
+R-57,MS,VERIFIED,W-25,"Keep the authored EL3 monitor and derived DT distinct from original binaries; log every SMC and answer unmodelled services with SMC_UNK, never a fabricated success",Emulation/k706_vsm.S,E-S3-VSM,T-STOCK-A; StockToolTests.test_vsm_contract
+R-58,MS,VERIFIED,W-25,Preserve the no-EL3 negative control showing the UNDEFINED UNISOC SiP SMC,Emulation/stock.py --profile no-monitor,E-S3-UNDEF,T-STOCK-NEG
+R-59,MS,VERIFIED,W-25,Original-kernel runs are deterministic for regression: identical inputs give identical guest log and SMC trace,Emulation/stock.py --determinism,E-S3-DET,T-STOCK-DET
+R-60,MS,TODO,W-27,"Model the UNISOC SDHC r11p1 controller and eMMC with original GPT geometry, working-copy partitions and synthetic userdata; reach STOCK S3-S5 through the original driver",PM-014; DRV-024,,T-STOCK-EMMC
+R-61,MS,TODO,W-28,Model the SPRD UART for the original console and the MCU channel; connect ttyS0 to the original QF05 firmware without synthetic replies,PM-017; PM-036; DRV-018,,T-STOCK-UART
+R-62,MS,TODO,W-29,"Maintain STOCK, ANDROID_UPGRADE, KERNEL_UPGRADE and NEXT with isolated overlays, a panel selector and classified differential results",User refinement 2026-12-15,,T-DIFF
+R-63,MS,TODO,W-26,"Build a customized QEMU reproducibly: pinned source, versioned patch series, project-local toolchain, binary separate from the standard QEMU",Emulation/QEMU,,T-QEMU-BUILD

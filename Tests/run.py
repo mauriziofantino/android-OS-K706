@@ -18,6 +18,12 @@ from Automotive.qf import Frame, Decoder, MemoryWire, SPEC, command, describe
 from Testbench.lab import Bench, server
 from BSP.contract import contract
 from verify import RAW, LOCAL, digest, layout
+import re
+import struct
+import tempfile
+from Kernel import fdt
+from Kernel.kallsyms import Kallsyms, printk_records
+from Emulation.stock import classify
 
 
 class ProtocolTests(unittest.TestCase):
@@ -548,11 +554,207 @@ class ProfileGateTests(unittest.TestCase):
                 preflight(folder)
 
 
+def kallsyms_blob(symbols, alignment, width):
+    """Synthetic scripts/kallsyms.c layout: offsets, base, count, names, markers, tokens, index."""
+    tokens = [b'init_' if value == 1 else bytes([value]) if 0x21 <= value <= 0x7e else b'tok%02x' % value
+              for value in range(256)]
+    blob = bytearray(b'\x5a' * 300 + b'0\x001\x002\x003\x004\x005\x006\x007\x008\x009\x00' + b'\x5a' * 77)
+
+    def pad():
+        while len(blob) % alignment:
+            blob.append(0)
+
+    pad()
+    for value, _, _ in symbols:
+        blob.extend(struct.pack('<I', value))
+    pad()
+    blob.extend(struct.pack('<Q', 0))              # base left to boot-time RELA relocation
+    pad()
+    blob.extend(struct.pack('<Q' if width == 8 else '<I', len(symbols)))
+    pad()
+    names_at, starts = len(blob), []
+    for _, kind, name in symbols:
+        starts.append(len(blob) - names_at)
+        encoded = (kind + name).encode().replace(b'init_', b'\x01')
+        blob.extend(bytes([len(encoded)]) + encoded)
+    pad()
+    for index in range(0, len(symbols), 256):
+        blob.extend(struct.pack('<Q' if width == 8 else '<I', starts[index]))
+    pad()
+    table_at, offsets = len(blob), []
+    for token in tokens:
+        offsets.append(len(blob) - table_at)
+        blob.extend(token + b'\x00')
+    pad()
+    blob.extend(struct.pack('<256H', *offsets))
+    return bytes(blob)
+
+
+class StockToolTests(unittest.TestCase):
+    """Session 3, standard library only: kernel introspection, DT editing, EL3 contract, classification."""
+
+    def test_kallsyms_synthetic_layouts(self):
+        symbols = [(i * 0x40, 'tT'[i % 2], ('init_call%03d' if i % 3 == 0 else 'helper%03d') % i)
+                   for i in range(600)]
+        symbols[301] = (301 * 0x40, 'T', 'sprd_sip_svc_init')
+        for alignment, width in ((256, 8), (8, 4), (8, 8)):
+            table = Kallsyms.from_image(kallsyms_blob(symbols, alignment, width))
+            self.assertEqual((alignment, width, 600),
+                             (table.layout.alignment, table.layout.marker_width, table.layout.count))
+            self.assertTrue(table.relative)
+            self.assertEqual(301 * 0x40, table.lookup('sprd_sip_svc_init'))
+            self.assertEqual('sprd_sip_svc_init+0x8', table.symbolize(301 * 0x40 + 8))
+            self.assertEqual('init_call003', table.entries[3][2])
+        with self.assertRaises(ValueError):
+            Kallsyms.from_image(b'0\x001\x002\x003\x004\x005\x006\x007\x008\x009\x00' * 4)
+
+    def test_printk_vendor_header_and_wrap(self):
+        ring = bytearray(256)
+
+        def put(at, stamp, message):
+            body = message.encode()
+            length = (20 + len(body) + 3) & ~3
+            ring[at:at + 20] = struct.pack('<QHHHBB', stamp, length, len(body), 0, 0, 6 << 5) + bytes(4)
+            ring[at + 20:at + 20 + len(body)] = body
+            return at + length
+
+        put(160, 1_000_000, 'tail record before wrap')
+        cursor = put(0, 2_500_000_000, 'Booting Linux on physical CPU 0x0')
+        cursor = put(cursor, 2_600_000_000, 'init: init first stage started!')
+        records = printk_records(bytes(ring), 160, cursor)
+        self.assertEqual(['tail record before wrap', 'Booting Linux on physical CPU 0x0',
+                          'init: init first stage started!'], [r.text for r in records])
+        self.assertEqual(bytes(4), records[0].extra)
+        self.assertEqual('[    2.500000] <6> Booting Linux on physical CPU 0x0', records[1].line())
+        with self.assertRaises(ValueError):
+            printk_records(bytes(ring), 160, cursor, header=16)
+
+    def test_fdt_round_trip_and_edits(self):
+        root = fdt.Node('', [('#address-cells', fdt.encode(2)),
+                             ('compatible', fdt.encode(['sprd,ums512-1h10', 'sprd,ums512']))])
+        cpu = root.child('cpus', create=True).child('cpu@0', create=True)
+        cpu.set('enable-method', 'psci')
+        cpu.set('reg', [0, 0])
+        tree = fdt.Tree(root, [(0x80000000, 0x1000)])
+        parsed = fdt.Tree.parse(tree.serialize())
+        self.assertEqual([(p, n.props) for p, n in tree.root.walk()], [(p, n.props) for p, n in parsed.root.walk()])
+        self.assertEqual([(0x80000000, 0x1000)], parsed.reservations)
+        self.assertEqual(['sprd,ums512-1h10', 'sprd,ums512'], parsed.root.strings('compatible'))
+        self.assertIs(parsed.find('/cpus/cpu'), parsed.find('/cpus/cpu@0'))
+        parsed.find('/psci', create=True).set('method', 'smc')
+        again = fdt.Tree.parse(parsed.serialize())
+        self.assertEqual('smc', again.find('/psci').text('method'))
+        self.assertEqual([0, 0], again.find('/cpus/cpu@0').cells('reg'))
+        self.assertTrue(again.find('/cpus/cpu@0').delete('enable-method'))
+        with self.assertRaises(ValueError):
+            fdt.Tree.parse(bytes(64))
+
+    def test_vsm_contract(self):
+        source = (DEV / 'Emulation/k706_vsm.S').read_text(encoding='utf-8')
+        self.assertIn('.ascii  "K706VSM1"', source)
+        self.assertRegex(source, r'\.equ\s+SMC_UNK,\s*-1')
+        self.assertRegex(source, r'\.balign 2048\s*\nvectors:')
+        dispatch = source[source.index('\ndispatch:'):source.index('\npsci_version:')]
+        self.assertRegex(dispatch, r'mov\s+x0,\s*#SMC_UNK')
+        self.assertNotRegex(dispatch.lower(), r'=0x82|=0xc2|=0xb|=0xf')     # no SiP/OEM/TOS IDs answered
+        table = source[source.index('psci_supported:'):source.index('banner:')]
+        ids = [int(v, 16) for v in re.findall(r'0x[0-9a-f]+', table)]
+        self.assertEqual({0x84000000, 0x8400000A, 0x84000006, 0x84000008, 0x84000009, 0xC4000003,
+                          0x84000003, 0x84000002, 0xC4000004, 0x84000004}, set(ids))
+        self.assertEqual('0', table.split(',')[-1].split()[0])
+
+    def test_stage_classifier(self):
+        undefined = classify(['[    0.000000] <6> Booting Linux on physical CPU 0x0',
+                              '[    0.292000] <4> PC is at __arm_smccc_smc+0x0/0x2c'], [], [])
+        self.assertEqual(('kernel-start', 'emulator-limitation'), (undefined['stage'], undefined['failure_class']))
+        lines = ['[    0.000000] <6> Booting Linux on physical CPU 0x0',
+                 '[    0.867046] <6> Freeing unused kernel memory: 2752K',
+                 '[    0.964417] <6> init: init first stage started!',
+                 '[   11.400106] <3> init: bool android::init::FirstStageMount::InitRequiredDevices(): '
+                 'partition(s) not found after polling timeout: metadata, super']
+        smc = ['VSM smc cpu0 fid=0000000082000100 x1=0 x2=0 x3=0 -> ffffffffffffffff sip-unmodelled']
+        mount = classify(lines, smc, [{'symbol': 'sys_reboot+0x138'}])
+        self.assertEqual(('android-first-stage', 'missing-peripheral-model'), (mount['stage'], mount['failure_class']))
+        self.assertIn('metadata, super', mount['blocker'])
+        self.assertEqual(['0000000082000100'], mount['smc_unmodelled_fids'])
+        self.assertTrue(mount['userspace_reboot'])
+        self.assertEqual(('no-printk', None), (classify([], [], [])['stage'], classify([], [], [])['failure_class']))
+
+
+@unittest.skipUnless((LOCAL / 'Firmware.zip').is_file() and (LOCAL / 'S3.zip').is_file(), 'private lab inputs')
+class StockBaselineTests(unittest.TestCase):
+    """Original 4.14.133 Image and the private Session 3 receipts (Local/S3.zip)."""
+
+    @classmethod
+    def setUpClass(cls):
+        with zipfile.ZipFile(LOCAL / 'Firmware.zip') as archive:
+            cls.image = archive.read('boot/Image')
+        cls.receipts = {}
+        with zipfile.ZipFile(LOCAL / 'S3.zip') as archive:
+            for name in archive.namelist():
+                if name.startswith('stock/') and name.endswith('/result.json'):
+                    cls.receipts[name] = json.loads(archive.read(name))
+
+    def latest(self, profile, icount=None, count=1):
+        runs = [(int(re.search(r'-(\d+)/result\.json$', name).group(1)), r) for name, r in self.receipts.items()
+                if r.get('profile') == profile and r.get('error') is None and 'stage' in r
+                and (icount is None or r.get('icount') == icount)]
+        self.assertGreaterEqual(len(runs), count, profile)
+        return [r for _, r in sorted(runs, key=lambda item: item[0])][-count:]
+
+    def test_stock_symbols(self):
+        self.assertEqual('2c944a86efafb124e56d15bf912525f23dacf4acdbbaf51e55877bf9651f0776',
+                         hashlib.sha256(self.image).hexdigest())
+        table = Kallsyms.from_image(self.image)
+        self.assertEqual((89609, 256, 8), (table.layout.count, table.layout.alignment, table.layout.marker_width))
+        self.assertEqual('sprd_sip_svc_init+0x48', table.symbolize(table.lookup('sprd_sip_svc_init') + 0x48))
+        self.assertEqual(1 << 20, table.lookup('log_next_idx') - table.lookup('__log_buf'))
+
+    def test_vsm_receipt_reaches_first_stage(self):
+        run = self.latest('vsm')[0]
+        self.assertEqual(('android-first-stage', 'missing-peripheral-model'), (run['stage'], run['failure_class']))
+        self.assertIn('metadata, super', run['blocker'])
+        self.assertTrue(any('init: init first stage started!' in line for line in run['dmesg']))
+        self.assertTrue(any('sprd_sip: SPRD SIP SVC PERF:v-1.0 detected' in line for line in run['dmesg']))
+        sip = [line for line in run['vsm_log'] if 'sip-unmodelled' in line]
+        self.assertTrue(sip)
+        self.assertTrue(all(line.endswith('-> ffffffffffffffff sip-unmodelled') for line in sip))
+        self.assertTrue(any('fid=0000000084000000' in line and '-> 0000000000010000 psci' in line
+                            for line in run['vsm_log']))
+
+    def test_icount_runs_are_identical(self):
+        first, second = self.latest('vsm', icount=True, count=2)
+        self.assertEqual(first['inputs'], second['inputs'])
+        self.assertEqual(first['dmesg'], second['dmesg'])
+        self.assertEqual(first['vsm_log'], second['vsm_log'])
+        self.assertGreater(len(first['dmesg']), 300)
+
+    def test_negative_control_without_monitor(self):
+        run = self.latest('no-monitor')[0]
+        self.assertEqual('emulator-limitation', run['failure_class'])
+        self.assertIn('sprd_sip_svc_init', run['blocker'])
+        self.assertEqual(0, run['smc_calls'])
+        self.assertNotIn('android-first-stage', run['stages'])
+        self.assertTrue(any('LR is at sprd_sip_svc_init+0x48' in line for line in run['dmesg']))
+
+    def test_vsm_build_reproduces_executed_monitor(self):
+        from Emulation.stock import DTB_ADDR, KERNEL_ADDR, build_vsm, llvm_tools, patch_vsm
+        if not llvm_tools()['clang'].is_file():
+            self.skipTest('LLVM cross toolchain not installed')
+        with tempfile.TemporaryDirectory(dir=LOCAL / 'tmp') as one, tempfile.TemporaryDirectory(dir=LOCAL / 'tmp') as two:
+            first, _ = build_vsm(one)
+            second, _ = build_vsm(two)
+        self.assertEqual(first, second)
+        self.assertEqual(b'K706VSM1', first[0x40:0x48])
+        executed = self.latest('vsm')[0]['inputs']['vsm.bin']
+        self.assertEqual(executed, hashlib.sha256(patch_vsm(first, KERNEL_ADDR, DTB_ADDR)).hexdigest())
+
+
 def public_suite():
     """Explicit allowlist: no MCU, reference archives, browser, VM or downloaded tools."""
     loader = unittest.defaultTestLoader
     suite = unittest.TestSuite()
-    for group in (ProtocolTests, ModelTests):
+    for group in (ProtocolTests, ModelTests, StockToolTests):
         suite.addTests(loader.loadTestsFromTestCase(group))
     for name in ('test_physical_mode_unavailable', 'test_panel_packet_validation',
                  'test_static_source_filter'):
@@ -574,14 +776,14 @@ if __name__ == '__main__':
     result = unittest.TextTestRunner(stream=log, verbosity=2).run(suite)
     report = {
         'test': 'T-REG', 'target': 'A / component SIL and offline records',
-        'software': 'NEXT 0.2 / Python ' + sys.version.split()[0],
+        'software': 'NEXT 0.3 / Python ' + sys.version.split()[0],
         'hardware': 'virtual, static or absent', 'kernel': 'none in test process',
         'mcu': 'Unicorn M0 + isolated behavioral model, profile named in tests',
         'limitations': 'No HAL, full Android, physical devices, bus timing or RF',
         'summary': dict(run=result.testsRun, failures=len(result.failures), errors=len(result.errors),
                         skipped=len(result.skipped), elapsed_s=round(time.monotonic() - start, 3)),
         'hashes': {str(p.relative_to(DEV)): digest(p) for folder in (
-            'Automotive', 'BSP', 'MCU', 'Testbench', 'Tests', 'Scripts', 'Emulation')
+            'Automotive', 'BSP', 'MCU', 'Testbench', 'Tests', 'Scripts', 'Emulation', 'Kernel')
             for p in sorted((DEV / folder).glob('*')) if p.is_file()},
     }
     tag = 'test/' + str(time.time_ns()) + '/'

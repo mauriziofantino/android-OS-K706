@@ -12,3 +12,5 @@
 *.html text eol=lf
 *.patch text eol=lf
 *.lock text eol=lf
+*.S text eol=lf
+meson.build text eol=lf

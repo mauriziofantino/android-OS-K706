@@ -1,5 +1,14 @@
 # Change log
 
+## 0.3 · 2026-12-15 UTC
+
+- STOCK baseline (Strategy A): executed the **unmodified** original Linux 4.14.133 Image and ramdisk on QEMU `virt` up to original Android 10 first-stage init. The kernel log is read from guest RAM because the stock kernel has no PL011 driver.
+- Added `Kernel/kallsyms.py` (ARM64 Image header, compressed kallsyms with 8/256-byte alignment and u32/u64 markers, printk ring with vendor header detection) and `Kernel/fdt.py` (dependency-free DTB reader/writer).
+- Added the authored EL3 monitor `Emulation/k706_vsm.S`: PSCI 1.0 subset over SMC, SMP mailboxes, logging of every SMC and `SMC_UNK` for UNISOC SiP and other unmodelled services. It is not the original UNISOC secure monitor.
+- Added `Emulation/stock.py` with the `vsm` profile, the `no-monitor` negative control, deterministic `-icount` runs, a two-run determinism check and evidence-based stage and failure classification.
+- Corrected the reading of the interrupted probes: the stall was a panic deadlock after an UNDEFINED SMC, not idle. Recorded a bench error in which the DT was dumped in a different QEMU firmware/ACPI mode.
+- Tests: 60-test lab suite (50 existing and 10 new) and 22-test public profile. Added the MS STOCK milestone with checkpoints S0–S13, of which S0–S2 are verified.
+
 ## 0.2 · 2026-12-15 UTC
 
 - Continued the existing local work without reinitializing the Git history. Added an Italian [entry guide](README.md), [roadmap](ROADMAP.md) and [logbook](LOGBOOK.md), preserving the prior evidence IDs.

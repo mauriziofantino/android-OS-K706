@@ -6,7 +6,19 @@
 
 ## Prossimo ciclo di lavoro
 
-Le prime tre linee procedono in parallelo. Nessuna richiede di collegare la K706. Non è necessario acquistare una Raspberry Pi per proseguire.
+La linea **S** ha la priorità: separa i difetti dell’emulazione da quelli dovuti all’aggiornamento di Android e del kernel. Le linee A, B e C proseguono in parallelo dove non dipendono da S. Nessuna richiede di collegare la K706. Non è necessario acquistare una Raspberry Pi per proseguire.
+
+### S · Baseline STOCK con il firmware originale — W-25…W-30
+
+Configurazioni mantenute: **STOCK** (Android 10 + Linux 4.14.133 originali), **ANDROID_UPGRADE** (Android 16 + 4.14), **KERNEL_UPGRADE** (Android 10 + 6.12) e **NEXT** (Android 16 + 6.12), con overlay separati.
+
+1. **W-26 · QEMU personalizzato:** toolchain MSYS2 portabile in `Local/`, sorgente QEMU fissato, serie di patch versionata e binario separato da quello standard. Valutare una macchina dedicata `k706` invece di modifiche non documentate alla macchina `virt`.
+2. **W-27 · Storage originale:** modello del controller UNISOC SDHC r11p1 a `0x71400000` con eMMC virtuale costruita sulla geometria GPT originale e copie di lavoro delle partizioni. Gate STOCK S3 (rilevamento), S4 (`metadata` e `super`), S5 (montaggio delle partizioni logiche).
+3. **W-28 · UART SPRD:** console originale su `ttyS1` e canale MCU su `ttyS0` collegato al firmware QF05 in Unicorn, senza risposte sintetiche.
+4. **W-29 · Quattro configurazioni:** selettore nel pannello, overlay indipendenti e classificazione differenziale dei guasti.
+5. **W-30 · Kernel 4.14 ricostruito:** solo come ripiego dichiarato, se il binario originale non può proseguire.
+
+**Criterio di uscita:** ogni checkpoint da S0 a S13 della [milestone STOCK](Documentation/MILESTONES.md) è dimostrato da una ricevuta. Il first-stage init da solo **non** completa la baseline.
 
 ### A · Portare Android 16 sul banco — W-09, W-23, W-10
 
@@ -36,6 +48,7 @@ Le prime tre linee procedono in parallelo. Nessuna richiede di collegare la K706
 
 | ID | Stato | Evidenza disponibile o condizione mancante |
 |---|---|---|
+| MS · Baseline STOCK | Parziale | S0–S2 verificati: kernel originale, PSCI/SMP con monitor EL3 del banco, first-stage init originale. S3–S13 aperti; prossimo ostacolo: eMMC |
 | M0 · Inventario | **Verificato** | 47 immagini controllate e 10.710 file iniziali invariati |
 | M1 · Contratto hardware | Parziale | Estrazione eseguita; restano dipendenze dei servizi, permessi e compatibilità ABI |
 | M2 · Linux virtuale | **Verificato** | Avvio ARM64, Binder e UART dedicata; I/O completo per Android ancora aperto |

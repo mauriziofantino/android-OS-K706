@@ -4,6 +4,29 @@
 
 Diario in ordine cronologico inverso. Le date delle prove seguono i registri UTC del laboratorio. I riferimenti `E-…` rimandano al [registro delle evidenze](Documentation/EVIDENCE_REGISTER.csv). I dati grezzi restano locali: un riferimento a una traccia non indica che l’archivio sia distribuito da GitHub.
 
+## 2026-12-15 · Sessione 3 — Baseline STOCK: kernel originale fino all’init di Android 10
+
+**Base:** `929fe1a` · **Attività:** W-25 (nuove W-26…W-30) · **Milestone:** MS (STOCK), checkpoint S0–S2.
+
+**Obiettivo:** eseguire il kernel 4.14.133 originale non modificato e il ramdisk originale, individuare il primo ostacolo reale e conservarne le prove.
+
+| Esperimento | Osservazione | Interpretazione |
+|---|---|---|
+| Sonde interrotte recuperate | Kernel originale su `virt` con KASLR: PC fermo dopo circa 1,8 s, seriale vuota | Il kernel non ha driver PL011: il silenzio era atteso. **Corretta** la lettura iniziale “inattivo”: si trattava di un blocco dopo un panic |
+| Lettura di kallsyms e del ring printk | 89.609 simboli decodificati; record del log da 20 byte (`CONFIG_PRINTK_CPUID`) | Il log del kernel si legge dalla RAM del guest, senza console |
+| KASLR disattivato con `dtb-randomness=off` | Oops: `PC is at __arm_smccc_smc`, `LR is at sprd_sip_svc_init+0x48`, `x0=0x82000100` | Chiamata SiP UNISOC senza firmware EL3: istruzione non definita, panic, sysdump e deadlock |
+| Monitor EL3 del banco (VSM) | PSCI 1.0 via SMC, risposta `SMC_UNK` alla SiP; il kernel stampa `SPRD SIP SVC PERF:v-1.0` | Nessun successo inventato; il monitor non è il `sml` originale |
+| DT scaricato in modalità diversa | External abort leggendo l’ID PrimeCell di `pl061@9030000` | Errore del banco: con firmware e ACPI attivo QEMU sostituisce la GPIO. Corretto scaricando il DT nella stessa modalità, con `acpi=off` |
+| Avvio corretto | `init: init first stage started!`; attesa di `metadata` e `super`; dopo 10 s `reboot,bootloader`; nessun PSCI `SYSTEM_RESET` | L’Android init originale gira. Manca lo storage: nel kernel ci sono solo SDHC r11p1 e USB EHCI/OHCI di piattaforma |
+| SMP | 4 CPU avviate con PSCI `CPU_ON` | Percorso multiprocessore del monitor verificato |
+| Determinismo | Due esecuzioni con `-icount`: ring printk da 1 MiB identico byte per byte, stesse chiamate SMC | Base di regressione ripetibile |
+
+**Interruzione:** il PC si è bloccato durante la scrittura dei test. Verifica dopo il riavvio: nessun file a metà; 10.710 file di riferimento (9,33 GiB) con SHA-256 invariato; archivi privati con CRC valido; risultato riprodotto con monitor e DTB identici.
+
+**Test:** 60 su 60 nella suite di laboratorio (50 precedenti e 10 nuovi) e 22 su 22 nel profilo pubblico. Controllo negativo senza monitor EL3 conservato. Riferimenti: `E-S3-PROBE`, `E-S3-SYMBOLS`, `E-S3-UNDEF`, `E-S3-VSM`, `E-S3-DTFIX`, `E-S3-INIT`, `E-S3-SMP`, `E-S3-DET`, `E-S3-REG`, `E-S3-AUDIT`.
+
+**Decisione e prossima prova:** autorizzata la toolchain MSYS2 portabile per un QEMU personalizzato (W-26). Priorità: controller SDHC r11p1 ed eMMC (W-27), poi UART SPRD (W-28). La baseline STOCK resta **parziale**.
+
 ## 2026-12-15 · Preparazione del repository GitHub
 
 **Obiettivo:** rendere il lavoro consultabile e permettere una prima esecuzione senza redistribuire il materiale della radio.

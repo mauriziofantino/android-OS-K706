@@ -48,4 +48,17 @@ Measure cold and warm boot and resume with guest monotonic milestones, host wall
 
 ## Source-only profile
 
-`python -B Tests/run.py --public` selects 17 existing tests with no third-party package, VM or archive requirement. This subset covers the streaming codec, model behavior, faults, inaccessible physical mode, parser input checks and a Pi launch template. It is not an additional count on top of the laboratory suite. The default profile still requires original local inputs and archived evidence.
+`python -B Tests/run.py --public` selects 22 existing tests with no third-party package, VM or archive requirement. This subset covers the streaming codec, model behavior, faults, inaccessible physical mode, parser input checks, a Pi launch template, synthetic kallsyms and printk layouts, DTB round trip, the EL3 monitor contract and the STOCK stage classifier. It is not an additional count on top of the laboratory suite. The default profile still requires original local inputs and archived evidence.
+
+## STOCK checkpoints (milestone MS)
+
+Checkpoint IDs are `STOCK S0`–`STOCK S13` and are distinct from the scenario IDs `S-1`…`S-32` above. Each run records profile, inputs and hashes, QEMU hash, `-icount` flag, stage reached, blocker and failure class: emulator limitation, missing peripheral model, original firmware dependency, Android platform incompatibility, kernel API incompatibility, driver incompatibility, HAL incompatibility, MCU communication failure or unknown.
+
+|Test|Checkpoint|Command / check|Acceptance|
+|---|---|---|---|
+|T-STOCK-NEG|S0 negative|`Emulation/stock.py --profile no-monitor`|UNDEFINED SMC in `sprd_sip_svc_init` preserved; no SMC served|
+|T-STOCK-A|S0–S2|`Emulation/stock.py --profile vsm --icount`|First-stage init started; blocker and class derived only from the guest log|
+|T-STOCK-DET|S13 (partial)|`Emulation/stock.py --determinism`|Identical inputs, log and SMC trace in two runs|
+|T-STOCK-EMMC|S3–S5|custom QEMU, SDHC r11p1 + eMMC (W-27)|`mmcblk` enumerated by the original driver, GPT read, `metadata` and `super` found, logical partitions mounted|
+|T-STOCK-UART|S10|SPRD UART model (W-28)|Original console on `ttyS1`; `ttyS0` traffic relayed to and from the QF05 firmware and recorded|
+|T-DIFF|all|four configurations (W-29)|Same inputs per configuration; differences classified, never hidden|
