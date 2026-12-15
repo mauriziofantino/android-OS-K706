@@ -1,0 +1,93 @@
+{
+  "ack-6.12": {
+    "https://android.googlesource.com/kernel/common/+/ffc97aadc1a5158cb9c8b5a3f2dda00ee9ffeae8/COPYING?format=TEXT": "fb5a425bd3b3cd6071a3a9aff9909a859e7c1158d54d32e07658398cd67eb6a0",
+    "https://android.googlesource.com/kernel/common/+/ffc97aadc1a5158cb9c8b5a3f2dda00ee9ffeae8/Makefile?format=TEXT": "67e390d90dd6c86721eee91dfaab7556e8d664d34769f093d784e873ef33bd81",
+    "https://android.googlesource.com/kernel/common/+/ffc97aadc1a5158cb9c8b5a3f2dda00ee9ffeae8/arch/arm64/boot/dts/sprd/ums512-1h10.dts?format=TEXT": "3856f6df788b0b56693e6d718f9d18a8fb7c7f6f8b1bb2d3e263e847bcb109da",
+    "https://android.googlesource.com/kernel/common/+/ffc97aadc1a5158cb9c8b5a3f2dda00ee9ffeae8/arch/arm64/boot/dts/sprd/ums512.dtsi?format=TEXT": "fa5a3ab06ea4c1f32b1e57396154ae742e3180ec857942376e05afd667618511",
+    "https://android.googlesource.com/kernel/common/+/ffc97aadc1a5158cb9c8b5a3f2dda00ee9ffeae8/drivers/clk/sprd/ums512-clk.c?format=TEXT": "4bf10a4227baaf7b7b386839bfe7816da093103db03ed27148d672d1f4cb4683",
+    "https://android.googlesource.com/kernel/common/+/ffc97aadc1a5158cb9c8b5a3f2dda00ee9ffeae8/drivers/dma/sprd-dma.c?format=TEXT": "719bba91c30d1c6a00af72d90ecdcd6b67256f4f1a3d85bb592a01355b3d04ea",
+    "https://android.googlesource.com/kernel/common/+/ffc97aadc1a5158cb9c8b5a3f2dda00ee9ffeae8/drivers/gpio/gpio-sprd.c?format=TEXT": "48b795f782360a2e457615dfd587b88d591641264a17639c0927b5f92a223ce3",
+    "https://android.googlesource.com/kernel/common/+/ffc97aadc1a5158cb9c8b5a3f2dda00ee9ffeae8/drivers/gpu/drm/panfrost/panfrost_drv.c?format=TEXT": "af80f0a38508a603b5d8ce3f241ea8397ec77a3a003ad45ec099c0610882a295",
+    "https://android.googlesource.com/kernel/common/+/ffc97aadc1a5158cb9c8b5a3f2dda00ee9ffeae8/drivers/gpu/drm/panfrost/panfrost_gpu.c?format=TEXT": "b7dd6f56d29611ac0a90e6d02bc895133d080566406701cf61fd4e9ccbca0789",
+    "https://android.googlesource.com/kernel/common/+/ffc97aadc1a5158cb9c8b5a3f2dda00ee9ffeae8/drivers/gpu/drm/sprd/Makefile?format=TEXT": "117141ff08b7a60e6884763ea23922a201947b064f2fbd4b1696797b2fbe7ae8",
+    "https://android.googlesource.com/kernel/common/+/ffc97aadc1a5158cb9c8b5a3f2dda00ee9ffeae8/drivers/gpu/drm/sprd/sprd_dpu.c?format=TEXT": "078f1a3a3e384733a92579531ad9269f15c8e8b2cf9c110bf42a80f9ce7e3286",
+    "https://android.googlesource.com/kernel/common/+/ffc97aadc1a5158cb9c8b5a3f2dda00ee9ffeae8/drivers/gpu/drm/sprd/sprd_drm.c?format=TEXT": "994dd10c0f49c54ac38388ef6775e0e5abcf8afbef08cf58e65daca2be6828f4",
+    "https://android.googlesource.com/kernel/common/+/ffc97aadc1a5158cb9c8b5a3f2dda00ee9ffeae8/drivers/gpu/drm/sprd/sprd_dsi.c?format=TEXT": "d2938e3f941f8fa4da52789f66f9b9cba5e675a093e21819d4d6777553cd97ce",
+    "https://android.googlesource.com/kernel/common/+/ffc97aadc1a5158cb9c8b5a3f2dda00ee9ffeae8/drivers/i2c/busses/i2c-sprd.c?format=TEXT": "feac90cdbf495275f2b9d1182fda00ccd7178f2b14628cd2e9d7433b3bebdf0a",
+    "https://android.googlesource.com/kernel/common/+/ffc97aadc1a5158cb9c8b5a3f2dda00ee9ffeae8/drivers/mmc/host/sdhci-sprd.c?format=TEXT": "7475eafbb34bbd583395dd98c608826c34234db2cbb51f8267eea5f97a51ea92",
+    "https://android.googlesource.com/kernel/common/+/ffc97aadc1a5158cb9c8b5a3f2dda00ee9ffeae8/drivers/regulator/sc2731-regulator.c?format=TEXT": "c166590be64045c9de09ead387ffa0a73e1b77c2c646752c2534c769d9588498",
+    "https://android.googlesource.com/kernel/common/+/ffc97aadc1a5158cb9c8b5a3f2dda00ee9ffeae8/drivers/thermal/sprd_thermal.c?format=TEXT": "288245bf285cba09590e4daa834a1877aa0abea0f5298812fbae8bf7106896d9",
+    "https://android.googlesource.com/kernel/common/+/ffc97aadc1a5158cb9c8b5a3f2dda00ee9ffeae8/drivers/tty/serial/sprd_serial.c?format=TEXT": "ceb34cad79e3414e26df11a7147a96998dfc0f2b10d5403a2b164248324e333d",
+    "https://android.googlesource.com/kernel/common/+/ffc97aadc1a5158cb9c8b5a3f2dda00ee9ffeae8/sound/soc/sprd/Makefile?format=TEXT": "15baebe50dcaca4ed3da063ea4f79e0b2ed496b05e4aa833e9f48d82f13ce2c6"
+  },
+  "ack-6.18": {
+    "https://android.googlesource.com/kernel/common/+/0021d4ae8a30ec37cb8c6387556274a82767ee9f/arch/arm64/boot/dts/sprd/ums512.dtsi?format=TEXT": "fa5a3ab06ea4c1f32b1e57396154ae742e3180ec857942376e05afd667618511"
+  },
+  "ack-6.6": {
+    "https://android.googlesource.com/kernel/common/+/17e911df94167eb60af4be8b5523b1eac8eb157b/arch/arm64/boot/dts/sprd/ums512.dtsi?format=TEXT": "674599fcccef94ab2f243b87c2918fc8bc13fe0264aa86f4629d2a5ad3e1b121"
+  },
+  "adt1061": {
+    "https://raw.githubusercontent.com/mmetem55/adt1061_kernel/94d5c92b036753d524c6dcdcf06a6827dad8d616/COPYING": "fb5a425bd3b3cd6071a3a9aff9909a859e7c1158d54d32e07658398cd67eb6a0",
+    "https://raw.githubusercontent.com/mmetem55/adt1061_kernel/94d5c92b036753d524c6dcdcf06a6827dad8d616/Makefile": "761b3bef66401419d905dd52a7f88e904f8286f1d3795c7bbbc191c3694a985a",
+    "https://raw.githubusercontent.com/mmetem55/adt1061_kernel/94d5c92b036753d524c6dcdcf06a6827dad8d616/adt1061/modules/BUILD.bazel": "588dc2f1eb5242db300811d1e2ba00ae5b0c9934ad3844634f92b2a824104e9d",
+    "https://raw.githubusercontent.com/mmetem55/adt1061_kernel/94d5c92b036753d524c6dcdcf06a6827dad8d616/arch/arm64/boot/dts/sprd/Makefile": "a3f18034417ce975e7da31ee2575b1c379209bf67ff83d8ab70f8af7630226a6"
+  },
+  "armbian": {
+    "https://raw.githubusercontent.com/crackerjacques/linux-mainline-sprd/736addef621117635b6bd1e151d025b3514723f8/COPYING": "fb5a425bd3b3cd6071a3a9aff9909a859e7c1158d54d32e07658398cd67eb6a0",
+    "https://raw.githubusercontent.com/crackerjacques/linux-mainline-sprd/736addef621117635b6bd1e151d025b3514723f8/Makefile": "2eb7b5d5c2ac15a28136607e086f82ebd13f0d3753acc89e463fed49109bc794",
+    "https://raw.githubusercontent.com/crackerjacques/linux-mainline-sprd/736addef621117635b6bd1e151d025b3514723f8/arch/arm64/boot/dts/sprd/Makefile": "246b5912da5d7614831bf46a317f3ff7906ed309961a333a5c7307ed102bd5dd"
+  },
+  "caros-kernel": {
+    "https://raw.githubusercontent.com/mbreitzke/caros-kernel-sources/111edecffd1c2c2cf3652f8370e2f4a91269cbd3/COPYING": "af8067302947c01fd9eee72befa54c7e3ef8a48fecde7fd71277f2290b2bf0f7",
+    "https://raw.githubusercontent.com/mbreitzke/caros-kernel-sources/111edecffd1c2c2cf3652f8370e2f4a91269cbd3/README.md": "7c950bce93615fd43e748244f4e406d4ff94a92ecf49732330a2daa6782c927f"
+  },
+  "moto-4.14.133": {
+    "https://raw.githubusercontent.com/MotorolaMobilityLLC/kernel-sprd/28b19e349ff5e2cbdf6bef05210d57bf87fcab09/arch/arm64/boot/dts/sprd/sc2730.dtsi": "04a87889abaaa7949eddd22070e280bf7fa6ca25665d03fe357a7c5263327ecf",
+    "https://raw.githubusercontent.com/MotorolaMobilityLLC/kernel-sprd/28b19e349ff5e2cbdf6bef05210d57bf87fcab09/arch/arm64/boot/dts/sprd/sharkl5Pro.dtsi": "763ff9767ea962cc3f4e11132ef57ea127c878e9eff0b4250341836f96a116c4",
+    "https://raw.githubusercontent.com/MotorolaMobilityLLC/kernel-sprd/28b19e349ff5e2cbdf6bef05210d57bf87fcab09/arch/arm64/boot/dts/sprd/ums512-1h10.dts": "055f39a4050ef688fe040f66adeeb89457cfbbece94634a2e4fe55787204dd4f",
+    "https://raw.githubusercontent.com/MotorolaMobilityLLC/kernel-sprd/28b19e349ff5e2cbdf6bef05210d57bf87fcab09/arch/arm64/boot/dts/sprd/ums512.dtsi": "93f077e93991a19af9cf97fc6b0f6f3d9b1367c44b02834f35cd6a2648c3f74f"
+  },
+  "moto-5.15.178": {
+    "https://raw.githubusercontent.com/MotorolaMobilityLLC/kernel-sprd/eefd920cfb0407f33eb439ac502c972f1123cce0/arch/arm64/boot/dts/sprd/ums512-1h10.dts": "5b752ef1010092381e1dc97d102ac4adb39d0bfe193450916ca77c0fc88fda42",
+    "https://raw.githubusercontent.com/MotorolaMobilityLLC/kernel-sprd/eefd920cfb0407f33eb439ac502c972f1123cce0/arch/arm64/boot/dts/sprd/ums512-base.dts": "2cb983efc6148f40ec536bfd41ff96ead189925cf7a27bdab11368bfa16fec0e",
+    "https://raw.githubusercontent.com/MotorolaMobilityLLC/kernel-sprd/eefd920cfb0407f33eb439ac502c972f1123cce0/arch/arm64/boot/dts/sprd/ums512/audio.dtsi": "bda6fca369ab702595c604926a0e64a370cc36018299d17be2537e68c32fc52f",
+    "https://raw.githubusercontent.com/MotorolaMobilityLLC/kernel-sprd/eefd920cfb0407f33eb439ac502c972f1123cce0/arch/arm64/boot/dts/sprd/ums512/cam.dtsi": "e30eb75858dbd03550f02faeaaf755872bfdb2223b71bae7020a8b89e2c7a8cd",
+    "https://raw.githubusercontent.com/MotorolaMobilityLLC/kernel-sprd/eefd920cfb0407f33eb439ac502c972f1123cce0/arch/arm64/boot/dts/sprd/ums512/dispc.dtsi": "bc6892bf9239d20a61d0fa0a62cb8f3e619bb265e3d640c860e6a881123eee58",
+    "https://raw.githubusercontent.com/MotorolaMobilityLLC/kernel-sprd/eefd920cfb0407f33eb439ac502c972f1123cce0/arch/arm64/boot/dts/sprd/ums512/dma.dtsi": "29c413d263506c5d1115e06a489b484670c9bd7fafe4ed0bf71f63b5f4634203",
+    "https://raw.githubusercontent.com/MotorolaMobilityLLC/kernel-sprd/eefd920cfb0407f33eb439ac502c972f1123cce0/arch/arm64/boot/dts/sprd/ums512/gpio.dtsi": "02ff1046bcc7f3a07e07e576436c095e3a0dae423100e68c37766b6e0b9821ba",
+    "https://raw.githubusercontent.com/MotorolaMobilityLLC/kernel-sprd/eefd920cfb0407f33eb439ac502c972f1123cce0/arch/arm64/boot/dts/sprd/ums512/gpu-gondul.dtsi": "583fc5d18c66d06d4bb17d3d544eced83009b085b2f6abaae6a168be764652fb",
+    "https://raw.githubusercontent.com/MotorolaMobilityLLC/kernel-sprd/eefd920cfb0407f33eb439ac502c972f1123cce0/arch/arm64/boot/dts/sprd/ums512/i2c.dtsi": "dc9f998740002718d134da6b05ce649e838d56a57e59260e5a8ebdc297f8a9bd",
+    "https://raw.githubusercontent.com/MotorolaMobilityLLC/kernel-sprd/eefd920cfb0407f33eb439ac502c972f1123cce0/arch/arm64/boot/dts/sprd/ums512/modem.dtsi": "fd0cf476584270c355bed241e453070940d81a48d6ca62a24dcd7f5b4fc616d2",
+    "https://raw.githubusercontent.com/MotorolaMobilityLLC/kernel-sprd/eefd920cfb0407f33eb439ac502c972f1123cce0/arch/arm64/boot/dts/sprd/ums512/pin-controller.dtsi": "6d050fd8448da5bbec3a53a95976747cd0599f14b2e9c8618e572d30e50a2374",
+    "https://raw.githubusercontent.com/MotorolaMobilityLLC/kernel-sprd/eefd920cfb0407f33eb439ac502c972f1123cce0/arch/arm64/boot/dts/sprd/ums512/power.dtsi": "b3d450a96de0734e9f7638aa06fe98b4fc654894309245c8e17b9d7a605b36a9",
+    "https://raw.githubusercontent.com/MotorolaMobilityLLC/kernel-sprd/eefd920cfb0407f33eb439ac502c972f1123cce0/arch/arm64/boot/dts/sprd/ums512/sdio.dtsi": "a6b8824ea40fbeadf7783a915e7d0d47f192f59a325aa4e022ee163498c5b34a",
+    "https://raw.githubusercontent.com/MotorolaMobilityLLC/kernel-sprd/eefd920cfb0407f33eb439ac502c972f1123cce0/arch/arm64/boot/dts/sprd/ums512/spi.dtsi": "92277c86a3d1cd134c980a602604ab05d560f7854d93c5e41c2560a5fee6fc4d",
+    "https://raw.githubusercontent.com/MotorolaMobilityLLC/kernel-sprd/eefd920cfb0407f33eb439ac502c972f1123cce0/arch/arm64/boot/dts/sprd/ums512/thermal.dtsi": "e59f8582bcf6cec1be9ba87af18f6254b454f15d5d35ee82a6e1a84cc4a870eb",
+    "https://raw.githubusercontent.com/MotorolaMobilityLLC/kernel-sprd/eefd920cfb0407f33eb439ac502c972f1123cce0/arch/arm64/boot/dts/sprd/ums512/uart.dtsi": "ef29b43d46b6e50e3ff151f54a552b6fc685a5384308fb4850ccb5f99d91acb5",
+    "https://raw.githubusercontent.com/MotorolaMobilityLLC/kernel-sprd/eefd920cfb0407f33eb439ac502c972f1123cce0/arch/arm64/boot/dts/sprd/ums512/ums512.dtsi": "24994d7b3c3579253974e70f6ef52a27a63abe41b7b65b2c94163f222b057e4f",
+    "https://raw.githubusercontent.com/MotorolaMobilityLLC/kernel-sprd/eefd920cfb0407f33eb439ac502c972f1123cce0/arch/arm64/boot/dts/sprd/ums512/usb.dtsi": "84a93b7cf8d318304f00654b73d4e974a586dd70ae65c01f6f6d43a9103ac906"
+  },
+  "moto-5.4.210": {
+    "https://raw.githubusercontent.com/MotorolaMobilityLLC/kernel-sprd/fb2756114508a1d460f763d4b7c5253d27f7bc89/arch/arm64/boot/dts/sprd/sc2730.dtsi": "0264bb366859ee2e657369dcc28cbe2665040557af8b85de34cf3ab933456d2d",
+    "https://raw.githubusercontent.com/MotorolaMobilityLLC/kernel-sprd/fb2756114508a1d460f763d4b7c5253d27f7bc89/arch/arm64/boot/dts/sprd/sharkl5Pro.dtsi": "bfb63ee472bb05e5662c12974d634be8de1fe15fd3b9fb2a2f0000eb610c1c19",
+    "https://raw.githubusercontent.com/MotorolaMobilityLLC/kernel-sprd/fb2756114508a1d460f763d4b7c5253d27f7bc89/arch/arm64/boot/dts/sprd/ums512-1h10-overlay.dts": "e53888dba4d59f7d2c4f5bbad9a00fa93480b4602904f641ac8b99f7d57561e6",
+    "https://raw.githubusercontent.com/MotorolaMobilityLLC/kernel-sprd/fb2756114508a1d460f763d4b7c5253d27f7bc89/arch/arm64/boot/dts/sprd/ums512.dtsi": "d05c8d8effe5abf835618d166c5537f3ee65a62af5fa515a36d794b2397ea020"
+  },
+  "ossuret-yocto": {
+    "https://raw.githubusercontent.com/Thugmek/ossuret-yocto/3178ee7de409a0979a316c1ab3f8f8df12aad5a0/README.md": "75993fb3947d691cf3ad39a071b4f1954e38bf7e76ca02ea4f1912d9627939e1",
+    "https://raw.githubusercontent.com/Thugmek/ossuret-yocto/3178ee7de409a0979a316c1ab3f8f8df12aad5a0/meta-ums512/conf/machine/ossuret.conf": "b6a85ed33bfb79b5b1087dcd5043887a8c73334a76f0290757405e7f50f18f6d",
+    "https://raw.githubusercontent.com/Thugmek/ossuret-yocto/3178ee7de409a0979a316c1ab3f8f8df12aad5a0/meta-ums512/recipes-bsp/ossuret-audio-firmware/ossuret-audio-firmware.bb": "54032e804ad0ae20150adccb874ea55f447aedd195de6862b265832586f73a31",
+    "https://raw.githubusercontent.com/Thugmek/ossuret-yocto/3178ee7de409a0979a316c1ab3f8f8df12aad5a0/meta-ums512/recipes-bsp/ossuret-audio-route/ossuret-audio-route.bb": "532d597815139b2fe912c8e3f06af0411b26a0571c1ec11d939aeff48ce772e9",
+    "https://raw.githubusercontent.com/Thugmek/ossuret-yocto/3178ee7de409a0979a316c1ab3f8f8df12aad5a0/meta-ums512/recipes-bsp/ossuret-mcud/files/ossuret-mcud.c": "004c11091d54d35c77dc61843e633eb654d897a6ed008c2f534eb9c30e3313d2",
+    "https://raw.githubusercontent.com/Thugmek/ossuret-yocto/3178ee7de409a0979a316c1ab3f8f8df12aad5a0/meta-ums512/recipes-bsp/ossuret-mcud/ossuret-mcud.bb": "d3480156fd2ba82f4a8f9e0b7ed1799f20f501a96a378dc88c8a08d457fa940a",
+    "https://raw.githubusercontent.com/Thugmek/ossuret-yocto/3178ee7de409a0979a316c1ab3f8f8df12aad5a0/meta-ums512/recipes-bsp/ossuret-wcn-firmware/ossuret-wcn-firmware.bb": "4829fe81a59a841c9398519769ef5f3ebdf4bd5cc1fad51c66837fb05a1bbea5",
+    "https://raw.githubusercontent.com/Thugmek/ossuret-yocto/3178ee7de409a0979a316c1ab3f8f8df12aad5a0/meta-ums512/recipes-kernel/linux/files/sprd-drm-sharkl5pro.patch": "5e53d5ab808aa7b95bb0bcbd87f608d2c1304bb8fa01c62ad3bfff8aea216ab7",
+    "https://raw.githubusercontent.com/Thugmek/ossuret-yocto/3178ee7de409a0979a316c1ab3f8f8df12aad5a0/meta-ums512/recipes-kernel/linux/files/ums512-ossuret.dts": "27f6ae9819eef7abc9166bf54ca9b62f471b15a9b85223fccd83b0992e99c574",
+    "https://raw.githubusercontent.com/Thugmek/ossuret-yocto/3178ee7de409a0979a316c1ab3f8f8df12aad5a0/meta-ums512/recipes-kernel/linux/linux-ossuret_git.bb": "d47722ba2700bdd11df13ca95181c3a1f21fc7ceb49dbd341c9f7349649fa896",
+    "https://raw.githubusercontent.com/Thugmek/ossuret-yocto/3178ee7de409a0979a316c1ab3f8f8df12aad5a0/meta-ums512/recipes-kernel/uwe5622/uwe5622_git.bb": "5a795861d7e775108127f98a35b4213b4a560ee176280113c65c3059b480f457"
+  },
+  "stable-6.6.55": {
+    "https://raw.githubusercontent.com/gregkh/linux/9b15f68c41270b636153f94443acb86033b6e818/COPYING": "fb5a425bd3b3cd6071a3a9aff9909a859e7c1158d54d32e07658398cd67eb6a0",
+    "https://raw.githubusercontent.com/gregkh/linux/9b15f68c41270b636153f94443acb86033b6e818/Makefile": "25e2ad64e94bcb9ae29b68225d116f403c7a5c246014a897cf9148fff6a19589"
+  }
+}

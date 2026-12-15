@@ -1,0 +1,7 @@
+java_library {
+    name: "roco-k706-link",
+    srcs: ["QfChannel.java"],
+    sdk_version: "current",
+    min_sdk_version: "35",
+    installable: false,
+}

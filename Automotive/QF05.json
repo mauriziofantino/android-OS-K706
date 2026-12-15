@@ -1,0 +1,80 @@
+{
+  "schema": 1,
+  "name": "QF001 / K706 Android 10 QF framework protocol",
+  "evidence": "E-DEX",
+  "scope": "VERIFIED statically in the named Android routines; NOT TESTED on hardware or against a running MCU UART.",
+  "port": {
+    "default": "/dev/ttyS0",
+    "baud": 115200,
+    "line": "8N1",
+    "line_status": "HYPOTHESIS",
+    "condition": "See McuManagerService.initSerialPort custom platform overrides."
+  },
+  "tx": "fffdfe",
+  "rx": "fffefd",
+  "trailer": 255,
+  "length_index": 3,
+  "length": "body byte count, including both lead fields but excluding checksum and delimiter",
+  "body_fields": [
+    "field0",
+    "field1",
+    "payload"
+  ],
+  "checksum": "xor8(body)",
+  "body_min": 2,
+  "body_lab_limit": 127,
+  "test_vectors": [
+    {
+      "name": "boot_complete",
+      "body": "011000",
+      "wire": "fffdfe0301100011ff",
+      "routine": "CarsysoSystemFactory.armBootComplete"
+    },
+    {
+      "name": "sleep",
+      "body": "011001",
+      "wire": "fffdfe0301100110ff",
+      "routine": "CarsysoSystemFactory.armGotoSleep"
+    },
+    {
+      "name": "wake",
+      "body": "011002",
+      "wire": "fffdfe0301100213ff",
+      "routine": "CarsysoSystemFactory.armGotoWakeupFromSleep"
+    },
+    {
+      "name": "volume-example",
+      "body": "01830c",
+      "wire": "fffdfe0301830c8eff",
+      "routine": "CarsysoSoundEffectFactory.requestSetVolume"
+    },
+    {
+      "name": "mute-example",
+      "body": "01820100",
+      "wire": "fffdfe040182010082ff",
+      "routine": "CarsysoSoundEffectFactory.requestSystemMute"
+    }
+  ],
+  "ack": {
+    "routine": "McuManagerService.sendAckSuccess",
+    "body": "02, byte(argument)",
+    "method_exceptions": [
+      176,
+      177,
+      193,
+      41
+    ],
+    "do_not_auto_reply": true
+  },
+  "unknown": [
+    "live custom platform value",
+    "physical UART pins",
+    "observed termios",
+    "deployed switches and variants",
+    "global sequence",
+    "heartbeat body and cadence",
+    "retry policy across message classes",
+    "volume limits",
+    "RX command semantics beyond evidence"
+  ]
+}
