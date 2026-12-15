@@ -1,0 +1,300 @@
+/*
+ * ROCO K706 (UNISOC UMS512 / UIS7862S) testbench machine for K706 NEXT.
+ *
+ * Purpose: run the ORIGINAL, unmodified vendor Linux 4.14.133 kernel with the
+ * original UMS512 addresses of the devices that have a model. Every other
+ * address is left unassigned, so an access raises an external abort in the
+ * guest instead of returning an invented value.
+ *
+ *   0x00000000  secure boot ROM 1 MiB (-bios): authored K706 VSM (EL3)      secure
+ *   0x0e000000  secure RAM 16 MiB (VSM stacks, mailboxes)                    secure
+ *   0x0f000000  PL011, VSM log (serial 2)                                     secure
+ *   0x0f010000  PL061 -> gpio-pwr (pin 0 power-off, pin 1 reset)              secure
+ *   0x12000000  GICv3 distributor; 0x12040000 redistributors (0x20000 each)   original
+ *   0x70000000  SPRD UART0, ttyS0 (MCU link, serial 0), GIC SPI 2             original
+ *   0x70100000  SPRD UART1, ttyS1 (console, serial 1), GIC SPI 3              original
+ *   0x71400000  UNISOC SDHC r11p1 (eMMC: -drive if=sd,index=0), GIC SPI 10    original
+ *               vendor registers at 0x71400200
+ *   0x80000000  DRAM (-m)                                                     original
+ *
+ * CPUs: the selected type (default cortex-a55; the SoC has 6 x A55 + 2 x A75),
+ * MPIDR Aff1 = core number as in the original DynamIQ topology, EL3 present,
+ * EL2 absent, CNTFRQ 26 MHz. PSCI is provided by the EL3 firmware, not by QEMU.
+ * The kernel, initrd and DTB are placed with -device loader; the EL3 firmware
+ * enters the kernel. No board DT is generated: the caller supplies a DTB
+ * derived from the original runtime tree.
+ *
+ * Copyright (c) 2026 K706 NEXT Engineering
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/units.h"
+#include "qemu/datadir.h"
+#include "qemu/error-report.h"
+#include "qapi/error.h"
+#include "system/system.h"
+#include "system/blockdev.h"
+#include "hw/core/boards.h"
+#include "hw/core/loader.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-properties-system.h"
+#include "hw/core/sysbus.h"
+#include "hw/arm/bsa.h"
+#include "hw/arm/machines-qom.h"
+#include "hw/char/pl011.h"
+#include "hw/char/sprd_uart.h"
+#include "hw/intc/arm_gicv3_common.h"
+#include "hw/sd/sd.h"
+#include "hw/sd/sdhci.h"
+#include "qobject/qlist.h"
+#include "target/arm/cpu.h"
+#include "target/arm/cpu-qom.h"
+#include "target/arm/gtimer.h"
+
+#define TYPE_K706_MACHINE MACHINE_TYPE_NAME("k706")
+OBJECT_DECLARE_SIMPLE_TYPE(K706MachineState, K706_MACHINE)
+
+struct K706MachineState {
+    MachineState parent_obj;
+    DeviceState *gic;
+};
+
+#define K706_SECURE_ROM         0x00000000
+#define K706_SECURE_ROM_SIZE    (1 * MiB)
+#define K706_SECURE_RAM         0x0e000000
+#define K706_SECURE_RAM_SIZE    (16 * MiB)
+#define K706_SECURE_UART        0x0f000000
+#define K706_SECURE_GPIO        0x0f010000
+#define K706_GICD               0x12000000
+#define K706_GICR               0x12040000
+#define K706_GICR_SIZE          0x100000
+#define K706_UART0              0x70000000
+#define K706_UART1              0x70100000
+#define K706_SDHC_EMMC          0x71400000
+#define K706_SDHC_VENDOR        (K706_SDHC_EMMC + 0x200)
+#define K706_DRAM               0x80000000ULL
+#define K706_DRAM_MAX           (0x17ffff000ULL)    /* original memory node */
+
+#define K706_NUM_SPIS           256
+#define K706_SPI_UART0          2
+#define K706_SPI_UART1          3
+#define K706_SPI_SDHC_EMMC      10
+
+#define K706_CNTFRQ_HZ          26000000
+#define K706_EMMC_BOOT_PART     (4 * MiB)
+
+static void k706_create_gic(K706MachineState *kms, MemoryRegion *sysmem)
+{
+    unsigned int smp_cpus = MACHINE(kms)->smp.cpus;
+    SysBusDevice *gicbus;
+    QList *redist_region_count;
+    unsigned int i;
+
+    kms->gic = qdev_new(gicv3_class_name());
+    qdev_prop_set_uint32(kms->gic, "revision", 3);
+    qdev_prop_set_uint32(kms->gic, "num-cpu", smp_cpus);
+    qdev_prop_set_uint32(kms->gic, "num-irq", K706_NUM_SPIS + GIC_INTERNAL);
+    qdev_prop_set_bit(kms->gic, "has-security-extensions", true);
+    redist_region_count = qlist_new();
+    qlist_append_int(redist_region_count, smp_cpus);
+    qdev_prop_set_array(kms->gic, "redist-region-count", redist_region_count);
+    object_property_set_link(OBJECT(kms->gic), "sysmem", OBJECT(sysmem),
+                             &error_fatal);
+    gicbus = SYS_BUS_DEVICE(kms->gic);
+    sysbus_realize_and_unref(gicbus, &error_fatal);
+    sysbus_mmio_map(gicbus, 0, K706_GICD);
+    sysbus_mmio_map(gicbus, 1, K706_GICR);
+
+    for (i = 0; i < smp_cpus; i++) {
+        DeviceState *cpudev = DEVICE(qemu_get_cpu(i));
+        int intidbase = K706_NUM_SPIS + i * GIC_INTERNAL;
+        const int timer_irq[] = {
+            [GTIMER_PHYS] = ARCH_TIMER_NS_EL1_IRQ,
+            [GTIMER_VIRT] = ARCH_TIMER_VIRT_IRQ,
+            [GTIMER_HYP]  = ARCH_TIMER_NS_EL2_IRQ,
+            [GTIMER_SEC]  = ARCH_TIMER_S_EL1_IRQ,
+            [GTIMER_HYPVIRT] = ARCH_TIMER_NS_EL2_VIRT_IRQ,
+            [GTIMER_S_EL2_PHYS] = ARCH_TIMER_S_EL2_IRQ,
+            [GTIMER_S_EL2_VIRT] = ARCH_TIMER_S_EL2_VIRT_IRQ,
+        };
+        int irq;
+
+        for (irq = 0; irq < ARRAY_SIZE(timer_irq); irq++) {
+            qdev_connect_gpio_out(cpudev, irq,
+                                  qdev_get_gpio_in(kms->gic,
+                                                   intidbase + timer_irq[irq]));
+        }
+        qdev_connect_gpio_out_named(cpudev, "gicv3-maintenance-interrupt", 0,
+                                    qdev_get_gpio_in(kms->gic,
+                                                     intidbase + ARCH_GIC_MAINT_IRQ));
+        qdev_connect_gpio_out_named(cpudev, "pmu-interrupt", 0,
+                                    qdev_get_gpio_in(kms->gic,
+                                                     intidbase + VIRTUAL_PMU_IRQ));
+        sysbus_connect_irq(gicbus, i, qdev_get_gpio_in(cpudev, ARM_CPU_IRQ));
+        sysbus_connect_irq(gicbus, i + smp_cpus,
+                           qdev_get_gpio_in(cpudev, ARM_CPU_FIQ));
+        sysbus_connect_irq(gicbus, i + 2 * smp_cpus,
+                           qdev_get_gpio_in(cpudev, ARM_CPU_VIRQ));
+        sysbus_connect_irq(gicbus, i + 3 * smp_cpus,
+                           qdev_get_gpio_in(cpudev, ARM_CPU_VFIQ));
+    }
+}
+
+static void k706_create_sprd_uart(K706MachineState *kms, hwaddr base, int spi,
+                                  Chardev *chr)
+{
+    DeviceState *dev = qdev_new(TYPE_SPRD_UART);
+
+    qdev_prop_set_chr(dev, "chardev", chr);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, qdev_get_gpio_in(kms->gic, spi));
+}
+
+static void k706_create_emmc(K706MachineState *kms)
+{
+    DeviceState *sdhc = qdev_new(TYPE_SPRD_SDHC_R11);
+    SysBusDevice *bus = SYS_BUS_DEVICE(sdhc);
+    DriveInfo *di = drive_get(IF_SD, 0, 0);
+
+    sysbus_realize_and_unref(bus, &error_fatal);
+    sysbus_mmio_map(bus, 0, K706_SDHC_EMMC);
+    sysbus_mmio_map(bus, 1, K706_SDHC_VENDOR);
+    sysbus_connect_irq(bus, 0, qdev_get_gpio_in(kms->gic, K706_SPI_SDHC_EMMC));
+
+    if (di) {
+        DeviceState *card = qdev_new(TYPE_EMMC);
+
+        qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(di),
+                                &error_fatal);
+        qdev_prop_set_uint64(card, "boot-partition-size", K706_EMMC_BOOT_PART);
+        qdev_realize_and_unref(card, qdev_get_child_bus(sdhc, "sd-bus"),
+                               &error_fatal);
+    }
+}
+
+static void k706_create_secure_devices(MemoryRegion *secure_sysmem,
+                                       const char *firmware)
+{
+    MemoryRegion *rom = g_new(MemoryRegion, 1);
+    MemoryRegion *ram = g_new(MemoryRegion, 1);
+    DeviceState *uart, *gpio, *pwr;
+    char *fname;
+
+    memory_region_init_rom(rom, NULL, "k706.secure-rom", K706_SECURE_ROM_SIZE,
+                           &error_fatal);
+    memory_region_add_subregion(secure_sysmem, K706_SECURE_ROM, rom);
+    if (!firmware) {
+        error_report("k706: an EL3 firmware image is required (-bios)");
+        exit(1);
+    }
+    fname = qemu_find_file(QEMU_FILE_TYPE_BIOS, firmware);
+    if (!fname || load_image_mr(fname, rom) < 0) {
+        error_report("k706: could not load EL3 firmware '%s'", firmware);
+        exit(1);
+    }
+    g_free(fname);
+
+    memory_region_init_ram(ram, NULL, "k706.secure-ram", K706_SECURE_RAM_SIZE,
+                           &error_fatal);
+    memory_region_add_subregion(secure_sysmem, K706_SECURE_RAM, ram);
+
+    uart = qdev_new(TYPE_PL011);
+    qdev_prop_set_chr(uart, "chardev", serial_hd(2));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(uart), &error_fatal);
+    memory_region_add_subregion(secure_sysmem, K706_SECURE_UART,
+                                sysbus_mmio_get_region(SYS_BUS_DEVICE(uart), 0));
+
+    gpio = qdev_new("pl061");
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(gpio), &error_fatal);
+    memory_region_add_subregion(secure_sysmem, K706_SECURE_GPIO,
+                                sysbus_mmio_get_region(SYS_BUS_DEVICE(gpio), 0));
+    pwr = sysbus_create_simple("gpio-pwr", -1, NULL);
+    qdev_connect_gpio_out(gpio, 0, qdev_get_gpio_in_named(pwr, "shutdown", 0));
+    qdev_connect_gpio_out(gpio, 1, qdev_get_gpio_in_named(pwr, "reset", 0));
+}
+
+static void k706_init(MachineState *machine)
+{
+    K706MachineState *kms = K706_MACHINE(machine);
+    MemoryRegion *sysmem = get_system_memory();
+    MemoryRegion *secure_sysmem = g_new(MemoryRegion, 1);
+    unsigned int n;
+
+    if (machine->ram_size > K706_DRAM_MAX) {
+        error_report("k706: at most 0x%llx bytes of DRAM (original memory node)",
+                     (unsigned long long)K706_DRAM_MAX);
+        exit(1);
+    }
+
+    /* Secure view: system memory at low priority plus secure-only devices. */
+    memory_region_init(secure_sysmem, OBJECT(machine), "k706.secure-memory",
+                       UINT64_MAX);
+    memory_region_add_subregion_overlap(secure_sysmem, 0, sysmem, -1);
+
+    for (n = 0; n < machine->smp.cpus; n++) {
+        Object *cpuobj = object_new(machine->cpu_type);
+
+        object_property_set_int(cpuobj, "mp-affinity", (uint64_t)n << 8,
+                                &error_abort);
+        if (object_property_find(cpuobj, "has_el3")) {
+            object_property_set_bool(cpuobj, "has_el3", true, &error_fatal);
+        }
+        if (object_property_find(cpuobj, "has_el2")) {
+            object_property_set_bool(cpuobj, "has_el2", false, &error_fatal);
+        }
+        object_property_set_int(cpuobj, "cntfrq", K706_CNTFRQ_HZ, &error_abort);
+        object_property_set_link(cpuobj, "memory", OBJECT(sysmem), &error_abort);
+        object_property_set_link(cpuobj, "secure-memory", OBJECT(secure_sysmem),
+                                 &error_abort);
+        qdev_realize(DEVICE(cpuobj), NULL, &error_fatal);
+        object_unref(cpuobj);
+    }
+
+    memory_region_add_subregion(sysmem, K706_DRAM, machine->ram);
+    k706_create_secure_devices(secure_sysmem, machine->firmware);
+    k706_create_gic(kms, sysmem);
+    k706_create_sprd_uart(kms, K706_UART0, K706_SPI_UART0, serial_hd(0));
+    k706_create_sprd_uart(kms, K706_UART1, K706_SPI_UART1, serial_hd(1));
+    k706_create_emmc(kms);
+}
+
+static void k706_class_init(ObjectClass *oc, const void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+    static const char * const valid_cpu_types[] = {
+        ARM_CPU_TYPE_NAME("cortex-a55"),
+        ARM_CPU_TYPE_NAME("cortex-a76"),
+        ARM_CPU_TYPE_NAME("max"),
+        NULL,
+    };
+
+    mc->desc = "ROCO K706 (UNISOC UMS512) testbench: original addresses, "
+               "modelled devices only";
+    mc->init = k706_init;
+    mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a55");
+    mc->valid_cpu_types = valid_cpu_types;
+    mc->max_cpus = K706_GICR_SIZE / GICV3_REDIST_SIZE;
+    mc->default_cpus = 4;
+    mc->default_ram_size = 2 * GiB;
+    mc->default_ram_id = "k706.ram";
+    mc->minimum_page_bits = 12;
+    mc->block_default_type = IF_SD;
+    mc->no_cdrom = 1;
+}
+
+static const TypeInfo k706_machine_info = {
+    .name = TYPE_K706_MACHINE,
+    .parent = TYPE_MACHINE,
+    .instance_size = sizeof(K706MachineState),
+    .class_init = k706_class_init,
+    .interfaces = aarch64_machine_interfaces,
+};
+
+static void k706_machine_register(void)
+{
+    type_register_static(&k706_machine_info);
+}
+
+type_init(k706_machine_register)

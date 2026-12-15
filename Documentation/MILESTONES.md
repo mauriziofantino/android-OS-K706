@@ -25,7 +25,7 @@ Configuration **STOCK** = original Android 10 userspace + original Linux 4.14.13
 |S0 original kernel instruction execution|VERIFIED|Original Image (`2c944a86…0776`) runs at EL1; 331-record printk ring read from guest RAM through kallsyms. E-S3-SYMBOLS, E-S3-UNDEF|
 |S1 EL3/PSCI integration and SMP|VERIFIED (authored monitor)|PSCI 1.0 over SMC, SiP `0x82000100` answered `SMC_UNK`, 4 CPUs via `CPU_ON`. Not the original secure monitor or Trusty. E-S3-VSM, E-S3-SMP|
 |S2 original Android first-stage init|VERIFIED|`init: init first stage started!`, fstab read, waits for `metadata` and `super`. E-S3-INIT|
-|S3 kernel detects virtual eMMC|TODO|W-26/W-27: SDHC r11p1 model at `0x71400000` + eMMC with original GPT geometry|
+|S3 kernel detects virtual eMMC|TODO|W-26/W-27: eMMC image verified (E-S3-EMMC); SDHC r11p1 model and `k706` machine written but not yet built (E-S3-QEMU-CFG)|
 |S4 `metadata` and `super` discovery|TODO|First-stage `InitRequiredDevices` must succeed on the unmodified ramdisk fstab|
 |S5 logical partition mounting|TODO|Original `super` metadata, dm-linear, AVB policy outcome recorded|
 |S6 second-stage init|TODO|After switch-root to the original system|

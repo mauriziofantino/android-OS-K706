@@ -1,0 +1,374 @@
+/*
+ * UNISOC (Spreadtrum) SPRD UART model for the K706 NEXT testbench.
+ *
+ * Register semantics follow the original UMS512 Linux 4.14.133 driver
+ * drivers/tty/serial/sprd_serial.c (MotorolaMobilityLLC/kernel-sprd@28b19e34):
+ *   0x00 TXD   0x04 RXD   0x08 LSR   0x0c STS1 (RX count [7:0], TX count [15:8])
+ *   0x10 IEN   0x14 ICLR  0x18 LCR   0x1c CTL1 (RX timeout threshold [13:9])
+ *   0x20 CTL2 (RX full threshold [6:0], TX empty threshold [14:8])
+ *   0x24 CLKD0 0x28 CLKD1 (divisor = CLKD0[15:0] | CLKD1[4:0] << 16)
+ *   0x2c IMSR (masked interrupt status)
+ * Interrupt sources: RX FIFO >= threshold (bit 0), TX FIFO <= threshold (bit 1),
+ * break (bit 7), receive timeout (bit 13).
+ *
+ * Fidelity: behavioural. Transmission drains immediately to the chardev, so the
+ * TX FIFO count is always 0; reception uses a 128-byte FIFO; the receive timeout
+ * fires after the programmed number of character times at the programmed baud
+ * rate (virtual clock). Electrical and bit-level timing are not modelled.
+ * Accesses to offsets the driver does not use are logged as unimplemented and
+ * read as zero.
+ *
+ * Copyright (c) 2026 K706 NEXT Engineering
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+#include "qapi/error.h"
+#include "hw/char/sprd_uart.h"
+#include "hw/core/irq.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-properties-system.h"
+#include "chardev/char-serial.h"
+#include "migration/vmstate.h"
+#include "qemu/log.h"
+#include "qemu/module.h"
+
+#define R_TXD   0x00
+#define R_RXD   0x04
+#define R_LSR   0x08
+#define R_STS1  0x0c
+#define R_IEN   0x10
+#define R_ICLR  0x14
+#define R_LCR   0x18
+#define R_CTL1  0x1c
+#define R_CTL2  0x20
+#define R_CLKD0 0x24
+#define R_CLKD1 0x28
+#define R_IMSR  0x2c
+
+#define INT_RX_FULL  (1u << 0)
+#define INT_TX_EMPTY (1u << 1)
+#define INT_BREAK    (1u << 7)
+#define INT_TIMEOUT  (1u << 13)
+#define LSR_OE       (1u << 4)
+#define LSR_BI       (1u << 7)
+
+static unsigned sprd_uart_rx_threshold(SPRDUARTState *s)
+{
+    unsigned threshold = s->ctl2 & 0x7f;
+
+    return threshold ? threshold : 1;
+}
+
+static uint32_t sprd_uart_raw(SPRDUARTState *s)
+{
+    uint32_t raw = s->latched & (INT_BREAK | INT_TIMEOUT);
+
+    if (fifo8_num_used(&s->rx_fifo) >= sprd_uart_rx_threshold(s)) {
+        raw |= INT_RX_FULL;
+    }
+    /* TX drains immediately: count 0 is always <= the empty threshold. */
+    raw |= INT_TX_EMPTY;
+    return raw;
+}
+
+static void sprd_uart_update(SPRDUARTState *s)
+{
+    qemu_set_irq(s->irq, (sprd_uart_raw(s) & s->ien) != 0);
+}
+
+static uint32_t sprd_uart_divisor(SPRDUARTState *s)
+{
+    return (s->clkd0 & 0xffff) | ((s->clkd1 & 0x1f) << 16);
+}
+
+static int64_t sprd_uart_char_ns(SPRDUARTState *s)
+{
+    uint32_t divisor = sprd_uart_divisor(s);
+    uint64_t baud = divisor ? s->clock_hz / divisor : 115200;
+
+    if (!baud) {
+        baud = 115200;
+    }
+    return (int64_t)(10ULL * NANOSECONDS_PER_SECOND / baud);
+}
+
+static void sprd_uart_params(SPRDUARTState *s)
+{
+    QEMUSerialSetParams params;
+    uint32_t divisor = sprd_uart_divisor(s);
+
+    if (!divisor) {
+        return;
+    }
+    params.speed = s->clock_hz / divisor;
+    params.data_bits = 5 + ((s->lcr >> 2) & 3);
+    params.stop_bits = ((s->lcr >> 4) & 3) == 3 ? 2 : 1;
+    if (s->lcr & 0x2) {
+        params.parity = (s->lcr & 0x1) ? 'O' : 'E';
+    } else {
+        params.parity = 'N';
+    }
+    qemu_chr_fe_ioctl(&s->chr, CHR_IOCTL_SERIAL_SET_PARAMS, &params);
+}
+
+static void sprd_uart_arm_timeout(SPRDUARTState *s)
+{
+    unsigned chars = (s->ctl1 >> 9) & 0x1f;
+
+    timer_mod(s->rx_timeout, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              (int64_t)(chars ? chars : 1) * sprd_uart_char_ns(s));
+}
+
+static void sprd_uart_timeout(void *opaque)
+{
+    SPRDUARTState *s = SPRD_UART(opaque);
+
+    if (!fifo8_is_empty(&s->rx_fifo)) {
+        s->latched |= INT_TIMEOUT;
+        sprd_uart_update(s);
+    }
+}
+
+static uint64_t sprd_uart_read(void *opaque, hwaddr offset, unsigned size)
+{
+    SPRDUARTState *s = SPRD_UART(opaque);
+    uint32_t value = 0;
+
+    switch (offset) {
+    case R_RXD:
+        if (!fifo8_is_empty(&s->rx_fifo)) {
+            value = fifo8_pop(&s->rx_fifo);
+            qemu_chr_fe_accept_input(&s->chr);
+        } else {
+            qemu_log_mask(LOG_GUEST_ERROR, "sprd-uart: RXD read with empty FIFO\n");
+        }
+        sprd_uart_update(s);
+        break;
+    case R_LSR:
+        value = s->lsr;
+        s->lsr = 0;
+        break;
+    case R_STS1:
+        value = fifo8_num_used(&s->rx_fifo) & 0xff;      /* TX count is 0 */
+        break;
+    case R_IEN:
+        value = s->ien;
+        break;
+    case R_LCR:
+        value = s->lcr;
+        break;
+    case R_CTL1:
+        value = s->ctl1;
+        break;
+    case R_CTL2:
+        value = s->ctl2;
+        break;
+    case R_CLKD0:
+        value = s->clkd0;
+        break;
+    case R_CLKD1:
+        value = s->clkd1;
+        break;
+    case R_IMSR:
+        value = sprd_uart_raw(s) & s->ien;
+        break;
+    default:
+        qemu_log_mask(LOG_UNIMP, "sprd-uart: read of unmodelled offset 0x%" HWADDR_PRIx "\n",
+                      offset);
+        break;
+    }
+    return value;
+}
+
+static void sprd_uart_write(void *opaque, hwaddr offset, uint64_t value, unsigned size)
+{
+    SPRDUARTState *s = SPRD_UART(opaque);
+    uint8_t ch;
+
+    switch (offset) {
+    case R_TXD:
+        ch = value;
+        /* Blocking write; the guest-visible TX FIFO never fills. */
+        qemu_chr_fe_write_all(&s->chr, &ch, 1);
+        s->tx_bytes++;
+        break;
+    case R_IEN:
+        s->ien = value;
+        break;
+    case R_ICLR:
+        s->latched &= ~(value & (INT_BREAK | INT_TIMEOUT));
+        break;
+    case R_LCR:
+        s->lcr = value;
+        sprd_uart_params(s);
+        break;
+    case R_CTL1:
+        s->ctl1 = value;
+        break;
+    case R_CTL2:
+        s->ctl2 = value;
+        break;
+    case R_CLKD0:
+        s->clkd0 = value;
+        sprd_uart_params(s);
+        break;
+    case R_CLKD1:
+        s->clkd1 = value;
+        sprd_uart_params(s);
+        break;
+    case R_RXD:
+    case R_LSR:
+    case R_STS1:
+    case R_IMSR:
+        qemu_log_mask(LOG_GUEST_ERROR, "sprd-uart: write to read-only offset 0x%" HWADDR_PRIx "\n",
+                      offset);
+        break;
+    default:
+        qemu_log_mask(LOG_UNIMP, "sprd-uart: write of unmodelled offset 0x%" HWADDR_PRIx
+                      " value 0x%" PRIx64 "\n", offset, value);
+        break;
+    }
+    sprd_uart_update(s);
+}
+
+static const MemoryRegionOps sprd_uart_ops = {
+    .read = sprd_uart_read,
+    .write = sprd_uart_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = {
+        .min_access_size = 4,
+        .max_access_size = 4,
+    },
+};
+
+static int sprd_uart_can_receive(void *opaque)
+{
+    SPRDUARTState *s = SPRD_UART(opaque);
+
+    return fifo8_num_free(&s->rx_fifo);
+}
+
+static void sprd_uart_receive(void *opaque, const uint8_t *buf, int size)
+{
+    SPRDUARTState *s = SPRD_UART(opaque);
+    int i;
+
+    for (i = 0; i < size; i++) {
+        if (fifo8_is_full(&s->rx_fifo)) {
+            s->lsr |= LSR_OE;
+            break;
+        }
+        fifo8_push(&s->rx_fifo, buf[i]);
+        s->rx_bytes++;
+    }
+    sprd_uart_arm_timeout(s);
+    sprd_uart_update(s);
+}
+
+static void sprd_uart_event(void *opaque, QEMUChrEvent event)
+{
+    SPRDUARTState *s = SPRD_UART(opaque);
+
+    if (event == CHR_EVENT_BREAK) {
+        s->latched |= INT_BREAK;
+        s->lsr |= LSR_BI;
+        sprd_uart_update(s);
+    }
+}
+
+static void sprd_uart_reset(DeviceState *dev)
+{
+    SPRDUARTState *s = SPRD_UART(dev);
+
+    s->ien = 0;
+    s->latched = 0;
+    s->lsr = 0;
+    s->lcr = 0;
+    s->ctl1 = 0;
+    s->ctl2 = 0;
+    s->clkd0 = 0;
+    s->clkd1 = 0;
+    fifo8_reset(&s->rx_fifo);
+    timer_del(s->rx_timeout);
+    sprd_uart_update(s);
+}
+
+static void sprd_uart_init(Object *obj)
+{
+    SPRDUARTState *s = SPRD_UART(obj);
+
+    memory_region_init_io(&s->iomem, obj, &sprd_uart_ops, s, "sprd-uart", 0x100);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
+    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+    fifo8_create(&s->rx_fifo, SPRD_UART_FIFO_SIZE);
+    s->rx_timeout = timer_new_ns(QEMU_CLOCK_VIRTUAL, sprd_uart_timeout, s);
+}
+
+static void sprd_uart_finalize(Object *obj)
+{
+    SPRDUARTState *s = SPRD_UART(obj);
+
+    timer_free(s->rx_timeout);
+    fifo8_destroy(&s->rx_fifo);
+}
+
+static void sprd_uart_realize(DeviceState *dev, Error **errp)
+{
+    SPRDUARTState *s = SPRD_UART(dev);
+
+    qemu_chr_fe_set_handlers(&s->chr, sprd_uart_can_receive, sprd_uart_receive,
+                             sprd_uart_event, NULL, s, NULL, true);
+}
+
+static const VMStateDescription vmstate_sprd_uart = {
+    .name = TYPE_SPRD_UART,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(ien, SPRDUARTState),
+        VMSTATE_UINT32(latched, SPRDUARTState),
+        VMSTATE_UINT32(lsr, SPRDUARTState),
+        VMSTATE_UINT32(lcr, SPRDUARTState),
+        VMSTATE_UINT32(ctl1, SPRDUARTState),
+        VMSTATE_UINT32(ctl2, SPRDUARTState),
+        VMSTATE_UINT32(clkd0, SPRDUARTState),
+        VMSTATE_UINT32(clkd1, SPRDUARTState),
+        VMSTATE_FIFO8(rx_fifo, SPRDUARTState),
+        VMSTATE_TIMER_PTR(rx_timeout, SPRDUARTState),
+        VMSTATE_UINT64(tx_bytes, SPRDUARTState),
+        VMSTATE_UINT64(rx_bytes, SPRDUARTState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static const Property sprd_uart_properties[] = {
+    DEFINE_PROP_CHR("chardev", SPRDUARTState, chr),
+    DEFINE_PROP_UINT32("clock-frequency", SPRDUARTState, clock_hz, 26000000),
+};
+
+static void sprd_uart_class_init(ObjectClass *oc, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(oc);
+
+    dc->realize = sprd_uart_realize;
+    dc->vmsd = &vmstate_sprd_uart;
+    device_class_set_legacy_reset(dc, sprd_uart_reset);
+    device_class_set_props(dc, sprd_uart_properties);
+}
+
+static const TypeInfo sprd_uart_info = {
+    .name = TYPE_SPRD_UART,
+    .parent = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(SPRDUARTState),
+    .instance_init = sprd_uart_init,
+    .instance_finalize = sprd_uart_finalize,
+    .class_init = sprd_uart_class_init,
+};
+
+static void sprd_uart_register_types(void)
+{
+    type_register_static(&sprd_uart_info);
+}
+
+type_init(sprd_uart_register_types)

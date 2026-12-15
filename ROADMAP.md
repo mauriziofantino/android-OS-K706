@@ -20,6 +20,8 @@ Configurazioni mantenute: **STOCK** (Android 10 + Linux 4.14.133 originali), **A
 
 **Criterio di uscita:** ogni checkpoint da S0 a S13 della [milestone STOCK](Documentation/MILESTONES.md) è dimostrato da una ricevuta. Il first-stage init da solo **non** completa la baseline.
 
+**Stato al checkpoint 3b:** toolchain, sorgenti QEMU ed eMMC pronti; la compilazione attende tre dipendenze Python offline. Istruzioni di ripresa nel [passaggio di consegne](CHATGPT_HANDOFF.md).
+
 ### A · Portare Android 16 sul banco — W-09, W-23, W-10
 
 1. Acquisire, previa autorizzazione, una coppia ufficiale di artefatti Cuttlefish ARM64 e strumenti host con lo stesso ID di build. Registrare origine, hash, architettura host, API, dimensione di pagina e compatibilità KMI.

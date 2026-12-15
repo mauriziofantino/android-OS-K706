@@ -59,6 +59,9 @@ STAGES = [
     ('kernel-sip', 'sprd_sip: SPRD SIP SVC'),
     ('kernel-initcalls-done', 'Freeing unused kernel memory'),
     ('android-first-stage', 'init: init first stage started!'),
+    ('kernel-emmc', 'mmcblk0: mmc0:'),
+    ('kernel-gpt', 'mmcblk0: p1'),
+    ('android-super-mapped', 'Created logical partition'),
     ('android-first-stage-mount', 'init: Switching root to'),
     ('android-second-stage', 'init: init second stage started!'),
     ('android-boot-completed', 'sys.boot_completed=1'),
@@ -97,15 +100,27 @@ def build_vsm(folder):
         if child.returncode:
             raise RuntimeError(f'VSM build failed: {child.stderr[-800:]}')
     binary = (folder / 'vsm.bin').read_bytes()
-    if binary[0x40:0x48] != b'K706VSM1':
+    if binary[0x40:0x48] != b'K706VSM2':
         raise RuntimeError('VSM parameter block missing')
     return binary, log
 
 
-def patch_vsm(binary, entry, dtb):
+VSM_FIELDS = {'entry': 0x48, 'dtb': 0x50, 'uart': 0x58, 'gpio': 0x60, 'gicd': 0x68, 'gicr': 0x70, 'cpu_shift': 0x78}
+
+
+def patch_vsm(binary, entry, dtb, **platform):
+    """Fill the K706VSM2 parameter block; unspecified platform fields keep the QEMU virt defaults."""
     data = bytearray(binary)
-    struct.pack_into('<QQ', data, 0x48, entry, dtb)
+    if data[0x40:0x48] != b'K706VSM2':
+        raise ValueError('unexpected VSM parameter block')
+    for name, value in dict(platform, entry=entry, dtb=dtb).items():
+        struct.pack_into('<Q', data, VSM_FIELDS[name], value)
     return bytes(data)
+
+
+def load_runtime_dtb(firmware=FIRMWARE):
+    with zipfile.ZipFile(firmware) as archive:
+        return archive.read('boot/runtime.dtb')
 
 
 def load_stock(firmware=FIRMWARE):
@@ -177,13 +192,14 @@ def registers(text):
 class StockRun:
     def __init__(self, profile='vsm', seconds=25.0, smp=1, mem=1024, cpu='cortex-a55',
                  bootargs=DEFAULT_ARGS, samples=(3.0, 10.0), firmware=FIRMWARE, vault=VAULT, icount=False):
-        if profile not in ('vsm', 'no-monitor'):
+        if profile not in ('vsm', 'no-monitor', 'k706'):
             raise ValueError(profile)
         self.profile, self.seconds, self.smp, self.mem, self.cpu = profile, seconds, smp, mem, cpu
         self.bootargs, self.samples, self.vault, self.icount = bootargs, samples, vault, icount
         self.image, self.ramdisk = load_stock(firmware)
         self.symbols = Kallsyms.from_image(self.image)
-        self.phys_text = KERNEL_ADDR if profile == 'vsm' else 0x40080000
+        self.phys_text = {'vsm': KERNEL_ADDR, 'no-monitor': 0x40080000, 'k706': K706_KERNEL}[profile]
+        self.firmware = firmware
 
     # ------------------------------------------------------------ helpers
     def symbol(self, address):
@@ -225,6 +241,13 @@ class StockRun:
         if self.profile == 'no-monitor':
             return [QEMU, '-machine', PLAIN_MACHINE, *common, '-kernel', 'Image', '-initrd', 'rd.gz',
                     '-append', self.bootargs, '-serial', 'file:ns-uart.log']
+        if self.profile == 'k706':
+            return [K706_QEMU, '-machine', 'k706', *common, '-bios', 'vsm.bin',
+                    '-device', f'loader,file=Image,addr={K706_KERNEL:#x},force-raw=on',
+                    '-device', f'loader,file=rd.gz,addr={K706_INITRD:#x},force-raw=on',
+                    '-device', f'loader,file=board.dtb,addr={K706_DTB:#x},force-raw=on',
+                    '-drive', f'if=sd,index=0,format=qcow2,file={self.overlay}',
+                    '-serial', 'file:ttyS0.log', '-serial', 'file:console.log', '-serial', 'file:vsm.log']
         return [QEMU, '-machine', SECURE_MACHINE, *common, '-bios', 'vsm.bin',
                 '-device', f'loader,file=Image,addr={KERNEL_ADDR:#x},force-raw=on',
                 '-device', f'loader,file=rd.gz,addr={INITRD_ADDR:#x},force-raw=on',
@@ -277,6 +300,16 @@ class StockRun:
             folder = Path(folder)
             (folder / 'Image').write_bytes(self.image)
             (folder / 'rd.gz').write_bytes(self.ramdisk)
+            if self.profile == 'k706':
+                from Emulation import emmc
+                binary, result['vsm_build'] = build_vsm(folder)
+                (folder / 'vsm.bin').write_bytes(patch_vsm(binary, K706_KERNEL, K706_DTB, **K706_PLATFORM))
+                dtb, result['dtb_edits'] = derive_k706_dtb(load_runtime_dtb(self.firmware), self.mem << 20,
+                                                           self.smp, len(self.ramdisk))
+                (folder / 'board.dtb').write_bytes(dtb)
+                K706_RUNS.mkdir(parents=True, exist_ok=True)
+                self.overlay = emmc.overlay(K706_RUNS / 'last-stock.qcow2')
+                result['emmc'] = {'base': str(emmc.BASE_IMAGE), 'overlay': str(self.overlay)}
             if self.profile == 'vsm':
                 binary, result['vsm_build'] = build_vsm(folder)
                 vsm = patch_vsm(binary, KERNEL_ADDR, DTB_ADDR)
@@ -285,7 +318,10 @@ class StockRun:
                 (folder / 'vsm.bin').write_bytes(vsm)
             result['inputs'] = {name: sha256((folder / name).read_bytes()) for name in
                                 ('Image', 'rd.gz', 'board.dtb', 'vsm.bin') if (folder / name).exists()}
-            result['qemu'] = {'path': str(QEMU), 'sha256': sha256(QEMU.read_bytes())}
+            qemu = K706_QEMU if self.profile == 'k706' else QEMU
+            result['qemu'] = {'path': str(qemu), 'sha256': sha256(qemu.read_bytes())}
+            if self.profile == 'k706':
+                result['target'] = 'custom QEMU k706 machine: UMS512 addresses for GICv3, SPRD UART, SDHC r11p1, DRAM'
             argv = self.argv()
             result['argv'] = [str(a) for a in argv]
             vm = Qmp(argv, folder)
@@ -314,7 +350,8 @@ class StockRun:
                 vm.close()
                 result['stderr'] = b''.join(vm.errors).decode('utf-8', 'replace')[-1500:]
             logs = {name: (folder / name).read_bytes() for name in
-                    ('vsm.log', 'ns-uart.log', 'mmio.log', 'ring.bin', 'board.dtb') if (folder / name).exists()}
+                    ('vsm.log', 'ns-uart.log', 'console.log', 'ttyS0.log', 'mmio.log', 'ring.bin', 'board.dtb')
+                    if (folder / name).exists()}
         result['vsm_log'] = logs.get('vsm.log', b'').decode('utf-8', 'replace').splitlines()
         result.update(classify(result['dmesg'] if 'dmesg' in result else [], result['vsm_log'], result['frames']
                                if 'frames' in result else []))
@@ -327,6 +364,81 @@ class StockRun:
         return result
 
 
+# ---------------------------------------------------------------- K706 machine profile (custom QEMU)
+K706_QEMU = LOCAL / 'k706-qemu' / 'bin' / 'qemu-k706-system-aarch64.exe'
+K706_RUNS = LOCAL / 'k706-qemu' / 'runs'
+K706_KERNEL = 0x80080000          # original DRAM base + text_offset
+K706_DTB = 0x83000000             # below the first reserved region (audio-mem 0x87400000)
+K706_INITRD = 0x84000000
+K706_PLATFORM = {'uart': 0x0F000000, 'gpio': 0x0F010000, 'gicd': 0x12000000, 'gicr': 0x12040000, 'cpu_shift': 8}
+K706_KEEP = ('/soc/ap-apb/serial@70000000', '/soc/ap-apb/serial@70100000', '/soc/ap-apb/sdio@71400000',
+             '/interrupt-controller@12000000', '/timer', '/psci', '/firmware/android', '/firmware/android/vbmeta')
+# Original boot arguments that carry function, not identity. Everything else is dropped.
+K706_BOOTARGS = ('earlycon', 'console', 'init', 'root', 'rw', 'androidboot.hardware', 'androidboot.dtbo_idx',
+                 'printk.devkmsg', 'androidboot.boot_devices', 'swiotlb', 'androidboot.verifiedbootstate',
+                 'androidboot.flash.locked', 'androidboot.vbmeta.device', 'androidboot.vbmeta.avb_version',
+                 'androidboot.vbmeta.device_state', 'androidboot.vbmeta.hash_alg', 'androidboot.vbmeta.size',
+                 'androidboot.vbmeta.digest', 'androidboot.vbmeta.invalidate_on_error', 'androidboot.veritymode')
+
+
+def k706_bootargs(original):
+    kept = [arg for arg in original.split() if arg.split('=', 1)[0] in K706_BOOTARGS]
+    return ' '.join(kept + ['loglevel=8'])
+
+
+def derive_k706_dtb(original, ram_bytes, smp, initrd_size):
+    """Original runtime DT adapted to the k706 machine; returns (blob, edits). Private: stays under Local/."""
+    tree = fdt.Tree.parse(original)
+    edits = []
+    root = tree.root
+    if root.delete('serial-number'):
+        edits.append('/: serial-number removed (device identifier)')
+    chosen = tree.find('/chosen')
+    original_args = chosen.text('bootargs') or ''
+    for prop in [k for k, _ in chosen.props]:
+        chosen.delete(prop)
+    chosen.set('bootargs', k706_bootargs(original_args))
+    chosen.set('linux,initrd-start', struct.pack('>Q', K706_INITRD))
+    chosen.set('linux,initrd-end', struct.pack('>Q', K706_INITRD + initrd_size))
+    edits.append('/chosen: rebuilt; bootargs = allowlisted original keys + loglevel=8; initrd at %#x' % K706_INITRD)
+    tree.find('/memory').set('reg', [0, 0x80000000, ram_bytes >> 32, ram_bytes & 0xFFFFFFFF])
+    edits.append('/memory: reg = 0x80000000 + %#x (guest RAM; original 0x17ffff000)' % ram_bytes)
+    cpus = tree.find('/cpus')
+    keep_cpus = {'cpu@%x' % (n << 8) for n in range(smp)}
+    removed = [c.name for c in cpus.children if c.name not in keep_cpus]
+    cpus.children = [c for c in cpus.children if c.name in keep_cpus]
+    for cpu in cpus.children:
+        if cpu.delete('cpu-idle-states'):
+            edits.append(f'/cpus/{cpu.name}: cpu-idle-states removed (PSCI CPU_SUSPEND not modelled)')
+    edits.append('/cpus: kept %s, removed %s (incl. cpu-map)' % (sorted(keep_cpus), removed))
+    phandles = [struct.unpack('>I', n.get('phandle'))[0] for _, n in root.walk() if n.has('phandle')]
+    clock = root.child('k706-clk26m', create=True)
+    clock.set('compatible', 'fixed-clock')
+    clock.set('#clock-cells', 0)
+    clock.set('clock-frequency', 26000000)
+    clock.set('clock-output-names', 'k706_ext_26m')
+    clock.set('phandle', max(phandles) + 1)
+    edits.append('/k706-clk26m: fixed 26 MHz clock added (no UMS512 clock-controller model)')
+    for path in ('/soc/ap-apb/serial@70000000', '/soc/ap-apb/serial@70100000'):
+        tree.find(path).set('clocks', [max(phandles) + 1] * 3)
+        edits.append(f'{path}: clocks enable/uart/source -> k706-clk26m')
+    sdio = tree.find('/soc/ap-apb/sdio@71400000')
+    if sdio.delete('vmmc-supply'):
+        edits.append('/soc/ap-apb/sdio@71400000: vmmc-supply removed (no SC2730 PMIC model)')
+    keep = set(K706_KEEP) | {'/k706-clk26m'}
+    ancestors = {'/'.join(p.split('/')[:i]) or '/' for p in keep for i in range(1, p.count('/') + 1)}
+    disabled = 0
+    for path, node in root.walk():
+        if path in keep or path in ancestors or path.startswith(('/cpus', '/reserved-memory', '/memory', '/chosen',
+                                                                  '/aliases')):
+            continue
+        if node.has('compatible') and node.text('status') != 'disabled':
+            node.set('status', 'disabled')
+            disabled += 1
+    edits.append(f'{disabled} other compatible nodes set status = "disabled" (no model)')
+    return tree.serialize(), edits
+
+
 def classify(dmesg, vsm_log, frames):
     """Stage reached plus the blocker class, from evidence only (never from expectations)."""
     text = '\n'.join(dmesg)
@@ -335,14 +447,22 @@ def classify(dmesg, vsm_log, frames):
     smc = [line for line in vsm_log if line.startswith('VSM smc')]
     unmodelled = sorted({line.split('fid=')[1][:16] for line in smc if 'unmodelled' in line})
     blocker, failure = None, None
-    if 'PC is at __arm_smccc_smc' in text:
+    abort = next((line for line in dmesg if 'Synchronous External Abort' in line), None)
+    if abort:
+        blocker = 'external abort (unmodelled MMIO): ' + abort.split('> ', 1)[-1]
+        failure = 'missing-peripheral-model'
+    elif 'PC is at __arm_smccc_smc' in text:
         blocker = 'SMC executed without EL3 firmware (UNDEFINED); first caller sprd_sip_svc_init'
         failure = 'emulator-limitation'
     elif 'partition(s) not found after polling timeout' in text:
         missing = text.split('partition(s) not found after polling timeout:')[1].splitlines()[0].strip()
-        blocker = ('first-stage mount: no block device for ' + missing +
-                   ' (stock kernel storage: MMC_SPRD_SDHCR11 or USB EHCI/OHCI platform only)')
-        failure = 'missing-peripheral-model'
+        if 'mmcblk0' in text:
+            blocker = 'first-stage mount: eMMC present but no by-name device for ' + missing
+            failure = 'unknown'
+        else:
+            blocker = ('first-stage mount: no block device for ' + missing +
+                       ' (stock kernel storage: MMC_SPRD_SDHCR11 or USB EHCI/OHCI platform only)')
+            failure = 'missing-peripheral-model'
     elif 'Kernel panic' in text:
         blocker = next(line for line in dmesg if 'Kernel panic' in line)
         failure = 'unknown'
@@ -372,7 +492,7 @@ def determinism(seconds=20.0, vault=VAULT):
 
 def main():
     parser = argparse.ArgumentParser(description='Run the original K706 kernel + ramdisk (STOCK, Strategy A)')
-    parser.add_argument('--profile', choices=('vsm', 'no-monitor'), default='vsm')
+    parser.add_argument('--profile', choices=('vsm', 'no-monitor', 'k706'), default='vsm')
     parser.add_argument('--seconds', type=float, default=25.0)
     parser.add_argument('--smp', type=int, default=1)
     parser.add_argument('--mem', type=int, default=1024)

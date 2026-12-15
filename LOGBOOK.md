@@ -4,6 +4,23 @@
 
 Diario in ordine cronologico inverso. Le date delle prove seguono i registri UTC del laboratorio. I riferimenti `E-…` rimandano al [registro delle evidenze](Documentation/EVIDENCE_REGISTER.csv). I dati grezzi restano locali: un riferimento a una traccia non indica che l’archivio sia distribuito da GitHub.
 
+## 2026-12-15 · Sessione 3b — QEMU personalizzato ed eMMC originale (checkpoint)
+
+**Base:** `92c0529` · **Attività:** W-26, W-27, W-28 · **Milestone:** MS (STOCK S3–S5 in preparazione).
+
+| Passo | Esito | Note |
+|---|---|---|
+| Toolchain MSYS2 UCRT64 in `Local/msys64` | Riuscito (1,38 GB) | Versioni dei pacchetti fissate in `Emulation/QEMU/toolchain.lock.json`. L’inizializzazione del portachiavi non avviene in modo non interattivo: ora è esplicita |
+| Sorgente QEMU 11.1.4 | Riuscito | SHA-256 `2ec793f6…7458`; firma OpenPGP valida, chiave `CEAC…B584` scaricata e non certificata in modo indipendente |
+| Macchina `k706`, UART SPRD e SDHC r11p1 | Scritti, **non ancora compilati** | Indirizzi UMS512 originali; indirizzi non modellati senza dispositivo, quindi un accesso produce un abort |
+| eMMC virtuale | Verificata | BOOT0/1, GPT originale e 45 partizioni: 49 regioni identiche byte per byte; `userdata` sintetica (zero), RPMB assente |
+| `configure` | **Bloccato** | Risolto il problema degli spazi nel percorso (nomi 8.3 e patch 0000). Ora mancano `setuptools`, `wheel` e `pip` per installare offline il pacchetto `qemu.qmp` incluso |
+| Regressione | 64 su 64 e 24 su 24 | Monitor EL3 v2 riverificato su `virt` |
+
+**Errori trovati e corretti prima dell’uso:** pin di spegnimento e riavvio del monitor EL3 invertiti; `git apply` saltava in silenzio tutte le patch perché l’albero QEMU sta dentro il repository del progetto (ora `GIT_CEILING_DIRECTORIES` e verifica inversa obbligatoria).
+
+**Ripresa:** vedere il checkpoint in [CHATGPT_HANDOFF](CHATGPT_HANDOFF.md). Prossimo passo: `setup`, poi `configure` e `build`, quindi la prima esecuzione STOCK sulla macchina `k706` (gate S3).
+
 ## 2026-12-15 · Sessione 3 — Baseline STOCK: kernel originale fino all’init di Android 10
 
 **Base:** `929fe1a` · **Attività:** W-25 (nuove W-26…W-30) · **Milestone:** MS (STOCK), checkpoint S0–S2.

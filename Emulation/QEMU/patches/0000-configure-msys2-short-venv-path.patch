@@ -1,0 +1,25 @@
+From: K706 NEXT Engineering <k706-engineering@localhost.invalid>
+Subject: [PATCH 0/2] configure: keep the venv interpreter path space-free on MSYS2
+
+The project lives below a Windows path containing spaces. Native tools see the long form,
+so convert the reported venv interpreter to its 8.3 short form with cygpath.
+
+SPDX-License-Identifier: GPL-2.0-or-later
+---
+diff --git a/configure b/configure
+--- a/configure
++++ b/configure
+@@ -942,6 +942,13 @@
+     error_exit "python venv creation failed"
+ fi
+ 
++# K706 NEXT: on MSYS2 the venv interpreter is reported with its long Windows
++# path. Keep its 8.3 form so the unquoted $python and $mkvenv expansions below
++# stay single words when the build directory lies below a path with spaces.
++if command -v cygpath >/dev/null 2>&1; then
++    python="$(cygpath -u "$(cygpath -d "$python")")"
++fi
++
+ # Suppress writing compiled files
+ python="$python -B"
+ mkvenv="$python ${source_path}/python/scripts/mkvenv.py"

@@ -15,7 +15,9 @@
 |STOCK kernel (original 4.14.133 binary)|VERIFIED to STOCK S2|Unmodified Image and ramdisk to original first-stage init; printk ring through kallsyms; `-icount` determinism|UMS512 devices, clocks, PMIC, storage, UART, display, secure world|
 |EL3 monitor (authored VSM)|IMPLEMENTED|PSCI 1.0 subset over SMC, SMP `CPU_ON`, every SMC logged; SiP, OEM and Trusted OS calls answered `SMC_UNK`|Original UNISOC `sml`, Trusty, DVFS, efuse or any vendor service result|
 |STOCK device tree (derived)|IMPLEMENTED|QEMU `virt` tree dumped in the executed mode, plus original-style `/psci` (`smc`) and `/chosen`; every edit recorded in the receipt|Original UMS512 tree; nodes for the modeled K706 machine come later (W-26)|
-|STOCK storage and SPRD UART|TODO|No model yet; blocker recorded|SDHC r11p1, eMMC, SPRD UART registers, FIFO and IRQ (W-27, W-28)|
+|STOCK storage and SPRD UART|TODO|No executed model yet; blocker recorded|SDHC r11p1, eMMC, SPRD UART registers, FIFO and IRQ (W-27, W-28)|
+|k706 machine, SPRD UART, SDHC r11p1 (QEMU sources)|IMPLEMENTED, not built|Written against the original 4.14 drivers and QEMU 11.1.4 APIs|Compilation, register-level behaviour under the original kernel, timing|
+|Virtual eMMC image|VERIFIED|Original GPT and 45 partition working copies byte-identical; userdata synthetic|RPMB, device-unique secure state, electrical/flash timing|
 |CAN, speed, thermal, GNSS, Wi-Fi, BT, USB, camera, mic|TODO|No model acceptance|No success responses generated|
 |Production connector|NOT SUPPORTED|Intentionally absent|No access to a physical unit|
 

@@ -5,16 +5,15 @@
 // kernel requests through SMC, and makes every request observable:
 //   * EL3 bring-up of the non-secure world (SCR_EL3, CPTR_EL3, GICv3 Group-1NS routing),
 //   * PSCI 1.0 subset over the SMC conduit (VERSION, FEATURES, CPU_ON/OFF, AFFINITY_INFO,
-//     MIGRATE_INFO_TYPE, SYSTEM_OFF/RESET through the virt secure PL061 -> gpio-pwr),
+//     MIGRATE_INFO_TYPE, SYSTEM_OFF/RESET through the secure PL061 -> gpio-pwr, pin 0 off, pin 1 reset),
 //   * every other function ID (UNISOC SiP, OEM, Trusted OS, SMCCC arch) answers the
 //     architectural SMC_UNK (-1) and is logged; no vendor success is fabricated.
 // Every SMC is printed on the secure PL011 as one "VSM ..." line (request and result).
-// The parameter block at offset 0x40 holds the non-secure entry point and the DTB address.
+// The parameter block at offset 0x40 (layout K706VSM2) holds the non-secure entry point, the DTB
+// address and the platform description: secure PL011, secure PL061 (gpio-pwr), GICv3 distributor and
+// redistributor bases, and the MPIDR shift selecting the CPU number (0: Aff0 as on QEMU virt,
+// 8: Aff1 as on the UMS512 DynamIQ cluster). Defaults are the QEMU virt addresses.
 
-        .equ UART,          0x09040000      // virt secure UART (PL011), secure-only
-        .equ GPIO,          0x090b0000      // virt secure PL061 -> gpio-pwr (0 reset, 1 off)
-        .equ GICD,          0x08000000
-        .equ GICR,          0x080a0000
         .equ STACKS,        0x0e080000      // secure RAM: 8 x 16 KiB stacks below this
         .equ MAILBOX,       0x0e080000      // secure RAM: 8 x 32-byte CPU records
         .equ LOCK,          0x0e081000
@@ -31,18 +30,25 @@ _start:
 
         .balign 64
 params:                                     // offset 0x40, patched by Emulation/stock.py
-        .ascii  "K706VSM1"
+        .ascii  "K706VSM2"
 ns_entry:
-        .quad   0x40080000
+        .quad   0x40080000                  // 0x48
 ns_dtb:
-        .quad   0x44000000
-        .quad   0
+        .quad   0x44000000                  // 0x50
+uart_base:
+        .quad   0x09040000                  // 0x58 secure PL011 (log)
+gpio_base:
+        .quad   0x090b0000                  // 0x60 secure PL061 -> gpio-pwr (pin 0 off, pin 1 reset)
+gicd_base:
+        .quad   0x08000000                  // 0x68
+gicr_base:
+        .quad   0x080a0000                  // 0x70
+cpu_shift:
+        .quad   0                           // 0x78 MPIDR bit position of the CPU number
 
 reset:
         mrs     x0, mpidr_el1
-        and     x19, x0, #0xff              // Aff0
-        ubfx    x1, x0, #8, #8              // Aff1 (virt: 8 CPUs per cluster)
-        add     x19, x19, x1, lsl #3
+        bl      cpu_number                  // x19 = CPU number
         cmp     x19, #MAX_CPUS
         b.hs    park
         ldr     x2, =STACKS
@@ -134,7 +140,7 @@ mailbox_of_self:
 
 // ---------------------------------------------------------------- GICv3
 gic_redistributor:
-        ldr     x0, =GICR
+        ldr     x0, gicr_base
         add     x0, x0, x19, lsl #17        // 128 KiB per redistributor
         ldr     w1, [x0, #0x14]             // GICR_WAKER
         bic     w1, w1, #2                  // ProcessorSleep = 0
@@ -149,7 +155,7 @@ gic_redistributor:
 
 gic_distributor:
         mov     x9, x30
-        ldr     x0, =GICD
+        ldr     x0, gicd_base
         mov     w1, #0x30                   // ARE_S | ARE_NS
         str     w1, [x0]
         bl      gicd_wait
@@ -176,7 +182,7 @@ gicd_wait:
 
 // ---------------------------------------------------------------- secure PL011
 uart_init:
-        ldr     x0, =UART
+        ldr     x0, uart_base
         mov     w1, #0x70                   // LCR_H: 8 bits, FIFO
         str     w1, [x0, #0x2c]
         mov     w1, #0x301                  // CR: UARTEN | TXE | RXE
@@ -184,7 +190,7 @@ uart_init:
         ret
 
 putc:                                       // w0 = character; clobbers x10, x11
-        ldr     x10, =UART
+        ldr     x10, uart_base
 1:      ldr     w11, [x10, #0x18]           // FR
         tbnz    w11, #5, 1b                 // TXFF
         str     w0, [x10]
@@ -318,9 +324,7 @@ smc_entry:
         mov     x22, x2
         mov     x23, x3
         mrs     x0, mpidr_el1
-        and     x19, x0, #0xff
-        ubfx    x1, x0, #8, #8
-        add     x19, x19, x1, lsl #3
+        bl      cpu_number
         bl      dispatch                    // x0/x1 results, x24 = label
         mov     x25, x0
         mov     x26, x1
@@ -452,17 +456,17 @@ psci_migrate_info:
         ret
 
 psci_off:
-        mov     w17, #0x02
+        mov     w17, #0x01                  // pin 0 -> gpio-pwr "shutdown" (QEMU SECURE_GPIO_POWEROFF)
         b       gpio_power
 psci_reset:
-        mov     w17, #0x01
+        mov     w17, #0x02                  // pin 1 -> gpio-pwr "reset" (QEMU SECURE_GPIO_RESET)
 gpio_power:
         bl      lock
         bl      print_call
         adr     x0, power_text
         bl      puts
         bl      unlock
-        ldr     x10, =GPIO
+        ldr     x10, gpio_base
         mov     w12, #0x03
         str     w12, [x10, #0x400]          // GPIODIR: pins 0 and 1 output
         lsl     w12, w17, #2
@@ -470,10 +474,16 @@ gpio_power:
         str     w17, [x12]                  // GPIODATA[mask] = pin
         b       park
 
-target_index:                               // x21 = MPIDR -> x9 = index or branch out
-        and     x9, x21, #0xff
-        ubfx    x10, x21, #8, #8
-        add     x9, x9, x10, lsl #3
+target_index:                               // x21 = MPIDR -> x9 = CPU number
+        ldr     x10, cpu_shift
+        lsr     x9, x21, x10
+        and     x9, x9, #0xff
+        ret
+
+cpu_number:                                 // x0 = MPIDR -> x19 = CPU number; clobbers x1
+        ldr     x1, cpu_shift
+        lsr     x19, x0, x1
+        and     x19, x19, #0xff
         ret
 
 psci_cpu_on:
@@ -543,7 +553,7 @@ psci_supported:
         .word   0x84000000, 0x8400000a, 0x84000006, 0x84000008, 0x84000009
         .word   0xc4000003, 0x84000003, 0x84000002, 0xc4000004, 0x84000004, 0
 
-banner:       .asciz "VSM K706 virtual secure monitor v1 (authored; not UNISOC sml) entry="
+banner:       .asciz "VSM K706 virtual secure monitor v2 (authored; not UNISOC sml) entry="
 dtb_text:     .asciz " dtb="
 call_text:    .asciz "VSM smc cpu"
 fid_text:     .asciz " fid="

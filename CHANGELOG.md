@@ -1,5 +1,13 @@
 # Change log
 
+## 0.3.1 · 2026-12-15 UTC · checkpoint
+
+- Project-local MSYS2 UCRT64 toolchain (`Emulation/QEMU/k706qemu.py setup`), pinned QEMU 11.1.4 source with SHA-256 and signature check, incremental patch/source preparation proven by reverse checks.
+- New QEMU sources and patches: `k706` machine with UMS512 addresses, SPRD UART model, UNISOC SDHC r11p1 variant of SDHCI, configure fix for paths with spaces. **Written, not yet compiled**: configure still lacks offline Python build dependencies.
+- `Emulation/emmc.py`: verified virtual eMMC from working copies of the original partitions and GPT, synthetic userdata, per-run overlays.
+- VSM v2: platform parameter block; fixed inverted power-off/reset GPIO pins before first use. `Emulation/stock.py --profile k706` added (not yet executed).
+- Tests: 64-test lab suite and 24-test public profile.
+
 ## 0.3 · 2026-12-15 UTC
 
 - STOCK baseline (Strategy A): executed the **unmodified** original Linux 4.14.133 Image and ramdisk on QEMU `virt` up to original Android 10 first-stage init. The kernel log is read from guest RAM because the stock kernel has no PL011 driver.

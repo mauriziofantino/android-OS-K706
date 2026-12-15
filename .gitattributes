@@ -10,7 +10,7 @@
 *.c text eol=lf
 *.h text eol=lf
 *.html text eol=lf
-*.patch text eol=lf
+*.patch text eol=lf -whitespace
 *.lock text eol=lf
 *.S text eol=lf
 meson.build text eol=lf

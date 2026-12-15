@@ -651,7 +651,10 @@ class StockToolTests(unittest.TestCase):
 
     def test_vsm_contract(self):
         source = (DEV / 'Emulation/k706_vsm.S').read_text(encoding='utf-8')
-        self.assertIn('.ascii  "K706VSM1"', source)
+        self.assertIn('.ascii  "K706VSM2"', source)
+        for field in ('ns_entry', 'ns_dtb', 'uart_base', 'gpio_base', 'gicd_base', 'gicr_base', 'cpu_shift'):
+            self.assertIn(field + ':', source)
+        self.assertNotRegex(source, r'\.equ\s+(UART|GPIO|GICD|GICR),')      # platform comes from the block
         self.assertRegex(source, r'\.equ\s+SMC_UNK,\s*-1')
         self.assertRegex(source, r'\.balign 2048\s*\nvectors:')
         dispatch = source[source.index('\ndispatch:'):source.index('\npsci_version:')]
@@ -662,6 +665,9 @@ class StockToolTests(unittest.TestCase):
         self.assertEqual({0x84000000, 0x8400000A, 0x84000006, 0x84000008, 0x84000009, 0xC4000003,
                           0x84000003, 0x84000002, 0xC4000004, 0x84000004}, set(ids))
         self.assertEqual('0', table.split(',')[-1].split()[0])
+        power = source[source.index('psci_off:'):source.index('gpio_power:')]
+        self.assertRegex(power, r'psci_off:\s*\n\s*mov\s+w17, #0x01')        # pin 0: power-off
+        self.assertRegex(power, r'psci_reset:\s*\n\s*mov\s+w17, #0x02')      # pin 1: reset
 
     def test_stage_classifier(self):
         undefined = classify(['[    0.000000] <6> Booting Linux on physical CPU 0x0',
@@ -680,6 +686,38 @@ class StockToolTests(unittest.TestCase):
         self.assertTrue(mount['userspace_reboot'])
         self.assertEqual(('no-printk', None), (classify([], [], [])['stage'], classify([], [], [])['failure_class']))
 
+    def test_k706_bootargs_allowlist(self):
+        from Emulation.stock import k706_bootargs
+        original = ('earlycon=sprd_serial,0x70100000,115200n8 console=ttyS1,115200n8 loglevel=1 init=/init '
+                    'root=/dev/ram0 rw androidboot.hardware=uis7862s_1h10 androidboot.serialno=SECRET123 '
+                    'androidboot.auto.chipid=CHIP androidboot.auto.efuse=FUSE lcd_id=ID=0x1 rfboard.id=7 '
+                    'androidboot.vbmeta.digest=abc androidboot.vbmeta.device_state=locked '
+                    'androidboot.boot_devices=soc/soc:ap-apb/71400000.sdio')
+        args = k706_bootargs(original)
+        for secret in ('SECRET123', 'CHIP', 'FUSE', 'lcd_id', 'rfboard', 'loglevel=1'):
+            self.assertNotIn(secret, args)
+        for kept in ('androidboot.vbmeta.digest=abc', 'androidboot.boot_devices=soc/soc:ap-apb/71400000.sdio',
+                     'console=ttyS1,115200n8', 'root=/dev/ram0', 'loglevel=8'):
+            self.assertIn(kept, args)
+
+    def test_qemu_sources_are_licensed_patches_and_sources(self):
+        qemu = DEV / 'Emulation/QEMU'
+        lock = json.loads((qemu / 'toolchain.lock.json').read_text(encoding='utf-8'))
+        self.assertEqual('11.1.4', lock['qemu']['version'])
+        self.assertTrue(lock['qemu']['url'].startswith('https://download.qemu.org/'))
+        sources = [p for p in (qemu / 'src').rglob('*') if p.is_file()]
+        self.assertTrue(sources)
+        for path in sources:
+            self.assertIn('SPDX-License-Identifier: GPL-2.0-or-later', path.read_text(encoding='utf-8'), path.name)
+        patches = sorted((qemu / 'patches').glob('*.patch'))
+        self.assertGreaterEqual(len(patches), 2)
+        for patch in patches:
+            body = patch.read_text(encoding='utf-8')
+            self.assertTrue(body.startswith('From: '), patch.name)
+            self.assertIn('diff --git a/', body)
+            self.assertIn('SPDX-License-Identifier: GPL-2.0-or-later', body)
+        suffixes = {p.suffix for p in qemu.rglob('*') if p.is_file()}
+        self.assertFalse(suffixes & {'.exe', '.dll', '.bin', '.qcow2', '.img', '.o'})
 
 @unittest.skipUnless((LOCAL / 'Firmware.zip').is_file() and (LOCAL / 'S3.zip').is_file(), 'private lab inputs')
 class StockBaselineTests(unittest.TestCase):
@@ -737,6 +775,39 @@ class StockBaselineTests(unittest.TestCase):
         self.assertNotIn('android-first-stage', run['stages'])
         self.assertTrue(any('LR is at sprd_sip_svc_init+0x48' in line for line in run['dmesg']))
 
+    def test_k706_dtb_from_original(self):
+        from Emulation.stock import derive_k706_dtb, load_runtime_dtb, K706_KEEP
+        blob, edits = derive_k706_dtb(load_runtime_dtb(), 2 << 30, 4, 793786)
+        tree = fdt.Tree.parse(blob)
+        self.assertFalse(tree.root.has('serial-number'))
+        args = tree.find('/chosen').text('bootargs')
+        for key in ('androidboot.serialno', 'chipid', 'efuse', 'lcd_', 'rfboard', 'pmic.chipid'):
+            self.assertNotIn(key, args)
+        self.assertIn('androidboot.boot_devices=soc/soc:ap-apb/71400000.sdio', args)
+        enabled = {p for p, n in tree.root.walk() if n.has('compatible') and n.text('status') != 'disabled'}
+        self.assertTrue(set(K706_KEEP) <= enabled)
+        self.assertEqual({'cpu@0', 'cpu@100', 'cpu@200', 'cpu@300'}, {c.name for c in tree.find('/cpus').children})
+        clock = struct.unpack('>I', tree.find('/k706-clk26m').get('phandle'))[0]
+        self.assertEqual([clock] * 3, tree.find('/soc/ap-apb/serial@70000000').cells('clocks'))
+        self.assertFalse(tree.find('/soc/ap-apb/sdio@71400000').has('vmmc-supply'))
+        self.assertEqual('sprd,sdhc-r11p1', tree.find('/soc/ap-apb/sdio@71400000').text('compatible'))
+        self.assertTrue(any('disabled' in e for e in edits))
+
+    def test_emmc_base_receipt(self):
+        with zipfile.ZipFile(LOCAL / 'S3.zip') as archive:
+            names = sorted(n for n in archive.namelist() if n.startswith('emmc/') and n.endswith('result.json'))
+            self.assertTrue(names)
+            result = json.loads(archive.read(names[-1]))
+        sys.path.insert(0, str(DEV / 'Scripts'))
+        from Emulation.emmc import plan
+        total, size, items = plan()
+        self.assertEqual(49, result['regions_verified'])
+        self.assertEqual(len(items), result['regions_verified'])
+        self.assertEqual(size, result['virtual_size'])
+        self.assertEqual(8 * 1024 * 1024 + total * 512, size)
+        self.assertIn('userdata (zero)', result['synthetic'])
+        self.assertNotIn('userdata', [name for name, _, _, _ in items])
+
     def test_vsm_build_reproduces_executed_monitor(self):
         from Emulation.stock import DTB_ADDR, KERNEL_ADDR, build_vsm, llvm_tools, patch_vsm
         if not llvm_tools()['clang'].is_file():
@@ -745,7 +816,7 @@ class StockBaselineTests(unittest.TestCase):
             first, _ = build_vsm(one)
             second, _ = build_vsm(two)
         self.assertEqual(first, second)
-        self.assertEqual(b'K706VSM1', first[0x40:0x48])
+        self.assertEqual(b'K706VSM2', first[0x40:0x48])
         executed = self.latest('vsm')[0]['inputs']['vsm.bin']
         self.assertEqual(executed, hashlib.sha256(patch_vsm(first, KERNEL_ADDR, DTB_ADDR)).hexdigest())
 

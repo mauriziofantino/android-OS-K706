@@ -1,0 +1,371 @@
+From: K706 NEXT Engineering <k706-engineering@localhost.invalid>
+Subject: [PATCH 2/2] hw/sd/sdhci: add UNISOC SDHC r11p1 (sprd-sdhc-r11p1) variant
+
+Vendor variant of the sysbus SDHCI for the original UMS512 eMMC controller.
+Adds two quirks (fully writable Host Control 2; 128-bit ADMA2 descriptors
+with v4 64-bit addressing), a v4 32-bit block count at offset 0x00, a
+configurable HOST_VER and the 0x200 vendor register window.
+
+SPDX-License-Identifier: GPL-2.0-or-later
+---
+diff --git a/hw/sd/sdhci-internal.h b/hw/sd/sdhci-internal.h
+--- a/hw/sd/sdhci-internal.h
++++ b/hw/sd/sdhci-internal.h
+@@ -193,6 +193,7 @@
+ 
+ /* Host Control Register 2 (since v3) */
+ #define SDHC_HOSTCTL2                  0x3E
++#define SDHC_HOSTCTL2_ADDR64_V4        (1u << 13) /* since v4: 64-bit addressing */
+ FIELD(SDHC_HOSTCTL2, UHS_MODE_SEL,     0, 3);
+ FIELD(SDHC_HOSTCTL2, V18_ENA,          3, 1); /* UHS-I only */
+ FIELD(SDHC_HOSTCTL2, DRIVER_STRENGTH,  4, 2); /* UHS-I only */
+diff --git a/hw/sd/sdhci.c b/hw/sd/sdhci.c
+--- a/hw/sd/sdhci.c
++++ b/hw/sd/sdhci.c
+@@ -742,6 +742,23 @@
+     hwaddr entry_addr = (hwaddr)s->admasysaddr;
+     switch (SDHC_DMA_TYPE(s->hostctl1)) {
+     case SDHC_CTRL_ADMA2_32:
++        if ((s->quirks & SDHCI_QUIRK_ADMA2_V4_128BIT) &&
++            (s->hostctl2 & SDHC_HOSTCTL2_ADDR64_V4)) {
++            /* v4 128-bit descriptor: attr[15:0] len[31:16], addr[95:32] */
++            uint32_t word0 = 0;
++            uint64_t addr64 = 0;
++
++            dma_memory_read(s->dma_as, entry_addr, &word0, sizeof(word0),
++                            MEMTXATTRS_UNSPECIFIED);
++            dma_memory_read(s->dma_as, entry_addr + 4, &addr64, sizeof(addr64),
++                            MEMTXATTRS_UNSPECIFIED);
++            word0 = le32_to_cpu(word0);
++            dscr->attr = (uint8_t)extract32(word0, 0, 7);
++            dscr->length = (uint16_t)extract32(word0, 16, 16);
++            dscr->addr = (hwaddr)le64_to_cpu(addr64) & ~0x3ull;
++            dscr->incr = 16;
++            break;
++        }
+         dma_memory_read(s->dma_as, entry_addr, &adma2, sizeof(adma2),
+                         MEMTXATTRS_UNSPECIFIED);
+         adma2 = le64_to_cpu(adma2);
+@@ -1361,7 +1378,8 @@
+         uint16_t hostctl2_value = value >> 16;
+ 
+         MASKED_WRITE(s->acmd12errsts, mask, value & UINT16_MAX);
+-        if (s->uhs_mode < UHS_I) {
++        if (s->uhs_mode < UHS_I &&
++            !(s->quirks & SDHCI_QUIRK_HOSTCTL2_WRITABLE)) {
+             /*
+              * VERSION4 is writable even without UHS-I. Preserve all other
+              * Host Control 2 bits when UHS-I is not supported.
+@@ -2010,6 +2028,272 @@
+     s->io_ops = &sdhci_s3c_mmio_ops;
+ }
+ 
++/* --- qdev UNISOC (Spreadtrum) SDHC r11p1 (K706 NEXT) --- */
++
++/*
++ * Register contract from the original UMS512 Linux 4.14.133 driver
++ * drivers/mmc/host/sprd-sdhcr11.{c,h} (MotorolaMobilityLLC/kernel-sprd@28b19e34).
++ * Standard SDHCI registers are served by the common model. Differences:
++ *  - HOST_VER (0xfe) returns the "hcver" property (default 0x0004: SD Host 4.10,
++ *    vendor byte 0). The driver compares the whole 16-bit value, so a version
++ *    >= 4.00 selects its v4 path: a 32-bit block count at offset 0x00.
++ *  - Host Control 2 is fully writable; with its bit 13 (64-bit addressing)
++ *    ADMA2 uses 128-bit descriptors (SDHCI_QUIRK_ADMA2_V4_128BIT).
++ *  - Software reset bit 3 (vendor eMMC reset) self-clears; the card is not reset.
++ *  - Vendor window at base + 0x200 (second MMIO region): DLL configuration,
++ *    delays and status, ADMA progress, busy position / clock auto-gate, eMMC
++ *    debug and debounce registers. DLL lock is reported while DLL_EN is set
++ *    (behavioural, no timing). Other offsets in the window are logged as
++ *    unimplemented and read as zero; 0x100-0x1ff and 0x300-0xfff are unmapped.
++ */
++#define SPRD_SDHC_VENDOR_SIZE       0x100
++#define SPRD_VND_DLL_CFG            0x00
++#define SPRD_VND_DLL_DLY            0x04
++#define SPRD_VND_DLL_DLY_OFFSET     0x08
++#define SPRD_VND_DLL_STS0           0x10
++#define SPRD_VND_DLL_STS1           0x14
++#define SPRD_VND_ADMA_PROCESS_L     0x40
++#define SPRD_VND_ADMA_PROCESS_H     0x44
++#define SPRD_VND_BUSY_POSI          0x50
++#define SPRD_VND_EMMC_DEBUG0        0x60
++#define SPRD_VND_EMMC_DEBUG1        0x64
++#define SPRD_VND_EMMC_DEBUG2        0x68
++#define SPRD_VND_DEBOUNCE           0x8c
++#define SPRD_DLL_EN                 (1u << 21)
++#define SPRD_DLL_LOCKED             (1u << 18)
++
++typedef struct SPRDSDHCState {
++    SDHCIState parent_obj;
++    MemoryRegion vendor_mr;
++    uint32_t vendor[SPRD_SDHC_VENDOR_SIZE / 4];
++    uint32_t blkcnt32;
++    uint16_t hcver;
++} SPRDSDHCState;
++
++typedef struct SPRDSDHCClass {
++    SysBusDeviceClass parent_class;
++    DeviceRealize parent_realize;
++} SPRDSDHCClass;
++
++#define SPRD_SDHC(obj) OBJECT_CHECK(SPRDSDHCState, (obj), TYPE_SPRD_SDHC_R11)
++#define SPRD_SDHC_CLASS(klass) \
++    OBJECT_CLASS_CHECK(SPRDSDHCClass, (klass), TYPE_SPRD_SDHC_R11)
++#define SPRD_SDHC_GET_CLASS(obj) \
++    OBJECT_GET_CLASS(SPRDSDHCClass, (obj), TYPE_SPRD_SDHC_R11)
++
++static bool sprd_sdhc_v4(SPRDSDHCState *sp)
++{
++    return (sp->hcver & 0xff) >= 3;
++}
++
++static uint64_t sprd_sdhc_read(void *opaque, hwaddr offset, unsigned size)
++{
++    SDHCIState *s = SYSBUS_SDHCI(opaque);
++    SPRDSDHCState *sp = SPRD_SDHC(opaque);
++    uint32_t ret;
++
++    switch (offset & ~0x3) {
++    case SDHC_SYSAD:
++        if (!sprd_sdhc_v4(sp)) {
++            return sdhci_read(opaque, offset, size);
++        }
++        ret = s->blkcnt;                    /* v4: 32-bit block count */
++        break;
++    case SDHC_SLOT_INT_STATUS:
++        ret = (sdhci_read(opaque, SDHC_SLOT_INT_STATUS, 4) & 0xffff) |
++              ((uint32_t)sp->hcver << 16);
++        break;
++    default:
++        return sdhci_read(opaque, offset, size);
++    }
++    ret >>= (offset & 0x3) * 8;
++    if (size < 4) {
++        ret &= (1u << (size * 8)) - 1;
++    }
++    return ret;
++}
++
++static void sprd_sdhc_write(void *opaque, hwaddr offset, uint64_t val,
++                            unsigned size)
++{
++    SDHCIState *s = SYSBUS_SDHCI(opaque);
++    SPRDSDHCState *sp = SPRD_SDHC(opaque);
++
++    if ((offset & ~0x3) == SDHC_SYSAD && sprd_sdhc_v4(sp)) {
++        unsigned shift = 8 * (offset & 0x3);
++        uint32_t mask = size == 4 ? 0 : ~(((1u << (size * 8)) - 1) << shift);
++
++        if (!TRANSFERRING_DATA(s->prnsts)) {
++            sp->blkcnt32 = (sp->blkcnt32 & mask) | ((uint32_t)val << shift);
++            if (sp->blkcnt32 > UINT16_MAX) {
++                qemu_log_mask(LOG_GUEST_ERROR, "sprd-sdhc: block count %u "
++                              "exceeds the modelled 16-bit counter\n",
++                              sp->blkcnt32);
++            }
++            s->blkcnt = sp->blkcnt32 & UINT16_MAX;
++        }
++        return;
++    }
++    sdhci_write(opaque, offset, val, size);
++}
++
++static bool sprd_sdhc_vendor_writable(hwaddr reg)
++{
++    switch (reg) {
++    case SPRD_VND_DLL_CFG:
++    case SPRD_VND_DLL_DLY:
++    case SPRD_VND_DLL_DLY_OFFSET:
++    case SPRD_VND_BUSY_POSI:
++    case SPRD_VND_DEBOUNCE:
++        return true;
++    default:
++        return false;
++    }
++}
++
++static bool sprd_sdhc_vendor_known(hwaddr reg)
++{
++    switch (reg) {
++    case SPRD_VND_DLL_STS0:
++    case SPRD_VND_DLL_STS1:
++    case SPRD_VND_ADMA_PROCESS_L:
++    case SPRD_VND_ADMA_PROCESS_H:
++    case SPRD_VND_EMMC_DEBUG0:
++    case SPRD_VND_EMMC_DEBUG1:
++    case SPRD_VND_EMMC_DEBUG2:
++        return true;
++    default:
++        return sprd_sdhc_vendor_writable(reg);
++    }
++}
++
++static uint64_t sprd_sdhc_vendor_read(void *opaque, hwaddr offset,
++                                      unsigned size)
++{
++    SPRDSDHCState *sp = SPRD_SDHC(opaque);
++    SDHCIState *s = SYSBUS_SDHCI(opaque);
++    hwaddr reg = offset & ~0x3;
++    uint32_t word;
++
++    switch (reg) {
++    case SPRD_VND_DLL_STS0:
++        word = (sp->vendor[SPRD_VND_DLL_CFG / 4] & SPRD_DLL_EN) ?
++               SPRD_DLL_LOCKED : 0;
++        break;
++    case SPRD_VND_DLL_STS1:
++        word = 0;
++        break;
++    case SPRD_VND_ADMA_PROCESS_L:
++        word = (uint32_t)s->admasysaddr;
++        break;
++    case SPRD_VND_ADMA_PROCESS_H:
++        word = (uint32_t)(s->admasysaddr >> 32);
++        break;
++    case SPRD_VND_EMMC_DEBUG0:
++    case SPRD_VND_EMMC_DEBUG1:
++    case SPRD_VND_EMMC_DEBUG2:
++        qemu_log_mask(LOG_UNIMP, "sprd-sdhc: eMMC debug register 0x%03"
++                      HWADDR_PRIx " read as 0\n", 0x200 + offset);
++        word = 0;
++        break;
++    default:
++        if (!sprd_sdhc_vendor_known(reg)) {
++            qemu_log_mask(LOG_UNIMP, "sprd-sdhc: read of unmodelled vendor "
++                          "register 0x%03" HWADDR_PRIx "\n", 0x200 + offset);
++            return 0;
++        }
++        word = sp->vendor[reg / 4];
++        break;
++    }
++    word >>= (offset & 0x3) * 8;
++    if (size < 4) {
++        word &= (1u << (size * 8)) - 1;
++    }
++    return word;
++}
++
++static void sprd_sdhc_vendor_write(void *opaque, hwaddr offset, uint64_t val,
++                                   unsigned size)
++{
++    SPRDSDHCState *sp = SPRD_SDHC(opaque);
++    hwaddr reg = offset & ~0x3;
++    unsigned shift = 8 * (offset & 0x3);
++    uint32_t lanes = size == 4 ? UINT32_MAX : ((1u << (size * 8)) - 1) << shift;
++
++    if (!sprd_sdhc_vendor_writable(reg)) {
++        bool known = sprd_sdhc_vendor_known(reg);
++
++        qemu_log_mask(known ? LOG_GUEST_ERROR : LOG_UNIMP,
++                      "sprd-sdhc: write 0x%" PRIx64 " to %s vendor register "
++                      "0x%03" HWADDR_PRIx " ignored\n", val,
++                      known ? "read-only" : "unmodelled", 0x200 + offset);
++        return;
++    }
++    sp->vendor[reg / 4] = (sp->vendor[reg / 4] & ~lanes) |
++                          (((uint32_t)val << shift) & lanes);
++}
++
++static const MemoryRegionOps sprd_sdhc_mmio_ops = {
++    .read = sprd_sdhc_read,
++    .write = sprd_sdhc_write,
++    .valid = {
++        .min_access_size = 1,
++        .max_access_size = 4,
++        .unaligned = false
++    },
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++static const MemoryRegionOps sprd_sdhc_vendor_ops = {
++    .read = sprd_sdhc_vendor_read,
++    .write = sprd_sdhc_vendor_write,
++    .valid = {
++        .min_access_size = 1,
++        .max_access_size = 4,
++        .unaligned = false
++    },
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++static void sprd_sdhc_init(Object *obj)
++{
++    SDHCIState *s = SYSBUS_SDHCI(obj);
++    DeviceState *dev = DEVICE(obj);
++
++    s->io_ops = &sprd_sdhc_mmio_ops;
++    s->quirks = SDHCI_QUIRK_HOSTCTL2_WRITABLE | SDHCI_QUIRK_ADMA2_V4_128BIT;
++    qdev_prop_set_uint8(dev, "sd-spec-version", 3);
++}
++
++static void sprd_sdhc_realize(DeviceState *dev, Error **errp)
++{
++    ERRP_GUARD();
++    SPRDSDHCState *sp = SPRD_SDHC(dev);
++    SPRDSDHCClass *sc = SPRD_SDHC_GET_CLASS(dev);
++
++    sc->parent_realize(dev, errp);
++    if (*errp) {
++        return;
++    }
++    memset(sp->vendor, 0, sizeof(sp->vendor));
++    memory_region_init_io(&sp->vendor_mr, OBJECT(dev), &sprd_sdhc_vendor_ops,
++                          sp, "sprd-sdhc-vendor", SPRD_SDHC_VENDOR_SIZE);
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &sp->vendor_mr);
++}
++
++static const Property sprd_sdhc_properties[] = {
++    DEFINE_PROP_UINT16("hcver", SPRDSDHCState, hcver, 0x0004),
++};
++
++static void sprd_sdhc_class_init(ObjectClass *oc, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(oc);
++    SPRDSDHCClass *sc = SPRD_SDHC_CLASS(oc);
++
++    device_class_set_parent_realize(dc, sprd_sdhc_realize, &sc->parent_realize);
++    device_class_set_props(dc, sprd_sdhc_properties);
++}
++
+ static const TypeInfo sdhci_types[] = {
+     {
+         .name = TYPE_SDHCI_BUS,
+@@ -2045,6 +2329,14 @@
+         .parent = TYPE_SYSBUS_SDHCI,
+         .instance_init = sdhci_s3c_init,
+     },
++    {
++        .name = TYPE_SPRD_SDHC_R11,
++        .parent = TYPE_SYSBUS_SDHCI,
++        .instance_size = sizeof(SPRDSDHCState),
++        .instance_init = sprd_sdhc_init,
++        .class_size = sizeof(SPRDSDHCClass),
++        .class_init = sprd_sdhc_class_init,
++    },
+ };
+ 
+ DEFINE_TYPES(sdhci_types)
+diff --git a/include/hw/sd/sdhci.h b/include/hw/sd/sdhci.h
+--- a/include/hw/sd/sdhci.h
++++ b/include/hw/sd/sdhci.h
+@@ -115,6 +115,14 @@
+  */
+ #define SDHCI_QUIRK_NO_BUSY_IRQ    BIT(14)
+ 
++/*
++ * K706 NEXT (UNISOC SDHC r11p1): Host Control 2 is fully writable without
++ * UHS-I, and ADMA2 with v4 64-bit addressing (Host Control 2 bit 13) uses
++ * 128-bit descriptors. Bit numbers are local to QEMU and unrelated to Linux.
++ */
++#define SDHCI_QUIRK_HOSTCTL2_WRITABLE   BIT(28)
++#define SDHCI_QUIRK_ADMA2_V4_128BIT     BIT(29)
++
+ #define TYPE_PCI_SDHCI "sdhci-pci"
+ DECLARE_INSTANCE_CHECKER(SDHCIState, PCI_SDHCI,
+                          TYPE_PCI_SDHCI)
+@@ -130,4 +138,6 @@
+ 
+ #define TYPE_S3C_SDHCI "s3c-sdhci"
+ 
++#define TYPE_SPRD_SDHC_R11 "sprd-sdhc-r11p1"
++
+ #endif /* SDHCI_H */

@@ -2,6 +2,27 @@
 
 [Guida pubblica](README.md) · [Roadmap](ROADMAP.md) · [Logbook](LOGBOOK.md) · [Stato](PROJECT_STATUS.md) · [Esiti](Documentation/TEST_RESULTS.md)
 
+## Checkpoint 3b · ripresa con «continua»
+
+Stato salvato nel commit successivo a `92c0529` (vedere `git log`). Nessun processo in esecuzione. Gli alberi e i binari restano in `Local/`.
+
+**Fatto e verificato:** toolchain MSYS2 in `Local/msys64`; sorgente QEMU 11.1.4 verificato in `Local/k706-qemu/downloads`; albero preparato in `Local/k706-qemu/src/qemu-11.1.4` con le patch 0000–0002 applicate e controllate; eMMC base `Local/k706-qemu/emmc/stock-base.qcow2` con 49 regioni verificate; monitor EL3 v2; 64 test di laboratorio e 24 pubblici superati.
+
+**Scritto ma non ancora compilato né eseguito:** `Emulation/QEMU/src/hw/arm/k706.c`, `hw/char/sprd_uart.c`, la patch SDHC `0002` e il profilo `--profile k706` di `Emulation/stock.py`. Nessun risultato sulla macchina `k706` va dichiarato prima della prima esecuzione.
+
+**Comandi di ripresa, in ordine:**
+
+```powershell
+py -3.11 -B Emulation/QEMU/k706qemu.py setup       # aggiunge python-pip/setuptools/wheel (configure offline)
+py -3.11 -B Emulation/QEMU/k706qemu.py prepare     # incrementale: applica solo patch e file cambiati
+py -3.11 -B Emulation/QEMU/k706qemu.py configure
+py -3.11 -B Emulation/QEMU/k706qemu.py build       # errori di compilazione: correggere in Emulation/QEMU/src o patches, poi prepare + build
+py -3.11 -B Emulation/QEMU/k706qemu.py test        # attesi: macchina k706, dispositivi sprd-uart e sprd-sdhc-r11p1
+py -3.11 -B Emulation/stock.py --profile k706 --seconds 90
+```
+
+**Poi:** STOCK S3 (`mmcblk0: mmc0:` e `mmcblk0: p1…` nel log del kernel originale), S4 (`metadata` e `super` trovati dal first-stage) e S5 (montaggio delle partizioni logiche). Leggere `console.log` (UART SPRD), `vsm.log` e `mmio.log` nella ricevuta `stock/k706-*` di `Local/S3.zip`. Quindi collegare `ttyS0` al firmware QF05 (W-28) e aggiornare test, matrici, logbook; commit e push.
+
 ## Punto di ripresa · sessione 3
 
 Priorità corrente: **baseline STOCK** (milestone MS, checkpoint S0–S13 in [MILESTONES](Documentation/MILESTONES.md)). Mantenere separate le quattro configurazioni STOCK, ANDROID_UPGRADE, KERNEL_UPGRADE e NEXT.

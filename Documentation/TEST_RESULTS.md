@@ -12,6 +12,11 @@ Base `929fe1a`. Private receipts are in `Local/S3.zip` (`stock/…`) and `Local/
 |T-STOCK-DET|PASS|Two `-icount shift=0,sleep=off` runs: identical inputs, identical 331-record log including timestamps, identical SMC trace and byte-identical 1 MiB printk ring.|
 |T-REG|PASS|60 tests, 0 failures, 0 errors, 0 skips (`test/1797338786783363200/`); 50 previous and 10 new.|
 |T-PUBLIC|PASS|22 standard-library tests with `-I -S`; a subset of T-REG, not an additional count.|
+|T-QEMU-SETUP|PASS|MSYS2 UCRT64 toolchain installed under `Local/msys64` (1.38 GB); QEMU 11.1.4 SHA-256 and OpenPGP signature verified.|
+|T-QEMU-BUILD|BLOCKED|Patches 0000–0002 applied and confirmed; `configure` stops: offline `mkvenv` needs setuptools, wheel and pip for the bundled `qemu.qmp`. No k706 binary yet.|
+|T-EMMC-BASE|PASS|49 regions (BOOT0/1, both GPT copies, 45 partitions) byte-identical to the originals; userdata zero; RPMB absent.|
+|T-STOCK-DET (v2)|PASS|VSM v2 with the corrected power pins: two `-icount` runs identical (331 records).|
+|T-REG (checkpoint)|PASS|64 tests, 0 failures (`test/1797341757425095000/`); T-PUBLIC 24/24.|
 
 ## Session 2 · 2026-12-15 UTC
 

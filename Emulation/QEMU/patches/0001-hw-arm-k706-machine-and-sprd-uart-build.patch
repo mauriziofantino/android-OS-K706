@@ -1,0 +1,65 @@
+From: K706 NEXT Engineering <k706-engineering@localhost.invalid>
+Subject: [PATCH 1/2] hw/arm, hw/char: build the k706 machine and the SPRD UART
+
+Kconfig and meson integration for files added from Emulation/QEMU/src:
+hw/arm/k706.c, hw/char/sprd_uart.c and include/hw/char/sprd_uart.h.
+
+SPDX-License-Identifier: GPL-2.0-or-later
+---
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -171,6 +171,18 @@
+     select DS1338 # I2C RTC+NVRAM
+     select USB_OHCI_SYSBUS
+ 
++config K706
++    bool
++    default y
++    depends on TCG && AARCH64
++    select ARM_GICV3
++    select PL011 # VSM log UART (secure)
++    select PL061 # secure GPIO -> gpio-pwr
++    select GPIO_PWR
++    select SDHCI
++    select SD
++    select SPRD_UART
++
+ config SBSA_REF
+     bool
+     default y
+diff --git a/hw/arm/meson.build b/hw/arm/meson.build
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -13,6 +13,7 @@
+ arm_common_ss.add(when: 'CONFIG_NPCM8XX', if_true: files('npcm8xx.c', 'npcm8xx_boards.c'))
+ arm_common_ss.add(when: 'CONFIG_REALVIEW', if_true: files('realview.c'))
+ arm_common_ss.add(when: 'CONFIG_SBSA_REF', if_true: files('sbsa-ref.c'))
++arm_common_ss.add(when: 'CONFIG_K706', if_true: files('k706.c'))
+ arm_common_ss.add(when: 'CONFIG_STELLARIS', if_true: files('stellaris.c'))
+ arm_common_ss.add(when: 'CONFIG_STM32VLDISCOVERY', if_true: files('stm32vldiscovery.c'))
+ arm_common_ss.add(when: 'CONFIG_ZYNQ', if_true: files('xilinx_zynq.c'))
+diff --git a/hw/char/Kconfig b/hw/char/Kconfig
+--- a/hw/char/Kconfig
++++ b/hw/char/Kconfig
+@@ -16,6 +16,9 @@
+     select X_PL011_RUST if HAVE_RUST
+ 
+ config PL011_C
++    bool
++
++config SPRD_UART
+     bool
+ 
+ config SERIAL
+diff --git a/hw/char/meson.build b/hw/char/meson.build
+--- a/hw/char/meson.build
++++ b/hw/char/meson.build
+@@ -17,6 +17,7 @@
+ system_ss.add(when: 'CONFIG_SERIAL_PCI', if_true: files('serial-pci.c'))
+ system_ss.add(when: 'CONFIG_SERIAL_PCI_MULTI', if_true: files('serial-pci-multi.c'))
+ system_ss.add(when: 'CONFIG_SHAKTI_UART', if_true: files('shakti_uart.c'))
++system_ss.add(when: 'CONFIG_SPRD_UART', if_true: files('sprd_uart.c'))
+ system_ss.add(when: 'CONFIG_VIRTIO', if_true: files('virtio-serial-bus.c'))
+ system_ss.add(when: 'CONFIG_VIRTIO_SERIAL', if_true: files('virtio-console.c'))
+ system_ss.add(when: 'CONFIG_XEN_BUS', if_true: files('xen_console.c'))
