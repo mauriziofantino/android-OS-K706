@@ -1,0 +1,14 @@
+# Keep source bytes reproducible across Windows and Linux checkouts.
+/.gitignore text eol=lf
+/.gitattributes text eol=lf
+*.md text eol=lf
+*.csv text eol=lf
+*.json text eol=lf
+*.py text eol=lf
+*.java text eol=lf
+*.bp text eol=lf
+*.c text eol=lf
+*.h text eol=lf
+*.html text eol=lf
+*.patch text eol=lf
+*.lock text eol=lf

@@ -2,6 +2,8 @@
 /*
 !/.gitignore
 !/README.md
+!/ROADMAP.md
+!/LOGBOOK.md
 !/PROJECT_STATUS.md
 !/CHATGPT_HANDOFF.md
 !/CHANGELOG.md
@@ -32,6 +34,7 @@
 !**/*.config
 !**/requirements.lock
 !/.gitignore
+!/.gitattributes
 /Local/
 /Tools/
 /Android/
@@ -50,3 +53,27 @@
 !/BSP/k706_board.c
 !/BSP/ums512-k706.patch
 !/Emulation/serial_init.c
+
+# Never include local execution evidence or acquired assets.
+**/*.img
+**/*.bin
+**/*.dtb
+**/*.dtbo
+**/*.ko
+**/*.dex
+**/*.apk
+**/*.so
+**/*.qcow2
+**/*.zip
+**/*.log
+**/*.pem
+**/*.key
+**/*.p12
+**/*.jks
+**/*.keystore
+**/.env*
+**/.idea/
+**/.vscode/
+**/.pytest_cache/
+**/receipts/
+**/captures/

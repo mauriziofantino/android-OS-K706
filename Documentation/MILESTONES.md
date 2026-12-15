@@ -1,15 +1,15 @@
-# Gate ledger · first engineering session
+# Gate ledger · engineering baseline 0.2
 
 |Gate|Status|Evidence / exit condition|
 |---|---|---|
 |M0 discovery|VERIFIED|T-ARCHIVE, E-PRIOR and ADRs. Three project trees plus a 229-file prior research pack located separately. No re-collection.|
 |M1 hardware contract|PARTIAL|Extraction gate demonstrated by E-LP/E-ELF and matrices. Static coverage is broad; ioctl, service and policy contracts remain incomplete.|
-|M2 modern virtual kernel|VERIFIED|Narrow boot gate met twice by T-ARM. GKI, PL011 and actual Binder ioctl; W-09 remains open for virtual board modules, second link, storage and source-level debug.|
-|M3 Android|BLOCKED|DEX generation is not Android boot. W-09 and W-10 need a matched image, virtual modules and capable build host.|
-|M4 binary MCU|PARTIAL|Unmodified instructions, deterministic RAM checks and GPIO traffic meet an early execution target, not the startup/UART gate. No confirmed silicon or interrupt-driven UART.|
-|M5 integration|PARTIAL|Working isolated panel, simulator and JVM link. No bidirectional guest ↔ binary test.|
-|M6 Pi|NOT TESTED|W-16, optional 8 GB Linux host if available. No purchase.|
-|M7 production kernel|PARTIAL|W-07 and W-14 active: driver/source crosswalk, board timing and binding audit. No compiled UMS512 product or hardware claim.|
+|M2 modern virtual kernel|VERIFIED|T-ARM and T-BRIDGE: 6.12.38 ARM64, Binder protocol 8 and dedicated second PL011. Block, network, graphics and input drivers for the Android profile remain W-09.|
+|M3 Android|BLOCKED|The GKI diagnostic is not Android. T-CF-INPUT found no approved matched host and image pair. W-09/23/10 remain open.|
+|M4 binary MCU|VERIFIED|W-11 bounded startup/UART gate: unmodified application, main loop, TIM3 and relocated IRQ27, original RX/TX and negative controls. This is not a complete silicon, interrupt or peripheral model; W-22 remains open.|
+|M5 integration|PARTIAL|T-BRIDGE and T-JVM-MCU passed separately. No guest Android framework, live production service, actual audio path or complete peripherals.|
+|M6 Pi|NOT TESTED|KVM template and rejection on x86 verified only. No Pi runtime measurement; W-16.|
+|M7 production kernel|PARTIAL|T-BSP and T-BRIDGE: offline source audit, additive patch, dependency graph and ARM64 contract checks. No Linux product DTB or UMS512 kernel build. W-21 and W-24 still required.|
 |M8 production Android|BLOCKED|W-18: vendor replacement, secure boot constraints, integration and repeatable offline image needed.|
 |M9 deployment readiness|BLOCKED|W-19 and W-20: no validated restoration route or approved installation. No physical step authorized.|
 

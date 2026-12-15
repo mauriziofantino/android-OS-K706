@@ -1,4 +1,5 @@
 """Offline component regressions and explicitly named receipt checks. Writes measured results only to the private log."""
+import argparse
 import hashlib
 import http.client
 import io
@@ -15,9 +16,7 @@ sys.path.insert(0, str(DEV))
 sys.path.insert(0, str(DEV / 'Scripts'))
 from Automotive.qf import Frame, Decoder, MemoryWire, SPEC, command, describe
 from Testbench.lab import Bench, server
-from MCU.qf05 import Board, firmware, analyze, SRAM
 from BSP.contract import contract
-from firmware import transfer, parse_lp, split_boot
 from verify import RAW, LOCAL, digest, layout
 
 
@@ -128,16 +127,19 @@ class ModelTests(unittest.TestCase):
 
 class OriginalTests(unittest.TestCase):
     def test_unmapped_alias(self):
+        from MCU.qf05 import Board
         r = Board('strict').run()
         self.assertEqual('0x4', r['unsupported'][0][3])
         self.assertEqual(4, r['executed'])
 
     def test_application_base(self):
+        from MCU.qf05 import firmware, analyze
         profile = analyze(firmware())
         self.assertEqual(['0x8003800'], profile['candidate_maps'])
         self.assertEqual('0x20001518', profile['sp'])
 
     def test_ram_initialization(self):
+        from MCU.qf05 import Board
         vm = Board('alias')
         vm.breakpoints.add(0x08003920)
         r = vm.run()
@@ -146,6 +148,7 @@ class OriginalTests(unittest.TestCase):
         self.assertEqual(5208, sum(v['touched'] for v in r['data_check']))
 
     def test_repeated_reset(self):
+        from MCU.qf05 import Board
         a, b = (Board('alias').run() for i in range(2))
         self.assertEqual('0x1ffff7e8', a['unsupported'][0][3])
         self.assertTrue(a['relocated_vectors'])
@@ -173,6 +176,7 @@ class ImageTests(unittest.TestCase):
         self.assertIn((10039296, 244252638, 'userdata'), rows)
 
     def test_lp(self):
+        from firmware import parse_lp
         with (RAW / 'super.img').open('rb') as stream:
             parts = parse_lp(stream)
         self.assertEqual(2, len(parts))
@@ -180,6 +184,7 @@ class ImageTests(unittest.TestCase):
         self.assertEqual(2756743168, sum(v for a, v in parts[0]['system']))
 
     def test_ota_semantics(self):
+        from firmware import transfer
         commands = '4\n2\n0\n0\nnew 2,0,1\nzero 2,1,2\nerase 2,2,3'
         ranges, flags = transfer(commands, 4 * 4096)
         self.assertEqual([1, 2, 3, 0], list(flags))
@@ -543,7 +548,26 @@ class ProfileGateTests(unittest.TestCase):
                 preflight(folder)
 
 
+def public_suite():
+    """Explicit allowlist: no MCU, reference archives, browser, VM or downloaded tools."""
+    loader = unittest.defaultTestLoader
+    suite = unittest.TestSuite()
+    for group in (ProtocolTests, ModelTests):
+        suite.addTests(loader.loadTestsFromTestCase(group))
+    for name in ('test_physical_mode_unavailable', 'test_panel_packet_validation',
+                 'test_static_source_filter'):
+        suite.addTest(SessionTwoTests(name))
+    suite.addTest(ProfileGateTests('test_pi_execution_template'))
+    return suite
+
+
 if __name__ == '__main__':
+    options = argparse.ArgumentParser(description='K706 offline component checks')
+    options.add_argument('--public', action='store_true',
+                         help='standard-library subset for a clean source checkout')
+    if options.parse_args().public:
+        profile = unittest.TextTestRunner(verbosity=2).run(public_suite())
+        raise SystemExit(not profile.wasSuccessful())
     suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
     log = io.StringIO()
     start = time.monotonic()

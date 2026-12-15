@@ -1,28 +1,28 @@
 id,milestone,status,task,obligation,source,evidence,test
 R-01,M8,PARTIAL,W-18,Keep K706 production and common OS distinct from bench and optional Pi,ARCHITECTURE.md,E-DT,T-PROD
 R-02,M0,VERIFIED,W-01,Inventory local tree and reconcile earlier research without re-acquisition,Scripts/reconcile.py,E-PRIOR,T-ARCHIVE
-R-03,M0,VERIFIED,W-01,Immutable archives and no physical operations throughout session,Scripts/verify.py,E-HASH,T-ARCHIVE
+R-03,M0,VERIFIED,W-01,Immutable archives and no physical operations throughout session,Scripts/verify.py,E-S2-INPUT,T-ARCHIVE
 R-04,M1,PARTIAL,W-02,"Identify board, memory, display, MCU, audio and installed OS with evidence",BSP/contract.py,E-DT,T-REG
 R-05,M0,VERIFIED,W-01,Verify 47 images and GPT; record exclusions and moved OTA,Scripts/verify.py,E-HASH,T-ARCHIVE
 R-06,M0,VERIFIED,W-01,Preserve validation findings and unresolved modem discrepancy,FIRMWARE_INVENTORY.md,E-AVB,T-ARCHIVE
-R-07,M5,PARTIAL,W-06,"Separate portable platform, transport, HAL, models and target-specific BSP",Automotive/QfChannel.java,E-JAVA,T-JAVA
-R-08,M7,PARTIAL,W-07,Modern supported kernel beyond 4.x and proven UMS512 support,BSP/source-lock.json,E-PIN,T-PROD
-R-09,M3,PARTIAL,W-10,Select and boot modern Android platform with verified HAL contracts,Automotive/Android.bp,E-JAVA,T-ANDROID
-R-10,M2,PARTIAL,W-04,Run x86-hosted ARM64 TCG and portable debug/test infrastructure,Emulation/arm64.py,E-ARM,T-ARM
-R-11,M6,NOT TESTED,W-16,"Justify native, KVM or hybrid Pi path and replay portable scenarios",TARGET_COMPATIBILITY_MATRIX.md,E-PI,T-PI
-R-12,M4,PARTIAL,W-11,Run original MCU application unmodified through meaningful startup and UART,MCU/qf05.py,E-MCU,T-MCU
-R-13,M5,PARTIAL,W-12,"Interchange binary, simulation and eventual physical byte-stream backends",Automotive/qf.py,E-REG,T-REG
-R-14,M4,PARTIAL,W-06,"Machine-readable verified framing, decoder, analyzer, faults and semantics",Automotive/QF05.json,E-DEX,T-REG
+R-07,M5,PARTIAL,W-06,"Separate portable platform, transport, HAL, models and target-specific BSP",Automotive/QfChannel.java,E-S2-JAVA,T-JVM-MCU
+R-08,M7,PARTIAL,W-07,Modern supported kernel beyond 4.x and proven UMS512 support,BSP/audit.py,E-S2-AUDIT,T-BSP
+R-09,M3,PARTIAL,W-10,Select and boot modern Android platform with verified HAL contracts,ANDROID_SELECTION.md,E-S2-CF,T-CF-INPUT
+R-10,M2,PARTIAL,W-04,Run x86-hosted ARM64 TCG and portable debug/test infrastructure,Emulation/bridge.py,E-S2-GUEST,T-BRIDGE
+R-11,M6,NOT TESTED,W-16,"Justify native, KVM or hybrid Pi path and replay portable scenarios",TARGET_COMPATIBILITY_MATRIX.md,E-S2-PI,T-PI
+R-12,M4,VERIFIED,W-11,Run original MCU application unmodified through meaningful startup and UART,MCU/runtime.py,E-S2-UART,T-BUS
+R-13,M5,PARTIAL,W-12,"Interchange binary, simulation and eventual physical byte-stream backends",MCU/runtime.py,E-S2-GUEST,T-BRIDGE
+R-14,M4,PARTIAL,W-06,"Machine-readable verified framing, decoder, analyzer, faults and semantics",Automotive/QF05.json,E-S2-ACK,T-BUS
 R-15,M5,PARTIAL,W-13,Device-aware tuner DSP and vehicle models; surface every unsupported operation,Testbench/lab.py,E-I2C,T-BUS
 R-16,M1,PARTIAL,W-03,"Read-only boot, super, dual OTA, ancillary and ABI extraction",Scripts/firmware.py,E-LP,T-EXTRACT
-R-17,M7,PARTIAL,W-07,"Maintain production driver inventory, port and demonstrate equivalence",DRIVER_COMPATIBILITY_MATRIX.csv,E-PIN,T-PROD
-R-18,M7,PARTIAL,W-14,"1280 by 720 landscape with validated panel, GPU, HWC and video",BSP/contract.py,E-PANEL,T-GFX
+R-17,M7,PARTIAL,W-07,"Maintain production driver inventory, port and demonstrate equivalence",DRIVER_COMPATIBILITY_MATRIX.csv,E-S2-AUDIT,T-BSP
+R-18,M7,PARTIAL,W-14,"1280 by 720 landscape with validated panel, GPU, HWC and video",BSP/k706_board.c,E-S2-BSP,T-BRIDGE
 R-19,M5,PARTIAL,W-13,Separate AP PCM from MCU control; qualify media and vehicle audio,ARCHITECTURE.md,E-ELF,T-AUDIO
 R-20,M1,PARTIAL,W-08,"Assess framework, packages, ABI, native and HAL compatibility per component",HAL_COMPATIBILITY_MATRIX.csv,E-ELF,T-EXTRACT
 R-21,M2,VERIFIED,W-05,"Sparse synthetic geometry disk, overlay, snapshot and reproducible reset",Emulation/storage.py,E-DISK,T-DISK
-R-22,M5,PARTIAL,W-15,Shared SIL/HIL/product scenarios with execution metadata,Tests/run.py,E-REG,T-REG
-R-23,M5,PARTIAL,W-15,Functional local API and panel against real components not a mock-up,Testbench/lab.py,E-API,T-REG
-R-24,M5,PARTIAL,W-15,Logged regression coverage with limitations and fault recovery,TEST_PLAN.md,E-REG,T-REG
+R-22,M5,PARTIAL,W-15,Shared SIL/HIL/product scenarios with execution metadata,Emulation/bridge.py,E-S2-GUEST,T-BRIDGE
+R-23,M5,PARTIAL,W-15,Functional local API and panel against real components not a mock-up,Testbench/lab.py,E-S2-UI,T-UI
+R-24,M5,PARTIAL,W-15,Logged regression coverage with limitations and fault recovery,Tests/run.py,E-S2-REG,T-REG
 R-25,M0,IMPLEMENTED,W-01,"Single local Git baseline, pinned tools, private evidence excluded",Scripts/prepare.py,E-HOST,T-ARCHIVE
 R-26,M9,PARTIAL,W-20,"Require explicit evidence at each milestone, not release by inference",MILESTONES.md,E-HASH,T-REVIEW
 R-27,M9,BLOCKED,W-19,Validate legitimate installation and recovery before considering physical change,RISK_REGISTER.md,E-AVB,T-REVIEW
@@ -33,16 +33,24 @@ R-31,M0,VERIFIED,W-01,"Respect memory, bandwidth, host permissions and storage l
 R-32,M0,IMPLEMENTED,W-01,Preserve first handoff and resumption state,CHATGPT_HANDOFF.md,E-REG,T-REVIEW
 R-33,M8,PARTIAL,W-18,"Production objective retains original MCU, trust chain and modern kernel",ARCHITECTURE.md,E-MCU,T-PROD
 R-34,M2,VERIFIED,W-04,ARM64 ACK PID 1 and Binder protocol 8; repeat with same hashes,Emulation/arm64.py,E-ARM,T-ARM
-R-35,M2,TODO,W-09,"Match GKI modules, storage, second virtual serial, input and debug in guest",KERNEL_SELECTION.md,E-ARM,T-VIRT
-R-36,M3,BLOCKED,W-10,Provision entitled Linux build workspace and immutable source manifest,ANDROID_SELECTION.md,E-HOST,T-ANDROID
-R-37,M3,VERIFIED,W-06,Build portable codec into DEX and check against factory examples on JVM,Scripts/android.py,E-JAVA,T-JAVA
+R-35,M2,PARTIAL,W-09,"Match GKI modules, storage, second virtual serial, input and debug in guest",Emulation/bridge.py,E-S2-GUEST,T-BRIDGE
+R-36,M3,BLOCKED,W-10,Provision entitled Linux build workspace and immutable source manifest,ANDROID_SELECTION.md,E-S2-CF,T-CF-INPUT
+R-37,M3,VERIFIED,W-06,Build portable codec into DEX and check against factory examples on JVM,Scripts/android.py,E-S2-JAVA,T-JVM-MCU
 R-38,M4,VERIFIED,W-11,"Verify startup scatter output against unmodified bytes, including relocation",MCU/qf05.py,E-MCU,T-MCU
-R-39,M4,TODO,W-11,"Model interrupts, ADC conversions, timers and TX/RX UART; no forced success",MCU_EMULATION_STATUS.md,E-I2C,T-BUS
-R-40,M4,NOT TESTED,W-12,"Capture emulator-side ACK, retries, heartbeat and wake pacing",MCU_PROTOCOL_SPECIFICATION.md,E-DEX,T-BUS
-R-41,M5,TODO,W-12,"Connect modern Android services to binary, not a synthetic reply service",ARCHITECTURE.md,E-JAVA,T-END
+R-39,M4,PARTIAL,W-11,"Model interrupts, ADC conversions, timers and TX/RX UART; no forced success",MCU/runtime.py,E-S2-UART,T-BUS
+R-40,M4,PARTIAL,W-12,"Capture emulator-side ACK, retries, heartbeat and wake pacing",MCU_PROTOCOL_SPECIFICATION.md,E-S2-ACK,T-BUS
+R-41,M5,PARTIAL,W-12,"Connect modern Android services to binary, not a synthetic reply service",Automotive/QfChannel.java,E-S2-JAVA,T-JVM-MCU
 R-42,M5,TODO,W-15,"Integrate screen, touch, logcat and kernel status in virtual-only API",Testbench/index.html,E-API,T-END
 R-43,M7,BLOCKED,W-17,Restore reliable reverse-camera path before accepting any production image,DRIVER_COMPATIBILITY_MATRIX.csv,E-PRIOR,T-PROD
 R-44,M7,TODO,W-17,"Port power timing, thermal and suspend handling safely",DRIVER_COMPATIBILITY_MATRIX.csv,E-PIN,T-PROD
 R-45,M7,TODO,W-17,"Validate storage, USB, wireless, GNSS, modem dependencies and firmware licenses",DRIVER_COMPATIBILITY_MATRIX.csv,E-AVB,T-PROD
 R-46,M8,TODO,W-18,"Build reproducible K706 image plus policy, HAL and signed-format checks",ANDROID_SELECTION.md,E-AVB,T-PROD
 R-47,M9,NOT SUPPORTED,W-20,"No physical connectors, RPMB, manufacturer signing or bootloader alteration in bench",ARCHITECTURE.md,E-HASH,T-REVIEW
+R-48,M4,VERIFIED,W-11,Demonstrate IRQ27 UART byte provenance and negative-control rejection on the unchanged QF05 application,MCU/runtime.py,E-S2-UART,T-BUS
+R-49,M5,VERIFIED,W-12,"Demonstrate an ARM64 Linux diagnostic guest exchanging boot, version and volume through a separate UART",Emulation/bridge.py,E-S2-GUEST,T-BRIDGE
+R-50,M5,VERIFIED,W-15,"Provide distinct model, binary and read-only replay modes with a real browser check and no physical route",Testbench/index.html,E-S2-UI,T-UI
+R-51,M7,BLOCKED,W-21,"Obtain verifiable pinned Aidata translation units; establish driver, firmware, source license, KMI and Kleaf closure",BSP/audit.py,E-S2-ADT,T-BSP
+R-52,M7,VERIFIED,W-07,Cross-compile K706 read-only hardware preflight for ARM64 and reject bad serial and panel data in the guest,BSP/k706_board.c,E-S2-BSP,T-BRIDGE
+R-53,M4,PARTIAL,W-22,"Characterize startup acknowledgments, retries, periodic traffic and missing-peripheral behavior without invented replies",MCU/runtime.py,E-S2-ACK,T-BUS
+R-54,M3,BLOCKED,W-23,Establish a matching official API 36 ARM64 artifact pair before a full source build,Scripts/android.py,E-S2-CF,T-CF-INPUT
+R-55,M7,PARTIAL,W-24,"Build the K706 DTS and verify configuration resolution, driver symbol closure and schema on an isolated pinned source tree",BSP/ums512-k706.patch,E-S2-AUDIT,T-PROD

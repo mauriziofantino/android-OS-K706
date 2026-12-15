@@ -1,15 +1,21 @@
-# Project status · 0.1 / first implementation session
+# ROCO K706 NEXT · Stato tecnico 0.2
 
-**Product gate: NOT READY.** No physical action, no approved restore, no production kernel. Core revision `d3613e3c6873c867f299fa7ffb7ef4699668a41e`. See the per-test evidence before interpreting a status. This file describes the first release of the local bench, not an OS release.
+[README](README.md) · [Roadmap](ROADMAP.md) · [Logbook](LOGBOOK.md) · [Evidenze](Documentation/EVIDENCE_REGISTER.csv)
 
-|Stream|Observed|Next task|
+**Banco operativo, prodotto non installabile.** La revisione tecnica `6f15c49` verifica il collegamento con l’applicazione QF05 originale. Non è ancora stato avviato Android 16. Nessuna prova sull’autoradio fisica.
+
+| Filone | Risultato | Prossimo passaggio |
 |---|---|---|
-|A virtual ARM64|Two Linux 6.12.38 ACK boots on x86 TCG, generated PID 1 and live Binder ioctl. No kernel compilation.|W-09: provision matched 4K guest modules and second isolated channel. W-10: AOSP build workspace.|
-|B MCU|Flat 43,300-byte app, startup memory matched, partial MMIO and passive PB trace. ADC data read traps.|W-11: verify calibration read, IRQ and UART; no fabricated ACK.|
-|C Android originals|v2 boot and recovery, LP slot 0, ext4 static inventory and both OTAs reconstructed. Corrected native link attribution.|W-08: verify ELF/ABI closure, board HAL and QF configuration.|
-|D production|69 individually pinned public files, 103 crosswalk entries for drivers/subsystems. Real other-board Yocto recipe verified.|W-07: minimal K706 DTS and donor delta audit; W-14/17: media and power.|
-|E shared|Java/D8 and Python codec, 25 regressions, local panel, synthetic disk and overlay checks.|W-12/13/15: measured binary UART and guest integration, DSP/tuner and long-run cases.|
+| Guest ARM64 | Linux 6.12.38 in QEMU TCG, Binder 8, console e seconda PL011 separata per la MCU | W-09 / W-23: modulo e immagini Cuttlefish compatibili prima dell’avvio Android |
+| MCU | Applicazione QF05 invariata, IRQ16 e IRQ27, avvio, versione, volume, mute e risposte a sleep/wake | W-22: distinguere heartbeat e ritrasmissioni, comportamento in assenza del peer e periferiche esterne |
+| Android | Java su JVM e DEX riproducibile. Il guest diagnostico e la JVM hanno parlato separatamente con il firmware | W-10 / W-12: framework API 36, servizio in ART e recupero dagli errori |
+| BSP | Verificatore ARM64 per 69 proprietà della scheda; patch preliminare e 58 dipendenze del Device Tree risolte | W-21 / W-24: controllare sorgenti Aidata, KMI e build del DTB su un albero Linux completo |
+| Banco e prove | Tre modalità del pannello. 50 test di laboratorio, 17 dei quali eseguibili con il solo codice del repository | W-13 / W-15: DSP e tuner a livello di bus, display e diagnostica Android |
 
-**Requirements:** PARTIAL: 20; VERIFIED: 9; NOT TESTED: 2; IMPLEMENTED: 5; BLOCKED: 3; TODO: 7; NOT SUPPORTED: 1. Counts are for 47 top-level trace rows, not percent product completion. W-IDs have measurable acceptance and dependencies. PM/DRV and HAL rows remain production NOT TESTED even where a matching virtual feature exists.
+## Tracciabilità
 
-**Critical path:** continue the MCU and UMS512 work independently of a large AOSP sync. Resolve OEM source availability and the CPU, eMMC, DSI, GPU, VBC, camera, Trusty and sleep contracts with no physical access. Provision a suitable clean builder before M3. No hardware purchase, privileged installation or head unit access is implied.
+- [55 requisiti](Documentation/REQUIREMENTS_MATRIX.csv): 14 VERIFIED, 5 IMPLEMENTED, 25 PARTIAL, 5 BLOCKED, 4 TODO, 1 NOT TESTED e 1 NOT SUPPORTED.
+- [24 attività](Documentation/TASK_MATRIX.csv): 7 VERIFIED, 9 PARTIAL, 7 BLOCKED e 1 NOT TESTED.
+- [103 righe BSP](Documentation/DRIVER_COMPATIBILITY_MATRIX.csv) e [117 righe HAL e applicazioni](Documentation/HAL_COMPATIBILITY_MATRIX.csv): nessuna certifica l’hardware di produzione.
+
+I numeri descrivono le prove e i vincoli, non una percentuale di completamento. Per il dettaglio consultare [milestone](Documentation/MILESTONES.md), [esiti](Documentation/TEST_RESULTS.md) e [rischi](Documentation/RISK_REGISTER.md).

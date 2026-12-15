@@ -1,0 +1,57 @@
+# Roadmap · ROCO K706 NEXT
+
+[Panoramica](README.md) · [Logbook](LOGBOOK.md) · [Attività e dipendenze](Documentation/TASK_MATRIX.csv) · [Requisiti](Documentation/REQUIREMENTS_MATRIX.csv) · [Evidenze](Documentation/EVIDENCE_REGISTER.csv)
+
+**Traguardo di prodotto:** Android moderno sulla scheda originale UMS512, con Linux successivo alla serie 4.x, funzioni essenziali dell’autoradio e microcontrollore originale. Il banco virtuale riduce i rischi; non sostituisce la convalida della scheda. Il candidato iniziale è Android 16 con Linux 6.12 mantenuto, non la vecchia revisione del kernel usata per la prova ripetibile.
+
+## Prossimo ciclo di lavoro
+
+Le prime tre linee procedono in parallelo. Nessuna richiede di collegare la K706. Non è necessario acquistare una Raspberry Pi per proseguire.
+
+### A · Portare Android 16 sul banco — W-09, W-23, W-10
+
+1. Acquisire, previa autorizzazione, una coppia ufficiale di artefatti Cuttlefish ARM64 e strumenti host con lo stesso ID di build. Registrare origine, hash, architettura host, API, dimensione di pagina e compatibilità KMI.
+2. Confrontare kernel, moduli, ramdisk e HAL della coppia. Conservare il guest diagnostico funzionante come controllo; non sostituire il suo kernel senza un test separato.
+3. Verificare blocchi, rete isolata, grafica, touch, audio, Binder, SELinux e canale seriale dedicato. Una GSI da sola non basta.
+
+**Criterio di uscita:** Android init e framework operativi, API 36 e versione kernel rilevate nel guest, avvio completato, interazione con lo schermo e riavvio controllato del servizio. Conservare timeline e log. In assenza di artefatti adeguati, valutare un builder Linux autorizzato; non usare il PC corrente per una sincronizzazione AOSP completa.
+
+### B · Avanzare il BSP K706 — W-07, W-21, W-24, W-14, W-17
+
+1. Verificare i file C, le dipendenze Kleaf, le licenze, i simboli e i firmware richiesti da ogni modulo Aidata. Un nome in una definizione di build non prova l’esistenza del driver.
+2. Compilare il DTB in un albero ACK fissato, controllare la configurazione risultante e gli schemi. Riconciliare memoria riservata, clock, reset, SC2730, alimentazioni, alias UART, eMMC e IOMMU.
+3. Integrare per gradi DPU/DSI, pannello, GPU, audio VBC/AGDSP, connettività e video. Conservare la distinzione tra il pannello nativo 720 × 1280 e l’interfaccia logica 1280 × 720.
+
+**Criterio di uscita:** build offline ripetibile per la scheda, elenco motivato dei driver mancanti, verifica dei collegamenti e dei formati. La patch attuale lascia disabilitati dispositivi non qualificati. Non è un DTB di installazione.
+
+### C · Consolidare la comunicazione MCU — W-22, W-12, W-13, W-15
+
+1. Separare heartbeat, ritrasmissioni e traffico periodico. Ripetere le prove con ACK ritardati o mancanti e con riavvio inatteso del peer.
+2. Verificare gli indirizzi sul bus e introdurre periferiche virtuali che distinguano operazioni valide, NACK e timeout. Non attribuire una variazione di volume acustica alla sola risposta UART.
+3. Dopo l’avvio Android, collegare il servizio nel guest al firmware emulato, usando le stesse prove ora eseguite separatamente con Linux e JVM. Integrare schermo, log e tempi di esecuzione nel pannello.
+
+**Criterio di uscita:** scambio bidirezionale dal servizio Android al firmware originale con recupero dagli errori, test ripetibili e stato osservabile di DSP e sintonizzatore.
+
+## Stato delle milestone
+
+| ID | Stato | Evidenza disponibile o condizione mancante |
+|---|---|---|
+| M0 · Inventario | **Verificato** | 47 immagini controllate e 10.710 file iniziali invariati |
+| M1 · Contratto hardware | Parziale | Estrazione eseguita; restano dipendenze dei servizi, permessi e compatibilità ABI |
+| M2 · Linux virtuale | **Verificato** | Avvio ARM64, Binder e UART dedicata; I/O completo per Android ancora aperto |
+| M3 · Android 16 | **Bloccato** | Manca una coppia di artefatti compatibili o un ambiente di build adeguato |
+| M4 · MCU binaria | **Verificato nel profilo di prova** | Avvio, IRQ e UART del programma originale. Modello elettrico, heartbeat e silicio esatto restano aperti |
+| M5 · Integrazione | Parziale | Guest Linux e JVM verificati separatamente; manca il servizio Android in ART |
+| M6 · Raspberry Pi 4 | Non provato | Profilo KVM preparato. Verificare sul dispositivo ausiliario se disponibile |
+| M7 · Kernel e BSP di prodotto | Parziale | Verifica ARM64 e patch preliminare, non una build completa della K706 |
+| M8 · Immagini di prodotto | **Bloccato** | Richiede BSP, HAL e funzioni automotive convalidate |
+| M9 · Revisione del rilascio | **Bloccato** | Percorso di installazione legittimo e ripristino affidabile non dimostrati |
+
+## Cosa impedisce un rilascio
+
+- **Recuperabilità:** preservare boot chain, firmware e dati specifici dell’unità. L’anomalia modem preesistente è documentata, non corretta. Userdata e RPMB non fanno parte del backup.
+- **Funzioni essenziali:** la retromarcia deve produrre un fotogramma valido e segnalare la perdita di segnale. Audio, mute, accensione, sospensione e controllo termico richiedono verifiche distinte.
+- **Compatibilità:** un risultato QEMU, JVM o Pi non certifica un driver UNISOC. Una compilazione non certifica l’hardware.
+- **Autorizzazione:** neppure il superamento di M9 autorizza interventi fisici. Qualsiasi attività sulla radio richiede una decisione separata.
+
+Le dipendenze puntuali sono nella [matrice delle attività](Documentation/TASK_MATRIX.csv). Le prove e gli esiti vanno nel [logbook](LOGBOOK.md); non si assegnano percentuali di completamento basate sulle sole attività documentate.

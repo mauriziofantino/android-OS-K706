@@ -1,4 +1,42 @@
-# Execution receipts · first session
+# Execution receipts · K706 NEXT
+
+## Session 2 · 2026-12-15 UTC
+
+Source implementation `6f15c49fa74129f0157629fa13398c6d49e0ecb7`. Execution records are indexed under `E-S2-*` in the [evidence register](EVIDENCE_REGISTER.csv). The private Session 2 archive is not a Git dependency of the public tests. The following summarizes measured results, not a product release.
+
+|Test|Result|Scope and exclusions|
+|---|---|---|
+|T-ARM|PASS|Diagnostic Linux 6.12.38 GKI, Binder protocol 8 on x86-hosted TCG. ARM KVM mode rejected on this host, not run on Pi.|
+|T-BUS|PASS|Original QF05 with modeled peripherals. Boot reply, version, volume, mute, sleep and wake in separate scenarios; no positive physical response inferred.|
+|T-BRIDGE|PASS|Guest on a dedicated second PL011: 18 input bytes, 71 output bytes, 5 validated frames. 56 timer and 91 UART interrupts at 4,260,000 code visits.|
+|T-JVM-MCU|PASS|Host JVM sent 3 requests and checked 6 firmware frames. Generated DEX unchanged, not installed on Android.|
+|T-BSP|PARTIAL|58 driver records and 58 typed dependency edges. Cross-compiled read-only preflight evaluated 69 selected properties. No complete K706 kernel or donor driver build.|
+|T-CF-INPUT|BLOCKED|No approved paired device and host inputs. No Android framework boot.|
+|T-UI|PASS|Disposable Edge profile: simulator, firmware interaction, replay navigation and write gating. No physical or Android session.|
+|T-REG|PASS|50 tests, 0 failures, 0 errors, 0 skips. Includes receipt checks, not 50 separate guest boots.|
+
+The controlled no-ACK run ended at 15,460,000 visits with 210 transmitted bytes and 13 frames. In matched windows to 9,060,000 visits, the unacknowledged group of three messages repeated; an ACK fixture suppressed the first repeat. This is not heartbeat identification. See the [MCU evidence](MCU_EMULATION_STATUS.md) and [protocol](MCU_PROTOCOL_SPECIFICATION.md).
+
+The first guest relay over standard I/O timed out. The successful path used an ephemeral loopback serial relay, not a guest network or a physical serial device. An earlier reset comparison failed because a snapshot shared mutable counters; detached snapshots fixed the regression without weakening the check. The initial failing runs were retained locally.
+
+### Guest diagnostic markers
+
+```text
+K706:STOCK-MASK=00000000
+K706:SWAPPED-MASK=00000008
+K706:BADPANEL-MASK=00002000
+K706:BOARD-CONTRACT-OK
+K706:PL011-1-READY
+K706:MCU-VERSION=QF05.V02.13.20251124.004121
+K706:BOOT-ACK-OK
+K706:SERIAL-EXCHANGE-OK
+```
+
+### Source distribution check
+
+On CPython 3.11.9, `py -3.11 -B -I -S Tests/run.py --public` passed 17 tests without site packages. `py -3.11 -B -m unittest discover -s Tests -p run.py -v` passed 50 in the private workspace without appending to the historical archives. Both suites reported zero errors or failures. These counts overlap. No acquired inputs are shipped.
+
+## Session 1 · historical results
 
 Implementation revision `d3613e3c6873c867f299fa7ffb7ef4699668a41e`. Test runner CPython 3.11.9, Windows x86-64. Private log: Local/Session.zip. Source hashes are captured per test suite or action. Early and failed runs are retained; latest T-REG digests were rechecked against the implementation commit. Reported times are not on-board benchmarks.
 

@@ -17,9 +17,9 @@ Future independent gates: (1) obtain authoritative compatibility, authorization 
 |K-03|Critical: power, thermal or speaker transients|W-13/17: board-specific characterization, default mute, wake and temperature limits.|
 |K-04|High: unknown modem payload or calibration|Preserve original only; seek supplier resolution, never normalize backup.|
 |K-05|High: GKI and vendor ABI incompatibility|W-07/08: use matched module source, symbol/namespace and policy tests.|
-|K-06|High: unknown MCU silicon and unmodeled timing|Keep strict failures and compare a second emulator before handshaking.|
+|K-06|High: unknown silicon, timing and power transitions|IRQ UART passed under modeled conditions. Preserve negative controls, independently check peripheral timing and confirm the actual variant before relying on hardware behavior.|
 |K-07|High: overcommit local memory or SSD|No AOSP sync or large VM; provision authorized separate Linux build capacity.|
-|K-08|High: accidental proprietary content publication|Local-only Git, explicit allowlist, no remote, private archives excluded.|
+|K-08|High: accidental proprietary content publication|Review staged paths and all outgoing history. Only approved source and sanitized documentation go to the designated project repository. Exclude all raw inputs, local evidence, binaries, personal data and credentials.|
 |K-09|High: version and distribution risk|Reference pins are not patches. Requalify maintained GKI and stable emulator before product work.|
 
 ## UNK crosswalk

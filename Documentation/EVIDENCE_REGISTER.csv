@@ -440,3 +440,16 @@ EV-REPO-193,NOT TESTED,M0,"Inherited item; use original evidence classification,
 EV-REPO-194,NOT TESTED,M0,"Inherited item; use original evidence classification, not re-certified",prior / kernel-modernization / data / evidence_index.json,EV-REPO-194
 EV-REPO-195,NOT TESTED,M0,"Inherited item; use original evidence classification, not re-certified",prior / kernel-modernization / data / evidence_index.json,EV-REPO-195
 EV-REPO-196,NOT TESTED,M0,"Inherited item; use original evidence classification, not re-certified",prior / kernel-modernization / data / evidence_index.json,EV-REPO-196
+E-S2-INPUT,VERIFIED,M0,"Repeat verification: 47 acquisitions, GPT mirrors, 10710 original files and prior execution vault unchanged",Scripts/verify.py,receipts/archive-verification.json
+E-S2-UART,VERIFIED,M4,Unpatched application received 18 bytes and wrote 71 bytes via IRQ27 in two-request guest run. Synthetic peripherals.,MCU/runtime.py,bridge/1797329134811458200/mcu.json
+E-S2-ACK,VERIFIED,M4,"Three observed startup CIDs repeated in the no-ACK arm, absent from first repeat window when acknowledged; not proof of heartbeat.",MCU/runtime.py,ack/1797328132153409800/run.json and extended/1797328250388037700/run.json
+E-S2-POWER,VERIFIED,M4,Sleep and wake each elicit a distinct 9-byte reply. UART result only; not a suspend test.,MCU/runtime.py,power/1797328071023822200/run.json
+E-S2-GUEST,VERIFIED,M5,"Second PL011 on the diagnostic ARM64 Linux guest: boot, version and volume with the original emulated QF05, no Android framework.",Emulation/bridge.py,bridge/1797329134811458200/result.json
+E-S2-JAVA,VERIFIED,M5,"The common channel on a host JVM exchanges boot, volume and mute with the binary; DEX reproduced, no ART.",Scripts/android.py,android/1797329156837394700/result.json
+E-S2-BSP,VERIFIED,M7,Cross-compiled 14-group legacy DT preflight exercised on 69 selected properties with UART-swap and malformed DSI negative controls; not a product build.,BSP/k706_board.c,bridge/1797329134811458200/result.json
+E-S2-AUDIT,PARTIAL,M7,"58 driver rows, 58 phandle edges, 17 module name comparisons, patch application and reverse check. No donor module was compiled.",BSP/audit.py,bsp/1797328978191662900/audit.json
+E-S2-ADT,BLOCKED,M7,"Previous pinned Aidata build metadata, no locally verifiable pinned C bodies. Source completeness, Kleaf and KMI validation pending.",BSP/source-lock.json,bsp/1797328978191662900/audit.json
+E-S2-CF,BLOCKED,M3,No reviewed matching ARM64 Android 16 device and host archive pair staged in the approved local input directory.,Scripts/android.py,aosp/1797328711214576600/preflight.json
+E-S2-UI,VERIFIED,M5,"Two browser runs: simulated ACC, actual MCU request/reply, read-only replay, rewind and end-of-stream. Screenshots retained.",Tests/browser.py,browser/*/result.json and panel.png
+E-S2-REG,VERIFIED,M5,"50 tests passed, including new live CPU and named historical receipt checks. No hardware claim.",Tests/run.py,test/1797329169448242000/results.json
+E-S2-PI,PARTIAL,M6,"KVM command template and wrong-ISA rejection tested; identical diagnostic CPIO booted on Windows TCG, not on a Pi.",Emulation/arm64.py,arm64/20261215T095404Z-23088/result.json

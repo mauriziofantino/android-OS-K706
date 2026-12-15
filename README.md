@@ -1,76 +1,92 @@
 # ROCO K706 NEXT
 
-Development target: **a modern Android product on the original non-FYT K706 (UIS7862S/UMS512)**. The virtual machine, MCU harness and optional Pi are engineering instruments. There is **no flashable product**. The physical head unit and captured reference material must stay untouched.
+**Android moderno per l’autoradio Ossuret ROCO K706** · QF001 non-FYT · UNISOC UIS7862S / UMS512 · ARM64
 
-Read `CHATGPT_HANDOFF.md` for the session outcome, `PROJECT_STATUS.md` for active work and `Documentation/ARCHITECTURE.md` for the interface contract and decision records. The main gate ledger is `Documentation/MILESTONES.md`.
+[Roadmap](ROADMAP.md) · [Diario di lavoro](LOGBOOK.md) · [Stato tecnico](PROJECT_STATUS.md) · [Risultati dei test](Documentation/TEST_RESULTS.md) · [Architettura](Documentation/ARCHITECTURE.md)
 
-## Use the already staged Windows bench
+Il progetto punta a eseguire Android 16 sulla **scheda originale**, con un kernel Linux moderno e mantenendo il microcontrollore QF05 di fabbrica. Il banco virtuale permette di verificare i componenti prima di qualsiasi prova hardware. Non è il prodotto finale.
 
-Open a normal PowerShell terminal. No execution-policy change, administrator permission, ADB, Docker, WSL or physical USB device is required. Use CPython **3.11 x64**; do not substitute a different major/minor for the locally pinned wheels.
+> **Stato: prototipo di laboratorio. Non è una ROM installabile.** Linux 6.12 si è avviato in QEMU. Il firmware QF05 non modificato ha risposto al guest Linux e, in una prova separata, al client Java. Android 16 non si è ancora avviato. La compatibilità fisica con la K706 non è stata verificata.
 
-```powershell
-$documents = [Environment]::GetFolderPath([Environment+SpecialFolder]::MyDocuments)
-$project = Join-Path $documents 'Android Radio Virtualization'
-$dev = Join-Path $project 'ROCO_K706_Development'
-Set-Location -LiteralPath $dev
-python -B -V
-python -B Tests\run.py
-python -B Testbench\lab.py
+## Prova subito, senza autoradio
+
+Servono Git e **Python 3.11**. Il profilo pubblico usa soltanto la libreria standard, non scarica pacchetti e non richiede firmware, driver, privilegi di amministratore o connessioni a dispositivi.
+
+```bash
+git clone https://github.com/mauriziofantino/android-OS-K706.git
+cd android-OS-K706
+python -B Tests/run.py --public
+python -B Testbench/lab.py
 ```
 
-The web server listens on **http://127.0.0.1:8706/** only while it runs. Ctrl+C stops it. Choose simulated ACC, then volume, mute, tuning or faults. The strict and alias reset buttons run the original MCU in Unicorn separately. Trace and boot panes show recorded evidence. Reopening the panel does not start Android, an emulator VM or a production endpoint. No server is left running by the first session.
+Su Windows puoi sostituire `python` con `py -3.11`; su Linux con `python3.11`. Se stai già lavorando nel repository locale, esegui solo gli ultimi due comandi dalla sua radice.
 
-The session ZIP is a **single-writer** log. Run the following commands sequentially, not concurrently. Keep memory headroom for the 1 GiB guest; postpone if the host is under memory pressure.
+Apri **[http://127.0.0.1:8706/](http://127.0.0.1:8706/)**. In *Behavioral simulator* attiva **ACC**, invia un volume e osserva il monitor seriale. Seleziona **Corrupt XOR**, premi **Arm fault** e invia un nuovo volume: il decoder deve rifiutare la trama e mantenere il valore precedente. Termina il server con `Ctrl+C`.
 
-```powershell
-python -B Scripts\verify.py
-python -B BSP\contract.py
-python -B Emulation\arm64.py
-python -B MCU\qf05.py strict
-python -B MCU\qf05.py alias --halt 0x08003920
-python -B MCU\qf05.py alias
-python -B MCU\qf05.py lab --steps 3600000
-python -B MCU\qf05.py blank --steps 4000000
-python -B MCU\qf05.py nvm --steps 4200000
-python -B MCU\qf05.py passive --steps 5200000
-python -B MCU\qf05.py adc --steps 3550000
-python -B Automotive\qf.py tx 'FF FD FE 03 01 10 00 11 FF'
-python -B Scripts\android.py
-python -B Tests\run.py
+Per analizzare una trama nota senza avviare il pannello:
+
+```bash
+python -B Automotive/qf.py tx "FF FD FE 03 01 10 00 11 FF"
 ```
 
-Expected stops and limits are in `Documentation/MCU_EMULATION_STATUS.md`. A normal MCU experiment exit is **not** a serial handshake. The ARM64 smoke target requires clean poweroff and Binder protocol 8. It runs a diagnostic ELF, not Android. Each fresh invocation creates new guest RAM. Inspect `Local/Session.zip` for serial, CPU, artifact, API and test receipts. No debugger or guest network listener is automatically enabled.
+Il risultato atteso è `boot_complete`. Il comando analizza byte in memoria: non apre una porta seriale.
 
-## Recreate on a separate, approved clean development checkout
+## Cosa funziona
 
-Keep the same sibling read-only reference directories and the two pre-existing local OTA inputs at `Android/Firmware_History/{2023,2026}/update.zip`. These files and all other proprietary material are excluded from Git. Use only authorized local copies, **never** copy or check private firmware into a repository. Scripts anchor outputs to this development checkout. Do not replace the active Local directory or rerun create-only scripts over existing outputs.
+| Ambiente | Risultato misurato | Limite |
+|---|---|---|
+| Clone senza dati riservati | 17 test su protocollo, modelli, controlli del BSP e profilo di lancio | È un sottoinsieme dei 50 test di laboratorio, non una suite aggiuntiva |
+| Linux ARM64 su QEMU TCG | GKI 6.12.38, PID 1 diagnostico, BinderFS e protocollo Binder 8 | Non è Android init, né un kernel di produzione |
+| Applicazione originale QF05 in Unicorn | Avvio senza patch, ADC/DMA, timer e interrupt USART1 | Periferiche modellate, silicio esatto non identificato |
+| Collegamento Linux ↔ QF05 | 18 byte letti, 71 trasmessi e 5 risposte valide per avvio e volume | Nessuna prova elettrica o acustica |
+| Client Java ↔ QF05 | Verifica di avvio, versione, volume e mute; DEX riprodotto | JVM del PC, non ART su Android |
+| BSP K706 | Verificatore ARM64 compilato; 69 proprietà DT, controlli negativi su UART e pannello | Nessun driver UMS512 qualificato sul dispositivo |
 
-Requirements: CPython 3.11 x64 with pip, Git, existing 7-Zip reader, Android Studio JBR, Android SDK build tools 36.0.0 and API 35 stubs. Pin receipt in `Documentation/TEST_RESULTS.md`. The first three preparation commands fetch only pinned public tools and GKI, under roughly 300 MB transfer. They do not install QEMU or change system Python. A clean workspace should have at least 25 GiB free for extraction, temporary files and tools. Reserve a separate authorized Linux workspace for AOSP.
+### Modalità del pannello
 
-```powershell
-python -B Scripts\prepare.py wheels
-python -B Scripts\prepare.py kernel
-python -B Scripts\prepare.py qemu
-python -B Scripts\verify.py
-python -B Scripts\firmware.py
-python -B Scripts\inventory.py
-python -B Scripts\link.py
-python -B Scripts\reconcile.py "$HOME\Downloads\analysis\analysis"
-python -B BSP\contract.py
-python -B Emulation\storage.py
-python -B Emulation\arm64.py
-python -B Scripts\android.py
-python -B MCU\qf05.py passive --steps 5200000
-python -B Tests\run.py
+| Modalità | Disponibilità | Origine dei dati |
+|---|---|---|
+| **Behavioral simulator** | Subito dopo il clone | Stato simulato: ACC, comandi, audio, sintonizzatore ed errori |
+| **Original QF05 binary** | Solo con il pacchetto originale autorizzato e le dipendenze locali | Istruzioni originali in Unicorn. I byte in uscita provengono dall’ISR del firmware |
+| **Trace replay** | Solo con una registrazione locale verificata | Riproduzione in sola lettura; nessuna nuova esecuzione |
+| **Physical** | Disabilitata | Nessun collegamento all’autoradio |
+
+Il percorso di prova sul PC separa il log del kernel dalla comunicazione MCU:
+
+```text
+Guest Linux ARM64 in QEMU   ── PL011 0 ──► console
+                            └─ PL011 1 ◄──► FirmwareLink ◄──► USART1 QF05 in Unicorn
+Client Java sul PC          ◄────────────► FirmwareLink     (prova separata)
 ```
 
-The basis for `Scripts/reconcile.py` is the existing legacy study, not an OEM program; pass its actual directory if it resides elsewhere. The **first-session** archive additionally contains the pre-edit baseline; a clean rerun cannot retroactively prove those timestamps. Optional public-source verification: `python -B BSP\contract.py --fetch-pins` fetches individual pinned public files, not a complete BSP. Normal runs need no network.
+I comandi audio del simulatore non costituiscono una prova del DSP o del tuner. Il firmware MCU e i servizi Android non vengono eseguiti direttamente da Windows.
 
-## Organization and limitations
+## Mappa del repository
 
-- `Automotive`: Java interface/codec, Soong declaration and Python reference vectors. No dependency on Pi or QEMU.
-- `BSP`: filtered hardware contract and pinned external file hashes. No product kernel binary.
-- `MCU`: isolated application CPU experiment. `Emulation`: diagnostic kernel boot and synthetic disk generation. Do not conflate the two CPU architectures.
-- `Testbench`, `Tests`, `Scripts`: local UI, regression and reproducible static analysis. `Documentation`: requirements, tasks, risk, evidence, matrices and decisions.
-- `Local`: excluded private staging. `Firmware.zip` stores named images and reports; `Inventory.zip` stores the catalog. `geometry.qcow2` is the empty base. Keep the base and overlay together; no real partition sectors or key material are included. Use a new disposable generation for reset, not deletion of arbitrary working disks. The tested reset is entirely within the storage test's scratch folder.
-- Captured firmware, original tool scripts, calibration, identity, AVB data and private logs stay outside Git. No remote is configured. Always review the index before a local commit. Never run original binaries as Windows code.
+| Area | Punto di partenza |
+|---|---|
+| [Automotive](Automotive/) | [Specifica delle trame](Automotive/QF05.json), [codec Python](Automotive/qf.py) e [canale Java](Automotive/QfChannel.java) |
+| [MCU](MCU/) | [Runtime ad interrupt](MCU/runtime.py) e [profili diagnostici iniziali](MCU/qf05.py) |
+| [Emulation](Emulation/) | [Avvio ARM64](Emulation/arm64.py), [ponte UART](Emulation/bridge.py) e [dischi sintetici](Emulation/storage.py) |
+| [BSP](BSP/) | [Verifica della scheda](BSP/k706_board.c), [audit](BSP/audit.py), [revisioni bloccate](BSP/source-lock.json) e [patch da valutare](BSP/ums512-k706.patch) |
+| [Testbench](Testbench/) | [Backend locale](Testbench/lab.py), [interfaccia](Testbench/index.html) e [API](Documentation/EMULATION_FIDELITY_MATRIX.md) |
+| [Scripts](Scripts/) | Verifica degli input, ricostruzione OTA, inventario, build Java e controllo degli artefatti Android |
+| [Tests](Tests/) | [Suite di regressione](Tests/run.py), [controlli Java](Tests/CrossCheck.java) e [test nel browser](Tests/browser.py) |
+| [Documentation](Documentation/) | [Requisiti](Documentation/REQUIREMENTS_MATRIX.csv), [attività](Documentation/TASK_MATRIX.csv), [driver](Documentation/DRIVER_COMPATIBILITY_MATRIX.csv), [HAL](Documentation/HAL_COMPATIBILITY_MATRIX.csv) e [fonti](Documentation/SOURCE_REFERENCES.md) |
+
+## Laboratorio esteso
+
+Il profilo completo richiede materiale privato **non incluso nel clone**. Le procedure per un ambiente già predisposto e per un nuovo ambiente autorizzato sono nel [passaggio di consegne](CHATGPT_HANDOFF.md). Non avviare la suite completa in un clone privo di input. I test che rileggono una prova conservata sono distinti dalle esecuzioni dal vivo.
+
+- [Stato dell’emulazione MCU](Documentation/MCU_EMULATION_STATUS.md) e [protocollo seriale](Documentation/MCU_PROTOCOL_SPECIFICATION.md)
+- [Scelta del kernel](Documentation/KERNEL_SELECTION.md), [Android](Documentation/ANDROID_SELECTION.md) e [confronto dei target](Documentation/TARGET_COMPATIBILITY_MATRIX.md)
+- [Inventario firmware](Documentation/FIRMWARE_INVENTORY.md), [hardware](Documentation/HARDWARE_INVENTORY.md) e [registro delle evidenze](Documentation/EVIDENCE_REGISTER.csv)
+- [Criteri delle milestone](Documentation/MILESTONES.md), [piano di test](Documentation/TEST_PLAN.md), [rischi](Documentation/RISK_REGISTER.md) e [problemi aperti](Documentation/KNOWN_ISSUES.md)
+
+## Regole di sviluppo
+
+1. Mantieni separati sorgenti e input riservati. Non aggiungere OTA, immagini, firmware, calibrazioni, identificativi, chiavi, tracce, dump o dischi virtuali. Non forzare l’inclusione di file ignorati.
+2. Non collegare, riavviare o modificare la K706. Un backup verificato non dimostra che il ripristino sia possibile. Il progetto non fornisce una procedura di flash.
+3. Per ogni modifica indica l’attività `W-xx`, il test eseguito, il tipo di ambiente e il limite della prova. Aggiorna il [logbook](LOGBOOK.md) e, se cambia un criterio di accettazione, la [roadmap](ROADMAP.md) e le matrici esistenti.
+
+I componenti di terzi mantengono le rispettive condizioni d’uso. I riferimenti a progetti esterni non autorizzano la redistribuzione dei loro file.

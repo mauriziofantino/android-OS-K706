@@ -7,26 +7,26 @@ Each pass requires an execution receipt; a document or matching DTS string is no
 - T-ARCHIVE: compare phase baseline, checksums and GPT readback; cross-check the inherited listing. T-EXTRACT: full LP and OTA execution with hashes, defined-block masks, ext4 inventory, prior analysis and catalog checks.
 - T-ARM: no disk or NIC, TCG only, require Linux identity, init, binderfs and real protocol-8 ioctl. T-DISK: check both GPTs through the overlay, create a snapshot inside a disposable generation, rebuild the overlay and compare original seed.
 - T-MCU: tests against unmodified payload with explicit strict, alias and simulated-peripheral profiles. T-JAVA: pure Java host codec and D8, verify fixture wire bytes; not interpreted as Android launch. T-REG: grouped tests in `Tests/run.py` including actual loopback HTTP requests. Negative tests expect the specific failure, not uncontrolled success.
-- Future T-VIRT (guest devices and debugger), T-ANDROID (framework boot and APIs), T-BUS (real firmware UART, interrupts and peripherals), T-END (integrated test), T-PI (optional ARM host), T-PROD (offline BSP and future qualified hardware), T-GFX (composition and rotation), T-AUDIO (PCM and routes), T-REVIEW (independent recovery and readiness). No automatic hardware launch or test permission.
+- T-BUS: interrupt-driven original application, guest TX/RX and silent/corrupt controls. T-BRIDGE: diagnostic ARM64 serial exchange and static board checks. T-JVM-MCU: host Java channel and original firmware. T-UI: Edge browser flows. T-BSP: provider and source audit. T-CF-INPUT: offline artifact checks, not a launch. Future T-VIRT (remaining guest devices), T-ANDROID, T-END, T-PI, T-PROD, T-GFX, T-AUDIO and T-REVIEW need independent evidence.
 
 |Case|Scenario|Status|Receipt / next suite|Scope of measurement|
 |---|---|---|---|---|
 |S-01|Cold boot|PARTIAL|T-ARM: PID 1 and Binder only|Android ready, GPU and audio readiness; boot timeline|
 |S-02|Warm boot|NOT TESTED|T-VIRT|Reboot VM, preserve intended state, detect stale service|
-|S-03|MCU reset|VERIFIED|OriginalTests.test_repeated_reset|Recreated CPU and deterministic alias checkpoint only|
-|S-04|MCU initialization|PARTIAL|OriginalTests.test_ram_initialization|Memory matches, UART and periodic service required|
-|S-05|Android–MCU handshake|NOT TESTED|T-END|Peer frames in both directions and readiness transition|
-|S-06|Heartbeat|BLOCKED|T-BUS|Characterize behavior first, then delayed and lost samples|
-|S-07|UART communication|PARTIAL|ProtocolTests; T-JAVA|Memory bytes only, measure emulated IRQ and TX latency separately|
+|S-03|MCU reset|VERIFIED|FirmwareTests.test_repeat_reset_full_boot|Fresh emulated CPU, buffers, peripherals and comparable snapshots; no physical reset|
+|S-04|MCU initialization|VERIFIED|T-BUS|Original application reaches main loop and interrupt-driven serial under the selected synthetic profile only|
+|S-05|Android–MCU handshake|PARTIAL|T-BRIDGE; T-JVM-MCU|Linux diagnostic and JVM peers worked separately, not the Android system service|
+|S-06|Heartbeat|PARTIAL|SessionTwoTests.test_ack_controls_recorded|ACK effects on retries demonstrated; no heartbeat classification|
+|S-07|UART communication|VERIFIED|T-BUS; T-BRIDGE|Real application handler executed against emulated registers, not physical line timing|
 |S-08|ACC activation|VERIFIED|ApiTests.test_loopback|Model-only on and boot TX|
 |S-09|ACC removal|VERIFIED|ModelTests.test_power_cycles|Model-only standby and sleep TX|
-|S-10|Standby|PARTIAL|ModelTests.test_power_cycles|Simulated state, not real power consumption|
-|S-11|Resume|PARTIAL|ModelTests.test_power_cycles|Observe real resume and retained state later|
+|S-10|Standby|PARTIAL|ProfileGateTests.test_sleep_wake_wire_receipt|Sleep response only; no electrical power measurement|
+|S-11|Resume|PARTIAL|ProfileGateTests.test_sleep_wake_wire_receipt|Wake response only; actual restoration and timing unknown|
 |S-12|Radio initialization|PARTIAL|ModelTests.test_radio|Fixture prerequisite, require real patch and bus state|
 |S-13|FM and AM tuning|PARTIAL|ModelTests.test_radio|Raster and state only, RF and RDS outstanding|
 |S-14|Audio routing|PARTIAL|ModelTests.test_audio|Fixture only, real PCM and focus measurement required|
-|S-15|Volume|VERIFIED|ApiTests.test_loopback; T-JAVA|Static factory frame and fixture effect only|
-|S-16|Mute|VERIFIED|ModelTests.test_steering_and_mute|Model signal; test actual amplifier mute independently|
+|S-15|Volume|VERIFIED|T-BRIDGE; T-JVM-MCU|Volume 12 response from original MCU instructions; no acoustic test|
+|S-16|Mute|VERIFIED|T-JVM-MCU|Original firmware reply; no amplifier or PCM proof|
 |S-17|Equalization|PARTIAL|ModelTests.test_audio|Modeled 3-band input only|
 |S-18|Steering wheel input|VERIFIED|ModelTests.test_steering_and_mute|Synthetic plus and mute controls only|
 |S-19|Reverse activation|PARTIAL|ModelTests.test_reverse_request|Request only; no video frame|
@@ -36,7 +36,7 @@ Each pass requires an execution receipt; a document or matching DTS string is no
 |S-23|Wi-Fi initialization|NOT TESTED|T-END|Discovery, data and suspend|
 |S-24|USB detection|NOT TESTED|T-END|Virtual hot-plug then board-specific role tests|
 |S-25|MCU communication timeout|PARTIAL|ProtocolTests.test_timeout|Expired parser buffer, not the service heartbeat|
-|S-26|Corrupt frame|VERIFIED|ProtocolTests.test_corrupt_then_good|XOR, trailer and length rejection followed by valid frame|
+|S-26|Corrupt frame|VERIFIED|ProtocolTests.test_corrupt_then_good; FirmwareTests.test_damaged_boot_no_tx|Corrupted boot fixture consumed without reply during comparison window|
 |S-27|Unexpected MCU reset|NOT TESTED|T-END|Reset during exchange; no stale acknowledgement|
 |S-28|Android service termination|NOT TESTED|T-END|Rebind and restore state without repeating stale commands|
 |S-29|Low-memory condition|NOT TESTED|T-END|Guest-only pressure, retain safe behavior, do not stress host|
@@ -45,3 +45,7 @@ Each pass requires an execution receipt; a document or matching DTS string is no
 |S-32|Invalid bus transaction|VERIFIED|ModelTests.test_bus_unknown|Unsupported request is logged and rejected without a success response|
 
 Measure cold and warm boot and resume with guest monotonic milestones, host wall time separately. Record p50/p95/p99 frame/response latency, dropped frames, audio underruns, capture-to-output delay, first valid rear frame, RSS and CPU sampling, crashes, watchdog events and reconnect time. For longer tests tag each run with model revision, clock, load, random seed and duration; publish a result only after raw evidence is available. Budget targets require production data; no performance limits inferred from TCG. Replay the same cases against later targets with an explicit capability filter; never silently turn unknown capability into success.
+
+## Source-only profile
+
+`python -B Tests/run.py --public` selects 17 existing tests with no third-party package, VM or archive requirement. This subset covers the streaming codec, model behavior, faults, inaccessible physical mode, parser input checks and a Pi launch template. It is not an additional count on top of the laboratory suite. The default profile still requires original local inputs and archived evidence.

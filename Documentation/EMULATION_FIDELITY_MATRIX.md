@@ -3,10 +3,11 @@
 |Component|Status|What is actually measured|Not represented|
 |---|---|---|---|
 |ARM64 boot|VERIFIED|GKI, boot serial, private ELF PID1, filesystem mount and Binder ioctl|Framework, CTS, physical clocks or board|
-|Common JVM|VERIFIED|Five generated frames, decoder fragmentation, faults; DEX generated|ART or a system service|
-|MCU core|PARTIAL|Bounded unmodified application, registers, memory, branches and checkpoints|Exact MCU, bootloader, complete NVIC or real cycles|
+|Common JVM|VERIFIED|Boot, version, volume and mute through FirmwareLink, plus DEX generation|ART, a framework service or Android UI|
+|MCU core|VERIFIED|Bounded unpatched application, RAM checks, IRQ16/27, recorded startup and UART|Exact die, bootloader, complete interrupt nesting, ADC analog behavior or timing|
 |MCU bus|HYPOTHESIS|Passive GPIO reconstruction and trapped contacts|Electrical levels, I²C identity, ACK, SPI or serial timing|
-|MCU ↔ Android|NOT TESTED|No live peer|Any bidirectional exchange|
+|Guest ↔ MCU|VERIFIED|Private two-PL011 Linux diagnostic relayed to the original firmware|Android service has not run in the guest|
+|MCU ↔ Android framework|NOT TESTED|Linux and JVM each exercised separately|No integration in ART|
 |DSP model|IMPLEMENTED|Requested gain, mute, three logical EQ inputs and route|BU32107 registers, real PCM and acoustic behavior|
 |Tuner model|IMPLEMENTED|Power prerequisite, band and raster validation|RF, patch state, seek, RDS and audio output|
 |ACC/ignition/reverse/keys|IMPLEMENTED|Model transitions, requests and event sequence|Actual wake wiring, safety or frames|
@@ -20,15 +21,20 @@ Server binds IPv4 loopback only, exact `127.0.0.1` host and same origin. No stat
 
 |Operation|Value and behavior|
 |---|---|
-|`acc`|boolean; a lab rule sends boot/wake or sleep through the real TX encoder and decoder on a memory wire|
+|`mode`|`behavioral`, `firmware` or `replay`; starts a new isolated mode session. Physical is unavailable.|
+|`acc`|Behavioral only: boolean drives model power and sends boot, sleep or wake through the memory decoder.|
 |`ignition`, `illumination`, `reverse`|boolean fixture inputs; reverse reports a request only|
-|`volume`, `mute`|integer 0–40 or boolean; requires model power; no hardware acknowledgement|
+|`volume`, `mute`|Integer 0–40 or boolean. In the simulator, affect model state when powered. In firmware mode, submit an evidenced request and inspect UART output; do not assume a physical gain or mute change.|
 |`key`|plus, minus, mute; translates to model command|
 |`eq`, `route`|three integers −12 to 12, or media/radio/navigation/phone; no UART frames invented|
 |`radio_init`, `FM`, `AM`|true, FM 87500–108000 kHz in 100 kHz steps or AM 531–1602 in 9 kHz steps; illustrative region only|
 |`fault`|none, corrupt or truncate next TX; decoder errors observable; not a bus acknowledgement|
-|`mcu_reset`|strict or alias; run the original release application for at most 10,000 code visits and show registers, a bounded SRAM slice and the trap|
+|`boot_complete`, `sleep`, `wake`|Firmware only. Each submits one bounded request; actual replies are shown separately from the fixture.|
+|`adc`|Firmware only. Supply `{"samples":[60,224,224,224,224,224,224],"factor":31}` to reset with 7 synthetic 8-bit samples and one 7-bit calibration fixture.|
+|`step`|Firmware only: advance 32000, 160000 or 330000 code visits. This is a paused experiment, not real-time telemetry.|
+|`next`|Replay only, advance the frame cursor. CPU registers are the final captured snapshot. All transmit operations are rejected.|
+|`mcu_reset`|Legacy isolated negative controls, strict or alias, available via API only in the behavioral profile.|
 |`evidence`|refresh recorded boot, test and passive trace evidence, not a live kernel stream|
-|`reset`|discard bench state only, never perform a hardware reset|
+|`reset`|Reset the current model, create a fresh emulated CPU or rewind the replay. Never resets hardware.|
 
-To add a provider keep this schema, require an explicit fidelity profile and expose unsupported actions as errors. No generic frame-to-device endpoint. Planned additions: display stream with touch, logcat and kernel timeline, live UART and register stream, authenticated test execution, snapshot manager and resource telemetry. The current bench does not silently represent them as working.
+For the source-only profile choose the behavioral simulator. Firmware mode requires local authorized inputs and engine dependencies. Replay requires a successful private guest-bridge receipt. No generic hardware endpoint exists. Live Android display, touch, logcat, snapshots and resource telemetry remain separate integration tasks.

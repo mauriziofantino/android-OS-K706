@@ -1,6 +1,6 @@
 # QF05 emulation · original binary, inferred board
 
-**Status: PARTIAL.** M4 is not closed. The factory release payload runs without patches in an emulated M-class CPU. No connection to the radio. No claim of full peripheral initialization, responsive firmware, interrupt delivery, serial exchange or real audio.
+**Status: VERIFIED for the M4 unmodified application startup and UART gate under a synthetic peripheral profile.** This is not full-board emulation. No physical hardware, audio rendering, nonvolatile-state acquisition, confirmed part number or production Android service.
 
 ## Evidence and map
 
@@ -10,7 +10,7 @@ The outer 31,528-byte archive contains another ZIP, then a 43,300-byte `mcu.bin`
 - Independent cross-check: 13,639 address/opcode rows in the prior resolved listing match the payload at the proposed base with zero mismatches. The earlier decompiler and function map inform the next steps, not an exact type identification. Specifically `FUN_08003e28` has alternative ADC branches, `FUN_08006040` samples a port, `FUN_0800b4f8` receives `0x1c200`. The prior report identifies IRQ27 as a USART1 handler with a 250-byte ring; it is a bring-up target, not yet an observed interrupt.
 - Treat Cortex-M0 as an instruction compatibility profile, 8 KiB mapped SRAM as a test window, and STM32F0-like register addresses as a hypothesis. F0 register families are not a part number. Other vendors or derivatives (including the Geehy lead on a different board) remain candidates. UID, timer and peripheral variants and the startup system-memory branch need reconciliation. Do not map a random full board as though equivalent.
 
-## Reproduce one profile at a time
+## Session 1 controls retained unchanged (legacy harness only)
 
 Run from development with CPython 3.11 and pinned private wheels. Each call builds a fresh CPU, reads verified bytes only, records first-visit disassembly, PC counts, recent path, register state, MMIO events, unsupported accesses and a private SRAM snapshot. The counter is code-hook visits including a faulting fetch/access, **not retired cycles**. A normal process exit can represent an intentionally trapped experiment.
 
@@ -31,5 +31,36 @@ The private session retains previous attempts. Early alias runs compared *compre
 
 - Map observed RCC, remap, timer, debug and GPIO configuration cells, not a blanket read-success region. Unsupported accesses trap with the exact PC. Synthetic clock transitions use read counts; flash and ADC waits use instruction ticks, not real durations. No flash/persistence bridge, no native serial and no electrical feedback.
 - Interpret candidate PB6 clock, PB7 data only as provisional. `0xc8` would indicate 7-bit address `0x64` with write direction. Do not infer the chip from one unacknowledged byte. Earlier tables describe a 129-entry BU32107 shadow map at `0x0800c243` and TEF initialization data at `0x0800ded6`; reconcile indexing, byte order and transactions against traces. No guessed success responses. Verify bus selection, reset, firmware/patch requirements, clock, state transitions and documented status errors per silicon revision.
-- W-11 next: distinguish calibration data read from sampled inputs, add explicit traceable ADC fixtures for both board paths, implement timer/interrupt scheduling and NVIC priority/reset semantics, then map USART1 TX/RX with queued events. Capture startup/heartbeat/ACK both directions before connecting Android. I²C, SPI, watchdog, RTC, CAN decoder, GPIO keys, power and bus errors require evidence. Deterministic traces in this engine are not timing certification.
-- Unicorn 2.1.4 plus Capstone 5.0.6 are fast to instrument and inspect; model hooks, register and memory reads, halt and reset work. Renode is the next comparison for a custom bus, NVIC, UART and reproducible integration scripts. No exact Renode platform verified. QEMU system ARM provides CPU/debug infrastructure but board devices need matching emulation. Require identical unmodified startup checkpoints on any replacement. Do not confuse the existing AArch64 VM with the MCU.
+- W-11 now meets its startup/UART gate in the new runtime. W-22 retains timing, missing-peripheral and heartbeat work. The older harness is a preserved negative control, not the current frontier.
+- Unicorn 2.1.4 and Capstone 5.0.6 remain the current platform. Renode would help bus composition, interrupt nesting and virtual time; there is no proof a stock Renode board matches the application. Port only when needed and retain identical negative controls.
+
+
+## Session 2 · E-S2-UART / E-S2-ACK / E-S2-POWER
+
+`MCU/runtime.py` subclasses the original Board and retains the synthetic non-MM startup branch, vector alias, clock hypotheses and disposable settings. No instruction patch, branch skip, direct TX FIFO population or fabricated positive reply. Recompute the application digest in guest memory after execution. The released application is not an MCU bootloader or a readback.
+
+**Identification:** Cortex-M0-compatible, STM32F030x8 / Geehy APM32F030-class F0 register map is the strongest working family, not a confirmed part. Evidence: APB clocks, GPIO BSRR/BRR, ADC at `0x40012400`, channel mask `0x3f2`, ADCAL bit 31 and post-calibration DR, DMA1 channel 1, TIM3 IRQ16, USART1 IRQ27, USART2 IRQ28, ISR at offset 0x1c and RDR/TDR at 0x24/0x28. The synthetic system-memory read at `0x1ffff7e8` selects a different branch if its final bytes are MM. That alternate branch targets different UART and ADC offsets, consistent with a derivative, not proof of MindMotion. Inventory of compatible vendors and the separate Ossuret Geehy report cannot disambiguate the K706 die. Treat even the system-memory location as application behavior, not a universal UID specification.
+
+|Code visits|Observation|
+|---:|---|
+|3,349,496|Firmware requests calibration.|
+|3,349,523|ADCAL clears in modeled time.|
+|3,349,534|`0x08003fc2` reads a calibration factor from DR. The model rejects reads before completion.|
+|3,349,589|ADRDY observed.|
+|3,349,605 / 3,349,712|DMA setup and TIM3 setup entry.|
+|3,349,914 / 3,350,761|USART1 and USART2 setup entry.|
+|3,351,852 / 3,351,853|Interrupts unmasked, then first main-loop entry.|
+|3,351,872|First recorded circular DMA scan into seven halfwords starting at `0x2000036c`.|
+|3,365,920|First TIM3 handler entry via the relocated SRAM vector.|
+|3,600,000|Controlled boot-complete request queued in the AP fixture. No preceding TX.|
+|3,601,408 / 3,601,465|First USART1 ISR entry and observed read at `0x0800aac0`.|
+|3,670,972|First TX write from guest instruction `0x0800aacc`, IRQ27, data `FF`.|
+|3,684,672|First complete, checksum-valid boot reply.|
+|4,260,000|Two-request exchange finished with 56 TIM3 interrupts, 91 USART1 interrupts, 18 bytes consumed, 71 transmitted, 1,774 DMA scans.|
+|15,460,000|No-ACK observation interval ended by budget: 756 TIM3 and 233 USART1 interrupts, 23,649 scans, 210 TX bytes, 13 frames, no unsupported access.|
+
+Function-entry marks are recorded just before the instruction; memory events include the current visit. These counts are deterministic under the recorded program, not retired instructions or elapsed vehicle time. The exact old ADC stop remains reproducible with the legacy profile. A first extension also trapped a pre-clock USART2 disable; the decompiler confirms the firmware clears UE and interrupt enables before clocking that port. Only the zero read/clear at that disabled control register is accepted; the clock rule remains for configuration.
+
+**Fidelity:** selected APB prescaling gives a modeled 12 MHz serial source, divider 104, approximately 115385 baud for the 115200 request. The 48 MHz core and three clocks per visit are hypotheses. TIM3 uses prescaler 23 and reload 999. NVIC priority arbitration, ISER/ICER, pending, PRIMASK, stacking on MSP, actual ISR instructions and exception return are modeled. No nesting, tail chaining or PSP support. Scheduling is polled every 32 visits in the main-loop phase. No claim of precise latency. USART2 is configured only; no CAN traffic claim. ADC fixture order is channels 1, 4, 5, 6, 7, 8, 9; the 8-bit samples and 7-bit calibration are arbitrary lab inputs. DMA supports only the observed circular geometry. Neither idle nor unmodeled GPIO behavior is evidence of real pin levels.
+
+**Remaining limits:** only one candidate two-wire byte `C8` with ninth bit high; no acknowledged device. No supported DSP, tuner or watchdog transaction was required during the observed window. Unmodeled accesses trap rather than fake success. Watchdog, RTC, external interrupts, full I2C/SPI, actual DSP and tuner initialization, heartbeat identity, full CAN and alternate silicon branch remain open. Sleep and wake returned protocol responses but not measured physical standby. The extended profile ended at a deliberate budget, not an ADC or UART fault. Preserve the failure PC for any newly observed trap.
