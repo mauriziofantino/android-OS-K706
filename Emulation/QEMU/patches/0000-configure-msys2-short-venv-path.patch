@@ -1,8 +1,8 @@
 From: K706 NEXT Engineering <k706-engineering@localhost.invalid>
-Subject: [PATCH 0/2] configure: keep the venv interpreter path space-free on MSYS2
+Subject: [PATCH 0/2] configure: keep venv tool paths space-free on MSYS2
 
-The project lives below a Windows path containing spaces. Native tools see the long form,
-so convert the reported venv interpreter to its 8.3 short form with cygpath.
+The project lives below a Windows path containing spaces. MSYS2 hands native tools
+the long form, so convert the venv interpreter and meson paths to their 8.3 forms.
 
 SPDX-License-Identifier: GPL-2.0-or-later
 ---
@@ -14,12 +14,25 @@ diff --git a/configure b/configure
  fi
  
 +# K706 NEXT: on MSYS2 the venv interpreter is reported with its long Windows
-+# path. Keep its 8.3 form so the unquoted $python and $mkvenv expansions below
-+# stay single words when the build directory lies below a path with spaces.
++# path. Keep its 8.3 mixed form (C:/...) so the unquoted $python and $mkvenv
++# expansions stay single words and meson, a native program, can still run it.
 +if command -v cygpath >/dev/null 2>&1; then
-+    python="$(cygpath -u "$(cygpath -d "$python")")"
++    python="$(cygpath -m -s "$python")"
 +fi
 +
  # Suppress writing compiled files
  python="$python -B"
  mkvenv="$python ${source_path}/python/scripts/mkvenv.py"
+@@ -970,6 +977,12 @@
+ meson="$(cd pyvenv/bin; get_pwd)/meson"
+ if [ -f "$meson$EXESUF" ]; then
+   meson="$meson$EXESUF"
++fi
++
++# K706 NEXT: pwd -W returns the long Windows path; use its 8.3 mixed form so the
++# unquoted $meson expansions stay single words (paths with spaces).
++if command -v cygpath >/dev/null 2>&1 && [ -e "$meson" ]; then
++  meson="$(cygpath -m -s "$meson")"
+ fi
+ 
+ # On Haiku, meson might show up in a "non-packaged" subfolder instead, see

@@ -1,5 +1,14 @@
 # Change log
 
+## 0.3.2 · 2026-12-16 UTC
+
+- Custom QEMU 11.1.4 now configures and builds on Windows below a path with spaces: venv/meson 8.3 mixed paths (patch 0000), `--disable-plugins`, symlink-privilege fallback for `qemu-bundle` (new patch 0003), `windres` wrapper (`Emulation/QEMU/tools/k706-windres.py`), incremental `configure` (objects kept unless `--fresh`), per-device `test` probes.
+- `k706` machine executed with the original 4.14.133 kernel. Fixes driven by the original kernel's accesses: SPRD UART byte/halfword accesses and LSR `TX_OVER`; new `sprd-systimer` model (AON `syst` 1 kHz, `sysfrt` 32768 Hz); SDHC r11p1 Auto-CMD23 quirk and combined CMD|DATA software reset; eMMC clocks redirected to the fixed 26 MHz clock and the mailbox node removed in the derived DT (each with evidence).
+- STOCK S3–S6 verified: original `sprd-sdhcr11` enumerates the virtual eMMC and the original GPT, the original first stage maps `super`, mounts system/vendor/product and switches root, second-stage init runs. S7 partial: Zygote started.
+- New `Emulation/userdata.py`: deterministic empty ext4 for the never-acquired userdata partition, in a qcow2 layer above the unmodified base; `--userdata blank` keeps the negative control.
+- `Emulation/mcu_link.py` raw relay to the original QF05 firmware and `--mcu firmware` profile option; relay verified standalone (firmware reply `02 10 02` to `wake`).
+- Tests: 71-test lab suite (7 new) and 27-test public profile.
+
 ## 0.3.1 · 2026-12-15 UTC · checkpoint
 
 - Project-local MSYS2 UCRT64 toolchain (`Emulation/QEMU/k706qemu.py setup`), pinned QEMU 11.1.4 source with SHA-256 and signature check, incremental patch/source preparation proven by reverse checks.

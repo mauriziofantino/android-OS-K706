@@ -2,26 +2,28 @@
 
 [Guida pubblica](README.md) · [Roadmap](ROADMAP.md) · [Logbook](LOGBOOK.md) · [Stato](PROJECT_STATUS.md) · [Esiti](Documentation/TEST_RESULTS.md)
 
-## Checkpoint 3b · ripresa con «continua»
+## Checkpoint 3c · stato al 16 dicembre 2026
 
-Stato salvato nel commit successivo a `92c0529` (vedere `git log`). Nessun processo in esecuzione. Gli alberi e i binari restano in `Local/`.
+Commit successivo a `78117b6` (vedere `git log`). Nessun processo in esecuzione. Binari, alberi ed eMMC restano in `Local/`.
 
-**Fatto e verificato:** toolchain MSYS2 in `Local/msys64`; sorgente QEMU 11.1.4 verificato in `Local/k706-qemu/downloads`; albero preparato in `Local/k706-qemu/src/qemu-11.1.4` con le patch 0000–0002 applicate e controllate; eMMC base `Local/k706-qemu/emmc/stock-base.qcow2` con 49 regioni verificate; monitor EL3 v2; 64 test di laboratorio e 24 pubblici superati.
+**Verificato:** QEMU 11.1.4 personalizzato compilato con la toolchain MSYS2 del progetto (patch 0000–0003, wrapper `windres`, `--disable-plugins`); macchina `k706` con UART SPRD, SDHC r11p1 + eMMC, contatori AON `syst`/`sysfrt`, GICv3 e monitor EL3 del banco. Con il kernel 4.14.133 e il ramdisk originali: S3 (`mmcblk0` e GPT originale), S4–S5 (partizioni logiche del `super` originale, switch-root), S6 (second-stage init). Con la `userdata` ext4 sintetica (`Emulation/userdata.py`) l’init originale avvia Zygote (S7 parziale). Relay verso il firmware QF05 originale verificato da solo. 71 test di laboratorio e 27 pubblici superati.
 
-**Scritto ma non ancora compilato né eseguito:** `Emulation/QEMU/src/hw/arm/k706.c`, `hw/char/sprd_uart.c`, la patch SDHC `0002` e il profilo `--profile k706` di `Emulation/stock.py`. Nessun risultato sulla macchina `k706` va dichiarato prima della prima esecuzione.
+**Distinzioni da mantenere:** kernel e ramdisk originali non modificati; monitor EL3 scritto per il banco; DT derivato dal DT originale con modifiche elencate in ogni ricevuta (`dtb_edits`: clock fissi a 26 MHz, nodo mailbox rimosso, 262 nodi disabilitati); eMMC = modello QEMU con copie delle partizioni originali; `/data` sintetica; nessun TEE (il keymaster termina con segnale 6).
 
-**Comandi di ripresa, in ordine:**
+**Comandi di ripresa:**
 
 ```powershell
-py -3.11 -B Emulation/QEMU/k706qemu.py setup       # aggiunge python-pip/setuptools/wheel (configure offline)
-py -3.11 -B Emulation/QEMU/k706qemu.py prepare     # incrementale: applica solo patch e file cambiati
-py -3.11 -B Emulation/QEMU/k706qemu.py configure
-py -3.11 -B Emulation/QEMU/k706qemu.py build       # errori di compilazione: correggere in Emulation/QEMU/src o patches, poi prepare + build
-py -3.11 -B Emulation/QEMU/k706qemu.py test        # attesi: macchina k706, dispositivi sprd-uart e sprd-sdhc-r11p1
-py -3.11 -B Emulation/stock.py --profile k706 --seconds 90
+py -3.11 -B Emulation/QEMU/k706qemu.py status
+py -3.11 -B Emulation/QEMU/k706qemu.py test                      # machine k706 e dispositivi
+py -3.11 -B Emulation/stock.py --profile k706 --seconds 300      # userdata ext4 (predefinita)
+py -3.11 -B Emulation/stock.py --profile k706 --seconds 90 --userdata blank   # controllo negativo
+py -3.11 -B Emulation/stock.py --profile k706 --seconds 300 --mcu firmware    # ttyS0 -> firmware QF05 originale
+py -3.11 -B Tests/run.py ; py -3.11 -B Tests/run.py --public
 ```
 
-**Poi:** STOCK S3 (`mmcblk0: mmc0:` e `mmcblk0: p1…` nel log del kernel originale), S4 (`metadata` e `super` trovati dal first-stage) e S5 (montaggio delle partizioni logiche). Leggere `console.log` (UART SPRD), `vsm.log` e `mmio.log` nella ricevuta `stock/k706-*` di `Local/S3.zip`. Quindi collegare `ttyS0` al firmware QF05 (W-28) e aggiornare test, matrici, logbook; commit e push.
+Dopo una modifica a `Emulation/QEMU/src` o alle patch: `prepare` (incrementale) e `build`. `configure` conserva gli oggetti salvo `--fresh`. Evitare nuovi simboli Kconfig: ricompilano quasi tutto (~30 min).
+
+**Prossimi passi:** S8 con esecuzioni più lunghe (provare MTTCG con 4 CPU; i run deterministici restano a thread singolo), cattura di logcat dal guest, osservazione di System Server e `sys.boot_completed`; S9 servizi QF; S10 traffico reale McuManagerService ↔ `ttyS0` ↔ firmware QF05 con `--mcu firmware`. Ricevute in `Local/S3.zip` (`stock/k706-*`, con `console.log`, `vsm.log`, `mmio.log`).
 
 ## Punto di ripresa · sessione 3
 

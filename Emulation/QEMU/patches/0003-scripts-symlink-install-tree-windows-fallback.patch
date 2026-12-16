@@ -1,0 +1,63 @@
+From: K706 NEXT Engineering <k706-engineering@localhost.invalid>
+Subject: [PATCH 3/3] scripts/symlink-install-tree: fall back without symlink privilege
+
+On Windows without Developer Mode or administrator rights os.symlink fails
+with ERROR_PRIVILEGE_NOT_HELD and meson setup aborts. The qemu-bundle tree
+only serves to run QEMU from the build directory, so hard-link (or copy)
+the files that already exist and report the skipped entries instead.
+No Windows setting is changed.
+
+SPDX-License-Identifier: GPL-2.0-or-later
+---
+diff --git a/scripts/symlink-install-tree.py b/scripts/symlink-install-tree.py
+--- a/scripts/symlink-install-tree.py
++++ b/scripts/symlink-install-tree.py
+@@ -5,6 +5,7 @@
+ import json
+ import os
+ import shlex
++import shutil
+ import subprocess
+ import sys
+ 
+@@ -14,6 +15,22 @@
+     # c:\destdir + c:\prefix must produce c:\destdir\prefix
+     return str(PurePath(d1, *PurePath(d2).parts[1:]))
+ 
++# K706 NEXT: Windows refuses symbolic links without Developer Mode or
++# administrator rights (ERROR_PRIVILEGE_NOT_HELD). The bundle only serves to
++# run QEMU from the build directory, so fall back to hard links (or copies)
++# of the files that already exist and report the entries that were skipped.
++ERROR_PRIVILEGE_NOT_HELD = 1314
++
++def fallback_link(source: str, dest: str) -> bool:
++    if not os.path.isfile(source):
++        return False
++    try:
++        os.link(source, dest)
++    except OSError:
++        shutil.copy2(source, dest)
++    return True
++
++skipped = []
+ introspect = os.environ.get('MESONINTROSPECT')
+ out = subprocess.run([*shlex.split(introspect), '--installed'],
+                      stdout=subprocess.PIPE, check=True).stdout
+@@ -28,9 +45,17 @@
+     try:
+         os.symlink(source, bundle_dest)
+     except BaseException as e:
++        if (os.name == 'nt' and isinstance(e, OSError) and
++                getattr(e, 'winerror', None) == ERROR_PRIVILEGE_NOT_HELD):
++            if not fallback_link(source, bundle_dest):
++                skipped.append(dest)
++            continue
+         if not isinstance(e, OSError) or e.errno != errno.EEXIST:
+             if os.name == 'nt':
+                 print('Please enable Developer Mode to support soft link '
+                       'without Administrator permission')
+             print(f'error making symbolic link {dest}', file=sys.stderr)
+             raise e
++if skipped:
++    print(f'qemu-bundle: symbolic links not permitted; {len(skipped)} '
++          'entries not built yet were skipped', file=sys.stderr)

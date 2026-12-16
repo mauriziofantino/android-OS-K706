@@ -12,11 +12,14 @@
  * break (bit 7), receive timeout (bit 13).
  *
  * Fidelity: behavioural. Transmission drains immediately to the chardev, so the
- * TX FIFO count is always 0; reception uses a 128-byte FIFO; the receive timeout
- * fires after the programmed number of character times at the programmed baud
- * rate (virtual clock). Electrical and bit-level timing are not modelled.
- * Accesses to offsets the driver does not use are logged as unimplemented and
- * read as zero.
+ * TX FIFO count is always 0 and LSR bit 15 (TX_OVER, polled by the earlycon
+ * sprd_putc before each character) is always set; reception uses a 128-byte
+ * FIFO; the receive timeout fires after the programmed number of character
+ * times at the programmed baud rate (virtual clock). Electrical and bit-level
+ * timing are not modelled. Registers are 32 bits wide; byte and halfword
+ * accesses are accepted and widened to the register (sprd_putc writes TXD with
+ * a byte store). Accesses to offsets the driver does not use are logged as
+ * unimplemented and read as zero.
  *
  * Copyright (c) 2026 K706 NEXT Engineering
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -52,6 +55,7 @@
 #define INT_TIMEOUT  (1u << 13)
 #define LSR_OE       (1u << 4)
 #define LSR_BI       (1u << 7)
+#define LSR_TX_OVER  (1u << 15)     /* TX FIFO empty: transmission is over */
 
 static unsigned sprd_uart_rx_threshold(SPRDUARTState *s)
 {
@@ -146,7 +150,7 @@ static uint64_t sprd_uart_read(void *opaque, hwaddr offset, unsigned size)
         sprd_uart_update(s);
         break;
     case R_LSR:
-        value = s->lsr;
+        value = s->lsr | LSR_TX_OVER;
         s->lsr = 0;
         break;
     case R_STS1:
@@ -237,6 +241,10 @@ static const MemoryRegionOps sprd_uart_ops = {
     .write = sprd_uart_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = {
+        .min_access_size = 1,
+        .max_access_size = 4,
+    },
+    .impl = {
         .min_access_size = 4,
         .max_access_size = 4,
     },

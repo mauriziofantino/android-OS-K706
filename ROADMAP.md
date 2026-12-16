@@ -20,7 +20,7 @@ Configurazioni mantenute: **STOCK** (Android 10 + Linux 4.14.133 originali), **A
 
 **Criterio di uscita:** ogni checkpoint da S0 a S13 della [milestone STOCK](Documentation/MILESTONES.md) è dimostrato da una ricevuta. Il first-stage init da solo **non** completa la baseline.
 
-**Stato al checkpoint 3b:** toolchain, sorgenti QEMU ed eMMC pronti; la compilazione attende tre dipendenze Python offline. Istruzioni di ripresa nel [passaggio di consegne](CHATGPT_HANDOFF.md).
+**Stato al 16 dicembre (3c):** QEMU personalizzato compilato; sulla macchina `k706` il kernel originale rileva eMMC e GPT, il first stage monta le partizioni logiche del `super` originale, il second stage avvia i servizi e, con `/data` sintetica, Zygote (S3–S6 verificati, S7 parziale). Prossimo: S8 (`sys.boot_completed`), S9–S10 (servizi QF e `ttyS0` verso il firmware QF05). Istruzioni nel [passaggio di consegne](CHATGPT_HANDOFF.md).
 
 ### A · Portare Android 16 sul banco — W-09, W-23, W-10
 
@@ -50,7 +50,7 @@ Configurazioni mantenute: **STOCK** (Android 10 + Linux 4.14.133 originali), **A
 
 | ID | Stato | Evidenza disponibile o condizione mancante |
 |---|---|---|
-| MS · Baseline STOCK | Parziale | S0–S2 verificati: kernel originale, PSCI/SMP con monitor EL3 del banco, first-stage init originale. S3–S13 aperti; prossimo ostacolo: eMMC |
+| MS · Baseline STOCK | Parziale | S0–S6 verificati (eMMC, partizioni logiche, second-stage init sulla macchina `k706`); S7 parziale (Zygote avviato); S8–S13 aperti |
 | M0 · Inventario | **Verificato** | 47 immagini controllate e 10.710 file iniziali invariati |
 | M1 · Contratto hardware | Parziale | Estrazione eseguita; restano dipendenze dei servizi, permessi e compatibilità ABI |
 | M2 · Linux virtuale | **Verificato** | Avvio ARM64, Binder e UART dedicata; I/O completo per Android ancora aperto |

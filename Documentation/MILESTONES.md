@@ -2,7 +2,7 @@
 
 |Gate|Status|Evidence / exit condition|
 |---|---|---|
-|MS STOCK baseline|PARTIAL|Mandatory reference before final Android 16 / 6.12 integration. STOCK S0–S2 verified (E-S3-UNDEF, E-S3-VSM, E-S3-SMP, E-S3-INIT); S3–S13 open. First-stage init alone does not satisfy MS.|
+|MS STOCK baseline|PARTIAL|Mandatory reference before final Android 16 / 6.12 integration. STOCK S0–S6 verified (S0–S2 on `virt`, S3–S6 on the custom `k706` machine: E-S3-EMMC-DETECT, E-S3-FIRSTSTAGE, E-S3-SECONDSTAGE); S7 partial (Zygote started, E-S3-ZYGOTE); S8–S13 open. Neither first- nor second-stage init satisfies MS.|
 |M0 discovery|VERIFIED|T-ARCHIVE, E-PRIOR and ADRs. Three project trees plus a 229-file prior research pack located separately. No re-collection.|
 |M1 hardware contract|PARTIAL|Extraction gate demonstrated by E-LP/E-ELF and matrices. Static coverage is broad; ioctl, service and policy contracts remain incomplete.|
 |M2 modern virtual kernel|VERIFIED|T-ARM and T-BRIDGE: 6.12.38 ARM64, Binder protocol 8 and dedicated second PL011. Block, network, graphics and input drivers for the Android profile remain W-09.|
@@ -18,21 +18,21 @@ T-REVIEW is a future formal review. The archive audits and boot receipts above d
 
 ## MS · STOCK baseline checkpoints
 
-Configuration **STOCK** = original Android 10 userspace + original Linux 4.14.133 binary + original partitions and QF services + the existing QF05 binary emulator. Every row names its fidelity. The original kernel Image and ramdisk are executed **unmodified**; the EL3 monitor (`Emulation/k706_vsm.S`) is authored for the bench and is not the UNISOC `sml`; the Device Tree is derived (QEMU `virt` tree + original-style PSCI node + `/chosen`), not the original UMS512 tree. A reconstructed 4.14 kernel (W-30) would be reported separately and never as original-binary execution.
+Configuration **STOCK** = original Android 10 userspace + original Linux 4.14.133 binary + original partitions and QF services + the existing QF05 binary emulator. Every row names its fidelity. The original kernel Image and ramdisk are executed **unmodified**; the EL3 monitor (`Emulation/k706_vsm.S`) is authored for the bench and is not the UNISOC `sml`; the Device Tree is derived: on `virt` (S0–S2) the QEMU `virt` tree + original-style PSCI node + `/chosen`; on the custom `k706` machine (S3+) the **original runtime DT** with only the modelled devices enabled and every edit listed in the receipt (`dtb_edits`). A reconstructed 4.14 kernel (W-30) would be reported separately and never as original-binary execution.
 
 |Checkpoint|Status|Evidence / missing condition|
 |---|---|---|
 |S0 original kernel instruction execution|VERIFIED|Original Image (`2c944a86…0776`) runs at EL1; 331-record printk ring read from guest RAM through kallsyms. E-S3-SYMBOLS, E-S3-UNDEF|
 |S1 EL3/PSCI integration and SMP|VERIFIED (authored monitor)|PSCI 1.0 over SMC, SiP `0x82000100` answered `SMC_UNK`, 4 CPUs via `CPU_ON`. Not the original secure monitor or Trusty. E-S3-VSM, E-S3-SMP|
 |S2 original Android first-stage init|VERIFIED|`init: init first stage started!`, fstab read, waits for `metadata` and `super`. E-S3-INIT|
-|S3 kernel detects virtual eMMC|TODO|W-26/W-27: eMMC image verified (E-S3-EMMC); SDHC r11p1 model and `k706` machine written but not yet built (E-S3-QEMU-CFG)|
-|S4 `metadata` and `super` discovery|TODO|First-stage `InitRequiredDevices` must succeed on the unmodified ramdisk fstab|
-|S5 logical partition mounting|TODO|Original `super` metadata, dm-linear, AVB policy outcome recorded|
-|S6 second-stage init|TODO|After switch-root to the original system|
-|S7 service managers and Zygote|TODO|Binder service managers, Zygote 32/64|
+|S3 kernel detects virtual eMMC|VERIFIED (k706, QEMU eMMC model)|Original `sprd-sdhcr11` on the SDHC r11p1 model: `mmcblk0: mmc0:0001 QEMU!! 116 GiB`, boot0/1, `p1 … p46` from the original GPT; Auto-CMD23 required (E-S3-EMMC-DETECT, E-S3-CMD23)|
+|S4 `metadata` and `super` discovery|VERIFIED|Unmodified ramdisk fstab: by-name devices found, `metadata` mounted, LP metadata of the original `super` read (E-S3-FIRSTSTAGE)|
+|S5 logical partition mounting|VERIFIED|product/vendor/system on dm-0/1/2, system mounted, `Switching root to '/system'`, vendor and product mounted. AVB outcome recorded: no verity mapping observed for logical partitions; `socko` AVB setup skipped (KNOWN_ISSUES 27)|
+|S6 second-stage init|VERIFIED|`init second stage started!`, vendor precompiled SELinux policy (permissive), init scripts parsed, core services started (E-S3-SECONDSTAGE)|
+|S7 service managers and Zygote|PARTIAL|servicemanager, hwservicemanager, vndservicemanager running; with synthetic ext4 `/data` (E-S3-USERDATA) init starts zygote and zygote_secondary (E-S3-ZYGOTE). Zygote's own progress not yet observed; keymaster aborts (no TEE). Negative control: blank userdata, no Zygote (E-S3-USERDATA-NEG)|
 |S8 System Server and boot completion|TODO|`sys.boot_completed=1` with documented graphics fallback|
 |S9 original QF services|TODO|QF packages and native services running|
-|S10 Android ↔ emulated MCU|TODO|McuManagerService / QFSerialUtils on `ttyS0` (SPRD UART model, W-28) ↔ QF05 in Unicorn; actual traffic captured|
+|S10 Android ↔ emulated MCU|TODO|McuManagerService / QFSerialUtils on `ttyS0` (SPRD UART model, W-28) ↔ QF05 in Unicorn; actual traffic captured. Relay to the original firmware verified standalone (E-S3-RELAY); guest side pending S9|
 |S11 original graphical interface|TODO|Mali-G52 has no emulation model; any software-render adaptation is Strategy C and labelled as such|
 |S12 essential automotive functions|TODO|Volume, mute, source, ACC, reverse request with evidence per function|
-|S13 reproducible STOCK regression baseline|PARTIAL|S0–S2 deterministic under `-icount` (E-S3-DET); full baseline requires S3–S12|
+|S13 reproducible STOCK regression baseline|PARTIAL|S0–S2 deterministic under `-icount` (E-S3-DET); k706 runs regression-checked from receipts (T-STOCK-ZYGOTE, negative control) but not yet compared under `-icount`; full baseline requires S7–S12|

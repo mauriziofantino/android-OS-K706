@@ -191,11 +191,18 @@ def registers(text):
 
 class StockRun:
     def __init__(self, profile='vsm', seconds=25.0, smp=1, mem=1024, cpu='cortex-a55',
-                 bootargs=DEFAULT_ARGS, samples=(3.0, 10.0), firmware=FIRMWARE, vault=VAULT, icount=False):
+                 bootargs=DEFAULT_ARGS, samples=(3.0, 10.0), firmware=FIRMWARE, vault=VAULT, icount=False,
+                 mcu='none', userdata='ext4'):
         if profile not in ('vsm', 'no-monitor', 'k706'):
             raise ValueError(profile)
         self.profile, self.seconds, self.smp, self.mem, self.cpu = profile, seconds, smp, mem, cpu
         self.bootargs, self.samples, self.vault, self.icount = bootargs, samples, vault, icount
+        if mcu not in ('none', 'firmware'):
+            raise ValueError(mcu)
+        if userdata not in ('ext4', 'blank'):
+            raise ValueError(userdata)
+        self.userdata = userdata
+        self.mcu, self.relay = mcu, None
         self.image, self.ramdisk = load_stock(firmware)
         self.symbols = Kallsyms.from_image(self.image)
         self.phys_text = {'vsm': KERNEL_ADDR, 'no-monitor': 0x40080000, 'k706': K706_KERNEL}[profile]
@@ -237,7 +244,7 @@ class StockRun:
         timing = ['-icount', 'shift=0,align=off,sleep=off'] if self.icount else []
         common = [*timing, '-cpu', self.cpu, '-smp', str(self.smp), '-m', str(self.mem), '-accel', 'tcg,thread=single',
                   '-display', 'none', '-no-reboot', '-no-shutdown', '-nodefaults', '-nic', 'none',
-                  '-monitor', 'none', '-S', '-qmp', 'stdio', '-d', 'guest_errors,unimp', '-D', 'mmio.log']
+                  '-monitor', 'none', '-S', '-qmp', 'stdio', '-d', 'guest_errors,unimp,invalid_mem', '-D', 'mmio.log']
         if self.profile == 'no-monitor':
             return [QEMU, '-machine', PLAIN_MACHINE, *common, '-kernel', 'Image', '-initrd', 'rd.gz',
                     '-append', self.bootargs, '-serial', 'file:ns-uart.log']
@@ -247,7 +254,8 @@ class StockRun:
                     '-device', f'loader,file=rd.gz,addr={K706_INITRD:#x},force-raw=on',
                     '-device', f'loader,file=board.dtb,addr={K706_DTB:#x},force-raw=on',
                     '-drive', f'if=sd,index=0,format=qcow2,file={self.overlay}',
-                    '-serial', 'file:ttyS0.log', '-serial', 'file:console.log', '-serial', 'file:vsm.log']
+                    '-serial', self.relay.endpoint if self.relay else 'file:ttyS0.log',
+                    '-serial', 'file:console.log', '-serial', 'file:vsm.log']
         return [QEMU, '-machine', SECURE_MACHINE, *common, '-bios', 'vsm.bin',
                 '-device', f'loader,file=Image,addr={KERNEL_ADDR:#x},force-raw=on',
                 '-device', f'loader,file=rd.gz,addr={INITRD_ADDR:#x},force-raw=on',
@@ -308,8 +316,17 @@ class StockRun:
                                                            self.smp, len(self.ramdisk))
                 (folder / 'board.dtb').write_bytes(dtb)
                 K706_RUNS.mkdir(parents=True, exist_ok=True)
-                self.overlay = emmc.overlay(K706_RUNS / 'last-stock.qcow2')
-                result['emmc'] = {'base': str(emmc.BASE_IMAGE), 'overlay': str(self.overlay)}
+                self.overlay = emmc.overlay(K706_RUNS / 'last-stock.qcow2', userdata=self.userdata)
+                result['emmc'] = {'base': str(emmc.BASE_IMAGE), 'overlay': str(self.overlay),
+                                  'userdata': self.userdata}
+                if self.userdata == 'ext4':
+                    from Emulation import userdata as synthetic
+                    result['emmc']['userdata_layer'] = synthetic.verify()
+                if self.mcu == 'firmware':
+                    from Emulation.mcu_link import McuRelay
+                    self.relay = McuRelay()
+                    self.relay.start()
+                    result['mcu'] = 'original QF05 firmware (Unicorn) via raw relay on ttyS0'
             if self.profile == 'vsm':
                 binary, result['vsm_build'] = build_vsm(folder)
                 vsm = patch_vsm(binary, KERNEL_ADDR, DTB_ADDR)
@@ -349,6 +366,8 @@ class StockRun:
             finally:
                 vm.close()
                 result['stderr'] = b''.join(vm.errors).decode('utf-8', 'replace')[-1500:]
+                if self.relay is not None:
+                    result['mcu_link'] = self.relay.stop()
             logs = {name: (folder / name).read_bytes() for name in
                     ('vsm.log', 'ns-uart.log', 'console.log', 'ttyS0.log', 'mmio.log', 'ring.bin', 'board.dtb')
                     if (folder / name).exists()}
@@ -372,7 +391,16 @@ K706_DTB = 0x83000000             # below the first reserved region (audio-mem 0
 K706_INITRD = 0x84000000
 K706_PLATFORM = {'uart': 0x0F000000, 'gpio': 0x0F010000, 'gicd': 0x12000000, 'gicr': 0x12040000, 'cpu_shift': 8}
 K706_KEEP = ('/soc/ap-apb/serial@70000000', '/soc/ap-apb/serial@70100000', '/soc/ap-apb/sdio@71400000',
-             '/interrupt-controller@12000000', '/timer', '/psci', '/firmware/android', '/firmware/android/vbmeta')
+             '/interrupt-controller@12000000', '/timer', '/psci', '/firmware/android', '/firmware/android/vbmeta',
+             '/soc/aon/timer@32040000', '/soc/aon/timer@322e0000')
+# Nodes deleted (not just disabled) because their vendor code initialises the hardware from an initcall that
+# ignores status = "disabled"; each entry records the evidence that required it.
+K706_REMOVE = {
+    '/soc/aon/mailbox@320a0000': 'mbox_init (initcall) looks the node up with of_find_compatible_node and writes '
+                                 'AON APB 0x327d1004 even when disabled (SEA, receipt stock/k706-1797419482280160900);'
+                                 ' the testbench has no remote modem/CM4/AGDSP cores; without the node mbox_init '
+                                 'returns at mbox_init+0x44',
+}
 # Original boot arguments that carry function, not identity. Everything else is dropped.
 K706_BOOTARGS = ('earlycon', 'console', 'init', 'root', 'rw', 'androidboot.hardware', 'androidboot.dtbo_idx',
                  'printk.devkmsg', 'androidboot.boot_devices', 'swiotlb', 'androidboot.verifiedbootstate',
@@ -423,8 +451,18 @@ def derive_k706_dtb(original, ram_bytes, smp, initrd_size):
         tree.find(path).set('clocks', [max(phandles) + 1] * 3)
         edits.append(f'{path}: clocks enable/uart/source -> k706-clk26m')
     sdio = tree.find('/soc/ap-apb/sdio@71400000')
+    sdio.set('clocks', [max(phandles) + 1] * 3)
+    edits.append('/soc/ap-apb/sdio@71400000: clocks sdio_clk/sdio_clk_source/sdio_ahb_enable -> k706-clk26m '
+                 '(original ap-clk 0x15, pll1 0, apapb-gate 0x19 have no model; base clock becomes 26 MHz)')
     if sdio.delete('vmmc-supply'):
         edits.append('/soc/ap-apb/sdio@71400000: vmmc-supply removed (no SC2730 PMIC model)')
+    for path, reason in K706_REMOVE.items():
+        parent_path, _, name = path.rpartition('/')
+        parent = tree.find(parent_path or '/')
+        before = len(parent.children)
+        parent.children = [child for child in parent.children if child.name != name]
+        if len(parent.children) != before:
+            edits.append(f'{path}: node removed ({reason})')
     keep = set(K706_KEEP) | {'/k706-clk26m'}
     ancestors = {'/'.join(p.split('/')[:i]) or '/' for p in keep for i in range(1, p.count('/') + 1)}
     disabled = 0
@@ -500,6 +538,10 @@ def main():
                         help='deterministic instruction counting (virtual time, idle skipped)')
     parser.add_argument('--determinism', action='store_true',
                         help='run the VSM profile twice under -icount and compare guest output')
+    parser.add_argument('--mcu', choices=('none', 'firmware'), default='none',
+                        help='k706: connect ttyS0 to the original QF05 firmware through the raw relay')
+    parser.add_argument('--userdata', choices=('ext4', 'blank'), default='ext4',
+                        help='k706: synthetic empty ext4 userdata layer, or the all-zero partition (negative control)')
     parser.add_argument('--no-vault', action='store_true', help='do not append evidence to Local/S3.zip')
     options = parser.parse_args()
     vault = None if options.no_vault else VAULT
@@ -507,7 +549,8 @@ def main():
         verdict = determinism(min(options.seconds, 20.0), vault)
         print(json.dumps(verdict, indent=1))
         return 0 if verdict['passed'] else 1
-    run = StockRun(options.profile, options.seconds, options.smp, options.mem, vault=vault, icount=options.icount)
+    run = StockRun(options.profile, options.seconds, options.smp, options.mem, vault=vault, icount=options.icount,
+                   mcu=options.mcu, userdata=options.userdata)
     result = run.run()
     summary = {key: result.get(key) for key in ('token', 'profile', 'icount', 'stage', 'blocker', 'failure_class',
                                                  'smc_calls', 'smc_unmodelled_fids', 'userspace_reboot', 'error')}

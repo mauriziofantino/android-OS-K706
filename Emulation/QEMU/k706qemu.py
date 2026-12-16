@@ -45,10 +45,13 @@ PACKAGES = [
     'mingw-w64-ucrt-x86_64-python-pip', 'mingw-w64-ucrt-x86_64-python-setuptools',
     'mingw-w64-ucrt-x86_64-python-wheel',
 ]
+# --disable-plugins: TCG plugins are not needed for the K706 machine, and on Windows their
+# import library is produced by dlltool, which cannot handle the spaces that meson's resolved
+# (long-form) project path contains.
 CONFIGURE = ['--target-list=aarch64-softmmu', '--disable-docs', '--disable-werror', '--disable-download',
              '--disable-sdl', '--disable-gtk', '--disable-vnc', '--disable-curses', '--disable-spice',
              '--disable-opengl', '--disable-virglrenderer', '--disable-slirp', '--enable-fdt=system',
-             '--disable-guest-agent', '--disable-tools', '--disable-qga-vss']
+             '--disable-guest-agent', '--disable-tools', '--disable-qga-vss', '--disable-plugins']
 
 
 def lock():
@@ -129,7 +132,7 @@ def q(path):
 
 
 # ---------------------------------------------------------------- setup
-def setup():
+def setup(update=False):
     pins = lock()
     base = pins['msys2_base']
     archive = DOWNLOADS / base['file']
@@ -141,10 +144,13 @@ def setup():
         with tarfile.open(archive, 'r:xz') as tar:
             tar.extractall(LOCAL, filter='tar')
     bash('true', timeout=1800)                                    # first login: home, mtab, devices
-    if not (MSYS / 'etc' / 'pacman.d' / 'gnupg' / 'pubring.gpg').is_file():
+    first_install = not (MSYS / 'etc' / 'pacman.d' / 'gnupg' / 'pubring.gpg').is_file()
+    if first_install:
         bash('pacman-key --init && pacman-key --populate msys2', timeout=1800)   # non-interactive first start skips it
-    bash('pacman -Syu --noconfirm --disable-download-timeout', timeout=3600, check=False)
-    bash('pacman -Syu --noconfirm --disable-download-timeout', timeout=3600)
+    if first_install or update:
+        # A system update moves pinned versions; only on first install or when explicitly requested.
+        bash('pacman -Syu --noconfirm --disable-download-timeout', timeout=3600, check=False)
+        bash('pacman -Syu --noconfirm --disable-download-timeout', timeout=3600)
     plan = bash('pacman -Sp --needed --print-format "%n %v %s" ' + ' '.join(PACKAGES), check=False)
     bash('pacman -S --needed --noconfirm --disable-download-timeout ' + ' '.join(PACKAGES), timeout=3600)
     installed = dict(line.split(' ', 1) for line in bash('pacman -Q').stdout.splitlines() if ' ' in line)
@@ -265,17 +271,30 @@ def build_dir():
     return WORK / 'build'
 
 
-def configure():
+def windres_command():
+    """configure's WINDRES: binutils windres behind tools/k706-windres.py (space-free paths).
+
+    configure expands $windres unquoted into the meson native file, so the three words become the
+    list [python, wrapper, windres]; all three are given in their 8.3 forms.
+    """
+    parts = (MSYS / 'ucrt64' / 'bin' / 'python.exe', HERE / 'tools' / 'k706-windres.py',
+             MSYS / 'ucrt64' / 'bin' / 'windres.exe')
+    return ' '.join(short(part).as_posix() for part in parts)
+
+
+def configure(fresh=False):
+    """(Re)configure the build directory; objects of an earlier configuration are kept unless fresh."""
     tree, out = source_tree(), build_dir()
-    if out.exists():
+    if fresh and out.exists():
         shutil.rmtree(out)
-    out.mkdir(parents=True)
+    out.mkdir(parents=True, exist_ok=True)
     options = ' '.join(CONFIGURE)
-    child = bash(f'cd {q(out)} && {q(tree)}/configure {options}', timeout=3600, check=False)
+    windres = windres_command()
+    child = bash(f"cd {q(out)} && WINDRES='{windres}' {q(tree)}/configure {options}", timeout=3600, check=False)
     (out / 'k706-configure.log').write_text(child.stdout + child.stderr, encoding='utf-8')
     if child.returncode:
         raise SystemExit('configure failed; see ' + str(out / 'k706-configure.log') + '\n' + child.stdout[-2500:])
-    receipt('configure', {'options': CONFIGURE, 'tail': child.stdout[-4000:]})
+    receipt('configure', {'options': CONFIGURE, 'windres': windres, 'fresh': fresh, 'tail': child.stdout[-4000:]})
     print(child.stdout[-1500:])
 
 
@@ -333,12 +352,16 @@ def test():
     version = subprocess.run([str(exe), '--version'], capture_output=True, text=True, timeout=60)
     checks['version'] = version.stdout.strip().splitlines()[0] if version.stdout else version.stderr[-300:]
     machines = subprocess.run([str(exe), '-machine', 'help'], capture_output=True, text=True, timeout=60).stdout
-    devices = subprocess.run([str(exe), '-device', 'help'], capture_output=True, text=True, timeout=60).stdout
     checks['machine_k706'] = any(line.split()[:1] == ['k706'] for line in machines.splitlines())
     checks['virt_present'] = any(line.split()[:1] == ['virt'] for line in machines.splitlines())
-    checks['devices'] = sorted({word.strip('",') for line in devices.splitlines() for word in line.split()
-                                if word.strip('",').startswith(('sprd', 'k706'))})
-    checks['emmc_model'] = '"emmc"' in devices
+    # Sysbus devices are not user-creatable, so `-device help` does not list them; ask each type directly.
+    checks['devices'] = {}
+    for name, expected in (('sprd-uart', 'clock-frequency'), ('sprd-sdhc-r11p1', 'hcver'),
+                           ('emmc', 'boot-partition-size')):
+        probe = subprocess.run([str(exe), '-device', f'{name},help'], capture_output=True, text=True, timeout=60)
+        checks['devices'][name] = probe.returncode == 0 and expected in probe.stdout
+    checks['emmc_model'] = checks['devices']['emmc']
+    checks['passed'] = checks['machine_k706'] and checks['virt_present'] and all(checks['devices'].values())
     print(json.dumps(checks, indent=1))
     receipt('test', checks)
     return checks
@@ -373,7 +396,9 @@ def main():
     parser.add_argument('--mem', type=int, default=2048)
     parser.add_argument('--icount', action='store_true')
     parser.add_argument('--jobs', type=int)
-    parser.add_argument('--fresh', action='store_true', help='prepare: re-extract the pristine tree')
+    parser.add_argument('--fresh', action='store_true',
+                        help='prepare: re-extract the pristine tree; configure: start from an empty build directory')
+    parser.add_argument('--update', action='store_true', help='setup: also run a full MSYS2 system update')
     options = parser.parse_args()
     if options.step == 'build':
         build(options.jobs)
@@ -381,6 +406,10 @@ def main():
         return run_stock(options.seconds, options.smp, options.mem, options.icount)
     elif options.step == 'prepare':
         prepare(options.fresh)
+    elif options.step == 'configure':
+        configure(options.fresh)
+    elif options.step == 'setup':
+        setup(options.update)
     else:
         globals()[options.step]()
     return 0

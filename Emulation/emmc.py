@@ -91,21 +91,33 @@ def verify():
             'synthetic': ['userdata (zero)', 'RPMB absent']}
 
 
-def overlay(target):
-    """Fresh copy-on-write overlay for one run; the base stays unchanged."""
+def overlay(target, userdata='blank'):
+    """Fresh copy-on-write overlay for one run; the base stays unchanged.
+
+    userdata='blank' stacks the overlay directly on the base (userdata all zero, the negative control);
+    userdata='ext4' stacks it on the synthetic userdata layer built by Emulation/userdata.py.
+    """
     target = Path(target)
     if target.exists():
         target.unlink()
-    qemu_img('create', '-f', 'qcow2', '-F', 'qcow2', '-b', BASE_IMAGE, target)
+    if userdata == 'blank':
+        backing = BASE_IMAGE
+    elif userdata == 'ext4':
+        from Emulation import userdata as synthetic
+        synthetic.build()
+        backing = synthetic.LAYER
+    else:
+        raise ValueError(userdata)
+    qemu_img('create', '-f', 'qcow2', '-F', 'qcow2', '-b', backing, target)
     return target
 
 
-def receipt(result):
+def receipt(result, prefix='emmc'):
     import zipfile
     result = dict(result, utc=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
                   qemu_img=qemu_img('--version').splitlines()[0])
     with zipfile.ZipFile(LOCAL / 'S3.zip', 'a', zipfile.ZIP_DEFLATED) as out:
-        out.writestr(f'emmc/{time.time_ns()}/result.json', json.dumps(result, indent=1))
+        out.writestr(f'{prefix}/{time.time_ns()}/result.json', json.dumps(result, indent=1))
     return result
 
 

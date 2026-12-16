@@ -25,16 +25,35 @@ py -3.11 -B Emulation/QEMU/k706qemu.py run-stock --seconds 90
 ```
 
 `prepare` without `--fresh` re-applies only changed patches and copies only changed files, so `build` stays
-incremental. QEMU refuses paths with spaces; the script passes Windows 8.3 short names to MSYS2.
+incremental; `configure` keeps the build directory (and its objects) unless `--fresh` is given.
+
+**Paths with spaces (this project lives below one):** QEMU's configure refuses them and meson resolves the
+source and build directories to their long forms. The script passes Windows 8.3 short names to MSYS2; patch
+0000 keeps the venv interpreter and meson in 8.3 mixed form; TCG plugins are disabled because their import
+library is made by `dlltool`; `windres` runs through `tools/k706-windres.py`, which rewrites spaced path
+arguments to 8.3 form (binutils starts the preprocessor through `cmd.exe` unquoted); patch 0003 lets meson's
+`qemu-bundle` step fall back to hard links/copies when symlinks need a privilege. No Windows setting
+(Developer Mode, policies, environment) is changed.
+
+**Rebuild cost:** a change to a Kconfig symbol regenerates `config-devices.h` and recompiles nearly the whole
+tree (~30 min on the lab PC); a source change rebuilds one file and relinks (~30–60 s).
 
 ## Contents
 
 | Item | What it is | Fidelity |
 |---|---|---|
-| `src/hw/arm/k706.c` | `k706` machine: UMS512 addresses for GICv3, SPRD UARTs, SDHC r11p1 and DRAM; secure ROM/RAM, log UART and power GPIO for the authored EL3 monitor | Only modelled devices are mapped; every other address faults |
-| `src/hw/char/sprd_uart.c` | SPRD UART after the original 4.14 `sprd_serial` driver | Behavioural FIFO, IRQ and baud model; no bit timing |
-| `patches/0001-…` | Kconfig and meson integration | Build only |
-| `patches/0002-…` | `sprd-sdhc-r11p1`, a vendor variant of QEMU's SDHCI after the original `sprd-sdhcr11` driver | v4 block count, 128-bit ADMA2 descriptors, vendor window at +0x200; DLL lock is behavioural |
+| `src/hw/arm/k706.c` | `k706` machine: UMS512 addresses for GICv3, SPRD UARTs, SDHC r11p1, AON counters and DRAM; secure ROM/RAM, log UART and power GPIO for the authored EL3 monitor | Only modelled devices are mapped; every other address faults |
+| `src/hw/char/sprd_uart.c` | SPRD UART after the original 4.14 `sprd_serial` driver | Behavioural FIFO, IRQ and baud model; 1–4 byte accesses; LSR `TX_OVER` always set (TX drains at once); no bit timing |
+| `src/hw/timer/sprd_systimer.c` | AON `syst` (1 kHz, 32-bit) and `sysfrt` (32768 Hz, 64-bit) counters read by `sprd_systimer_init` | Only the offsets the original kernel reads; QEMU virtual clock |
+| `tools/k706-windres.py` | Build helper for `windres` below paths with spaces | Build only |
+| `patches/0000-…` | configure: venv interpreter and meson in 8.3 mixed form | Build only |
+| `patches/0001-…` | Kconfig and meson integration (machine, UART, AON counters) | Build only |
+| `patches/0002-…` | `sprd-sdhc-r11p1`, a vendor variant of QEMU's SDHCI after the original `sprd-sdhcr11` driver | v4 block count, 128-bit ADMA2 descriptors, Auto-CMD23 (generic quirk, off for other boards), combined CMD/DATA reset, vendor window at +0x200; DLL lock is behavioural |
+| `patches/0003-…` | meson `qemu-bundle`: hard link/copy fallback without symlink privilege | Build only |
+
+The eMMC itself is QEMU's `emmc` model (CID "QEMU!!", EXT_CSD HS 26/52, no HS200, no RPMB) fed with the
+verified working-copy image from `Emulation/emmc.py` and, by default, the synthetic userdata layer from
+`Emulation/userdata.py`.
 
 ## Licensing
 

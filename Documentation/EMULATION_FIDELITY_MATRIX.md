@@ -12,11 +12,14 @@
 |Tuner model|IMPLEMENTED|Power prerequisite, band and raster validation|RF, patch state, seek, RDS and audio output|
 |ACC/ignition/reverse/keys|IMPLEMENTED|Model transitions, requests and event sequence|Actual wake wiring, safety or frames|
 |Storage|VERIFIED|Synthetic reference geometry and QCOW2 checks|No userdata content, secure state or attached guest disk|
-|STOCK kernel (original 4.14.133 binary)|VERIFIED to STOCK S2|Unmodified Image and ramdisk to original first-stage init; printk ring through kallsyms; `-icount` determinism|UMS512 devices, clocks, PMIC, storage, UART, display, secure world|
+|STOCK kernel (original 4.14.133 binary)|VERIFIED to STOCK S6; S7 partial|Unmodified Image and ramdisk: S0–S2 on `virt`, S3–S6 and Zygote start on the `k706` machine; console on the SPRD UART; printk ring through kallsyms; `-icount` determinism (virt)|Clock/PMIC/power-domain drivers, display, GPU, audio, modem, secure world; System Server not yet observed|
 |EL3 monitor (authored VSM)|IMPLEMENTED|PSCI 1.0 subset over SMC, SMP `CPU_ON`, every SMC logged; SiP, OEM and Trusted OS calls answered `SMC_UNK`|Original UNISOC `sml`, Trusty, DVFS, efuse or any vendor service result|
-|STOCK device tree (derived)|IMPLEMENTED|QEMU `virt` tree dumped in the executed mode, plus original-style `/psci` (`smc`) and `/chosen`; every edit recorded in the receipt|Original UMS512 tree; nodes for the modeled K706 machine come later (W-26)|
-|STOCK storage and SPRD UART|TODO|No executed model yet; blocker recorded|SDHC r11p1, eMMC, SPRD UART registers, FIFO and IRQ (W-27, W-28)|
-|k706 machine, SPRD UART, SDHC r11p1 (QEMU sources)|IMPLEMENTED, not built|Written against the original 4.14 drivers and QEMU 11.1.4 APIs|Compilation, register-level behaviour under the original kernel, timing|
+|STOCK device tree (derived)|IMPLEMENTED|`virt`: QEMU tree + `/psci` + `/chosen`. `k706`: original runtime DT with modelled nodes enabled, fixed 26 MHz clock for UARTs and eMMC, mailbox node removed, 262 nodes disabled; every edit in the receipt|Original clock tree, regulators, pinctrl, power domains|
+|SPRD UART (k706)|VERIFIED (console)|Original earlycon and `ttyS1` console from boot to userspace; 1–4 byte accesses; RX FIFO, IRQ bits, timeout|Bit timing, DMA mode; `ttyS0` guest traffic not yet exercised|
+|SDHC r11p1 + eMMC (k706)|VERIFIED to S5|Original `sprd-sdhcr11`: enumeration, GPT, multi-block ADMA2 (128-bit descriptors) with Auto-CMD23, logical partitions mounted|Original eMMC part (QEMU model: CID QEMU!!, HS52 only, no HS200/RPMB), tuning, DLL timing, power/clock gating|
+|AON syst/sysfrt counters (k706)|IMPLEMENTED|Counters at the offsets read by `sprd_systimer_init` (1 kHz, 32768 Hz)|Alarm and interrupt registers|
+|Synthetic userdata (k706)|VERIFIED|Deterministic empty ext4 mounted as `/data` by the original fs_mgr; blank negative control|Device user data (never acquired), f2fs, encryption|
+|MCU raw relay (k706 `ttyS0`)|VERIFIED standalone|Original QF05 firmware frames over loopback; reply `02 10 02` to `wake`|Guest McuManagerService traffic (S10), time synchronisation between QEMU and Unicorn|
 |Virtual eMMC image|VERIFIED|Original GPT and 45 partition working copies byte-identical; userdata synthetic|RPMB, device-unique secure state, electrical/flash timing|
 |CAN, speed, thermal, GNSS, Wi-Fi, BT, USB, camera, mic|TODO|No model acceptance|No success responses generated|
 |Production connector|NOT SUPPORTED|Intentionally absent|No access to a physical unit|

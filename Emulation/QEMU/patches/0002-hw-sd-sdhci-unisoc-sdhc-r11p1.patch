@@ -2,8 +2,8 @@ From: K706 NEXT Engineering <k706-engineering@localhost.invalid>
 Subject: [PATCH 2/2] hw/sd/sdhci: add UNISOC SDHC r11p1 (sprd-sdhc-r11p1) variant
 
 Vendor variant of the sysbus SDHCI for the original UMS512 eMMC controller.
-Adds two quirks (fully writable Host Control 2; 128-bit ADMA2 descriptors
-with v4 64-bit addressing), a v4 32-bit block count at offset 0x00, a
+Adds three quirks (fully writable Host Control 2; 128-bit ADMA2 descriptors
+with v4 64-bit addressing; Auto CMD23), a v4 32-bit block count at offset 0x00, a
 configurable HOST_VER and the 0x200 vendor register window.
 
 SPDX-License-Identifier: GPL-2.0-or-later
@@ -22,7 +22,53 @@ diff --git a/hw/sd/sdhci-internal.h b/hw/sd/sdhci-internal.h
 diff --git a/hw/sd/sdhci.c b/hw/sd/sdhci.c
 --- a/hw/sd/sdhci.c
 +++ b/hw/sd/sdhci.c
-@@ -742,6 +742,23 @@
+@@ -334,6 +334,32 @@
+ 
+ #define BLOCK_SIZE_MASK (4 * KiB - 1)
+ 
++/*
++ * Auto CMD23 (SDHCI_QUIRK_AUTO_CMD23): SET_BLOCK_COUNT with Argument 2 before a
++ * multiple-block data command. Without a response the data command is not
++ * issued and an Auto CMD error is reported.
++ */
++static bool sdhci_send_auto_cmd23(SDHCIState *s)
++{
++    SDRequest request = { .cmd = 23, .arg = s->sdmasysad };
++    uint8_t response[16];
++    size_t rlen;
++
++    trace_sdhci_send_command(request.cmd, request.arg);
++    rlen = sdbus_do_command(&s->sdbus, &request, response, sizeof(response));
++    if (rlen == 4) {
++        return true;
++    }
++    trace_sdhci_error("timeout waiting for Auto CMD23 response");
++    s->acmd12errsts |= R_SDHC_ACMD12ERRSTS_TIMEOUT_ERR_MASK;
++    if (s->errintstsen & SDHC_EISEN_CMD12ERR) {
++        s->errintsts |= SDHC_EIS_CMD12ERR;
++        s->norintsts |= SDHC_NIS_ERR;
++    }
++    sdhci_update_irq(s);
++    return false;
++}
++
+ static void sdhci_send_command(SDHCIState *s)
+ {
+     SDRequest request;
+@@ -343,6 +369,12 @@
+ 
+     s->errintsts = 0;
+     s->acmd12errsts = 0;
++    if ((s->quirks & SDHCI_QUIRK_AUTO_CMD23) &&
++        (s->trnmod & (SDHC_TRNS_ACMD23 | SDHC_TRNS_MULTI)) ==
++            (SDHC_TRNS_ACMD23 | SDHC_TRNS_MULTI) &&
++        (s->cmdreg & SDHC_CMD_DATA_PRESENT) && !sdhci_send_auto_cmd23(s)) {
++        return;
++    }
+     request.cmd = s->cmdreg >> 8;
+     request.arg = s->argument;
+ 
+@@ -742,6 +774,23 @@
      hwaddr entry_addr = (hwaddr)s->admasysaddr;
      switch (SDHC_DMA_TYPE(s->hostctl1)) {
      case SDHC_CTRL_ADMA2_32:
@@ -46,7 +92,17 @@ diff --git a/hw/sd/sdhci.c b/hw/sd/sdhci.c
          dma_memory_read(s->dma_as, entry_addr, &adma2, sizeof(adma2),
                          MEMTXATTRS_UNSPECIFIED);
          adma2 = le64_to_cpu(adma2);
-@@ -1361,7 +1378,8 @@
+@@ -1256,7 +1305,8 @@
+             mask |= 0xffff;
+         }
+ 
+-        MASKED_WRITE(s->trnmod, mask, value & SDHC_TRNMOD_MASK);
++        MASKED_WRITE(s->trnmod, mask, value & (SDHC_TRNMOD_MASK |
++                     ((s->quirks & SDHCI_QUIRK_AUTO_CMD23) ? SDHC_TRNS_ACMD23 : 0)));
+         MASKED_WRITE(s->cmdreg, mask >> 16, value >> 16);
+ 
+         /* Writing to the upper byte of CMDREG triggers SD command generation */
+@@ -1361,7 +1411,8 @@
          uint16_t hostctl2_value = value >> 16;
  
          MASKED_WRITE(s->acmd12errsts, mask, value & UINT16_MAX);
@@ -56,7 +112,7 @@ diff --git a/hw/sd/sdhci.c b/hw/sd/sdhci.c
              /*
               * VERSION4 is writable even without UHS-I. Preserve all other
               * Host Control 2 bits when UHS-I is not supported.
-@@ -2010,6 +2028,272 @@
+@@ -2010,6 +2061,309 @@
      s->io_ops = &sdhci_s3c_mmio_ops;
  }
  
@@ -71,7 +127,10 @@ diff --git a/hw/sd/sdhci.c b/hw/sd/sdhci.c
 + *    >= 4.00 selects its v4 path: a 32-bit block count at offset 0x00.
 + *  - Host Control 2 is fully writable; with its bit 13 (64-bit addressing)
 + *    ADMA2 uses 128-bit descriptors (SDHCI_QUIRK_ADMA2_V4_128BIT).
-+ *  - Software reset bit 3 (vendor eMMC reset) self-clears; the card is not reset.
++ *  - Software reset: CMD | DATA in one write performs both resets; bit 3
++ *    (vendor eMMC reset) self-clears and is logged; the card is not reset.
++ *  - Auto CMD23 (Transfer Mode bit 3, used by the driver with "sprd,sdio-adma"):
++ *    SET_BLOCK_COUNT is sent with the 32-bit block count at offset 0x00.
 + *  - Vendor window at base + 0x200 (second MMIO region): DLL configuration,
 + *    delays and status, ADMA progress, busy position / clock auto-gate, eMMC
 + *    debug and debounce registers. DLL lock is reported while DLL_EN is set
@@ -93,6 +152,7 @@ diff --git a/hw/sd/sdhci.c b/hw/sd/sdhci.c
 +#define SPRD_VND_DEBOUNCE           0x8c
 +#define SPRD_DLL_EN                 (1u << 21)
 +#define SPRD_DLL_LOCKED             (1u << 18)
++#define SPRD_SDHC_RST_EMMC          (1u << 3)
 +
 +typedef struct SPRDSDHCState {
 +    SDHCIState parent_obj;
@@ -151,6 +211,36 @@ diff --git a/hw/sd/sdhci.c b/hw/sd/sdhci.c
 +    SDHCIState *s = SYSBUS_SDHCI(opaque);
 +    SPRDSDHCState *sp = SPRD_SDHC(opaque);
 +
++    if ((offset & ~0x3) == SDHC_CLKCON && offset + size > SDHC_SWRST) {
++        /*
++         * Software reset lane. The common model accepts one reset kind per
++         * write; the original driver also writes CMD | DATA together, and
++         * bit 3 (vendor eMMC hardware reset) does not reset the card model.
++         */
++        uint64_t word = val << (8 * (offset & 0x3));
++        uint8_t rst = word >> 24;
++
++        if (rst & SPRD_SDHC_RST_EMMC) {
++            qemu_log_mask(LOG_UNIMP, "sprd-sdhc: eMMC hardware reset (SWRST "
++                          "bit 3) does not reset the card model\n");
++        }
++        if (rst & SDHC_RESET_ALL) {
++            sdhci_write(opaque, SDHC_SWRST, SDHC_RESET_ALL, 1);
++        } else {
++            if (rst & SDHC_RESET_CMD) {
++                sdhci_write(opaque, SDHC_SWRST, SDHC_RESET_CMD, 1);
++            }
++            if (rst & SDHC_RESET_DATA) {
++                sdhci_write(opaque, SDHC_SWRST, SDHC_RESET_DATA, 1);
++            }
++        }
++        if (size == 4) {
++            sdhci_write(opaque, SDHC_CLKCON, word & 0x00ffffff, 4);
++        } else if (size == 2) {
++            sdhci_write(opaque, SDHC_CLKCON + 2, (word >> 16) & 0xff, 1);
++        }
++        return;
++    }
 +    if ((offset & ~0x3) == SDHC_SYSAD && sprd_sdhc_v4(sp)) {
 +        unsigned shift = 8 * (offset & 0x3);
 +        uint32_t mask = size == 4 ? 0 : ~(((1u << (size * 8)) - 1) << shift);
@@ -163,6 +253,8 @@ diff --git a/hw/sd/sdhci.c b/hw/sd/sdhci.c
 +                              sp->blkcnt32);
 +            }
 +            s->blkcnt = sp->blkcnt32 & UINT16_MAX;
++            /* the driver's CMD23-with-ADMA count is also Argument 2 */
++            s->sdmasysad = sp->blkcnt32;
 +        }
 +        return;
 +    }
@@ -293,7 +385,8 @@ diff --git a/hw/sd/sdhci.c b/hw/sd/sdhci.c
 +    DeviceState *dev = DEVICE(obj);
 +
 +    s->io_ops = &sprd_sdhc_mmio_ops;
-+    s->quirks = SDHCI_QUIRK_HOSTCTL2_WRITABLE | SDHCI_QUIRK_ADMA2_V4_128BIT;
++    s->quirks = SDHCI_QUIRK_HOSTCTL2_WRITABLE | SDHCI_QUIRK_ADMA2_V4_128BIT |
++                SDHCI_QUIRK_AUTO_CMD23;
 +    qdev_prop_set_uint8(dev, "sd-spec-version", 3);
 +}
 +
@@ -329,7 +422,7 @@ diff --git a/hw/sd/sdhci.c b/hw/sd/sdhci.c
  static const TypeInfo sdhci_types[] = {
      {
          .name = TYPE_SDHCI_BUS,
-@@ -2045,6 +2329,14 @@
+@@ -2045,6 +2399,14 @@
          .parent = TYPE_SYSBUS_SDHCI,
          .instance_init = sdhci_s3c_init,
      },
@@ -347,7 +440,7 @@ diff --git a/hw/sd/sdhci.c b/hw/sd/sdhci.c
 diff --git a/include/hw/sd/sdhci.h b/include/hw/sd/sdhci.h
 --- a/include/hw/sd/sdhci.h
 +++ b/include/hw/sd/sdhci.h
-@@ -115,6 +115,14 @@
+@@ -115,6 +115,20 @@
   */
  #define SDHCI_QUIRK_NO_BUSY_IRQ    BIT(14)
  
@@ -358,11 +451,17 @@ diff --git a/include/hw/sd/sdhci.h b/include/hw/sd/sdhci.h
 + */
 +#define SDHCI_QUIRK_HOSTCTL2_WRITABLE   BIT(28)
 +#define SDHCI_QUIRK_ADMA2_V4_128BIT     BIT(29)
++/*
++ * K706 NEXT: Auto CMD23 (SDHCI 3.00): before a multiple-block data command
++ * with Transfer Mode bit 3 set, send SET_BLOCK_COUNT with Argument 2
++ * (offset 0x00). Without this quirk bit 3 is discarded, as before.
++ */
++#define SDHCI_QUIRK_AUTO_CMD23          BIT(30)
 +
  #define TYPE_PCI_SDHCI "sdhci-pci"
  DECLARE_INSTANCE_CHECKER(SDHCIState, PCI_SDHCI,
                           TYPE_PCI_SDHCI)
-@@ -130,4 +138,6 @@
+@@ -130,4 +144,6 @@
  
  #define TYPE_S3C_SDHCI "s3c-sdhci"
  

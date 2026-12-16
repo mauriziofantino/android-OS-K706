@@ -719,6 +719,80 @@ class StockToolTests(unittest.TestCase):
         suffixes = {p.suffix for p in qemu.rglob('*') if p.is_file()}
         self.assertFalse(suffixes & {'.exe', '.dll', '.bin', '.qcow2', '.img', '.o'})
 
+    def test_synthetic_userdata_ext4(self):
+        from Emulation.userdata import BLOCK, INODES_PER_GROUP, UUID, has_super, make_ext4
+        self.assertEqual([0, 1, 3, 5, 7, 9, 25, 27, 49, 81], [g for g in range(100) if has_super(g)])
+        size = 600 * 1024 * 1024 + 1234                   # five groups, the last one partial; tail ignored
+        blocks, summary = make_ext4(size)
+        self.assertEqual(summary, make_ext4(size)[1])      # byte-for-byte reproducible
+        self.assertEqual((153600, 5), (summary['blocks'], summary['groups']))
+        sb = blocks[0][1024:2048]
+        self.assertEqual((0xEF53, 1), struct.unpack_from('<HH', sb, 0x38))
+        inodes, count, reserved, free_blocks, free_inodes = struct.unpack_from('<IIIII', sb, 0)
+        self.assertEqual((5 * INODES_PER_GROUP, 153600, 0), (inodes, count, reserved))
+        self.assertEqual((0x0008, 0x0042, 0x0063), struct.unpack_from('<III', sb, 0x5C))
+        self.assertEqual(UUID, sb[0x68:0x78])
+        sums = [0, 0]
+        for group in range(5):
+            block_bitmap, inode_bitmap, table, group_free, group_inodes, dirs, flags = \
+                struct.unpack_from('<IIIHHHH', blocks[1], group * 32)
+            self.assertEqual(BLOCK * 8 - group_free, sum(bin(b).count('1') for b in blocks[block_bitmap]))
+            self.assertEqual(BLOCK * 8 - group_inodes, sum(bin(b).count('1') for b in blocks[inode_bitmap]))
+            sums[0] += group_free
+            sums[1] += group_inodes
+            if group == 0:
+                first_table = table
+        self.assertEqual([free_blocks, free_inodes], sums)
+        root = blocks[first_table][256:512]
+        self.assertEqual((0o040755, 3), (struct.unpack_from('<H', root, 0)[0], struct.unpack_from('<H', root, 0x1A)[0]))
+        directory, entries, position = blocks[struct.unpack_from('<I', root, 0x28)[0]], [], 0
+        while position < BLOCK:
+            ino, rec_len, name_len, kind = struct.unpack_from('<IHBB', directory, position)
+            entries.append((ino, directory[position + 8:position + 8 + name_len].decode(), kind))
+            position += rec_len
+        self.assertEqual([(2, '.', 2), (2, '..', 2), (11, 'lost+found', 2)], entries)
+        for group in (1, 3):
+            backup = blocks[group * 32768][:1024]
+            self.assertEqual(sb[:0x5A], backup[:0x5A])
+            self.assertEqual(group, struct.unpack_from('<H', backup, 0x5A)[0])
+
+    def test_k706_qemu_models_contract(self):
+        qemu = DEV / 'Emulation/QEMU'
+        uart = (qemu / 'src/hw/char/sprd_uart.c').read_text(encoding='utf-8')
+        self.assertRegex(uart, r'\.valid = \{\s*\.min_access_size = 1,')   # sprd_putc stores TXD with strb
+        self.assertRegex(uart, r'value = s->lsr \| LSR_TX_OVER;')          # earlycon polls LSR bit 15
+        machine = (qemu / 'src/hw/arm/k706.c').read_text(encoding='utf-8')
+        for address in ('0x12000000', '0x32040000', '0x322e0000', '0x70000000', '0x70100000', '0x71400000'):
+            self.assertIn(address, machine)
+        systimer = (qemu / 'src/hw/timer/sprd_systimer.c').read_text(encoding='utf-8')
+        self.assertIn('#define R_VALUE_SHDW    0x0c', systimer)
+        sdhc = (qemu / 'patches/0002-hw-sd-sdhci-unisoc-sdhc-r11p1.patch').read_text(encoding='utf-8')
+        for token in ('SDHCI_QUIRK_AUTO_CMD23', 'sdhci_send_auto_cmd23', 'SDHC_TRNS_ACMD23', 'SPRD_SDHC_RST_EMMC',
+                      'SDHCI_QUIRK_ADMA2_V4_128BIT', 's->sdmasysad = sp->blkcnt32;'):
+            self.assertIn(token, sdhc)
+        build = (qemu / 'patches/0001-hw-arm-k706-machine-and-sprd-uart-build.patch').read_text(encoding='utf-8')
+        self.assertIn("files('sprd_systimer.c')", build)
+        self.assertIn("'--disable-plugins'", (qemu / 'k706qemu.py').read_text(encoding='utf-8'))
+        fallback = (qemu / 'patches/0003-scripts-symlink-install-tree-windows-fallback.patch').read_text(encoding='utf-8')
+        self.assertIn('ERROR_PRIVILEGE_NOT_HELD = 1314', fallback)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows 8.3 short names')
+    def test_windres_wrapper_rewrites_spaced_paths(self):
+        import importlib.util
+        import os
+        spec = importlib.util.spec_from_file_location('k706_windres', DEV / 'Emulation/QEMU/tools/k706-windres.py')
+        wrapper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(wrapper)
+        self.assertEqual('-Iplain/dir', wrapper.rewrite('-Iplain/dir'))
+        with tempfile.TemporaryDirectory(dir=DEV / 'Tests') as folder:
+            spaced = Path(folder) / 'with space'
+            spaced.mkdir()
+            rewritten = wrapper.rewrite('-I' + str(spaced))
+            if ' ' in rewritten:
+                self.skipTest('8.3 names are disabled on this volume')
+            self.assertTrue(rewritten.startswith('-I') and '\\' not in rewritten)
+            self.assertTrue(os.path.samefile(rewritten[2:], spaced))
+
 @unittest.skipUnless((LOCAL / 'Firmware.zip').is_file() and (LOCAL / 'S3.zip').is_file(), 'private lab inputs')
 class StockBaselineTests(unittest.TestCase):
     """Original 4.14.133 Image and the private Session 3 receipts (Local/S3.zip)."""
@@ -776,7 +850,7 @@ class StockBaselineTests(unittest.TestCase):
         self.assertTrue(any('LR is at sprd_sip_svc_init+0x48' in line for line in run['dmesg']))
 
     def test_k706_dtb_from_original(self):
-        from Emulation.stock import derive_k706_dtb, load_runtime_dtb, K706_KEEP
+        from Emulation.stock import derive_k706_dtb, load_runtime_dtb, K706_KEEP, K706_REMOVE
         blob, edits = derive_k706_dtb(load_runtime_dtb(), 2 << 30, 4, 793786)
         tree = fdt.Tree.parse(blob)
         self.assertFalse(tree.root.has('serial-number'))
@@ -789,15 +863,21 @@ class StockBaselineTests(unittest.TestCase):
         self.assertEqual({'cpu@0', 'cpu@100', 'cpu@200', 'cpu@300'}, {c.name for c in tree.find('/cpus').children})
         clock = struct.unpack('>I', tree.find('/k706-clk26m').get('phandle'))[0]
         self.assertEqual([clock] * 3, tree.find('/soc/ap-apb/serial@70000000').cells('clocks'))
+        self.assertEqual([clock] * 3, tree.find('/soc/ap-apb/sdio@71400000').cells('clocks'))
         self.assertFalse(tree.find('/soc/ap-apb/sdio@71400000').has('vmmc-supply'))
         self.assertEqual('sprd,sdhc-r11p1', tree.find('/soc/ap-apb/sdio@71400000').text('compatible'))
+        self.assertEqual(['/soc/aon/mailbox@320a0000'], list(K706_REMOVE))
+        self.assertIsNone(tree.find('/soc/aon/mailbox@320a0000'))
+        self.assertTrue(any('mbox_init' in e for e in edits))
         self.assertTrue(any('disabled' in e for e in edits))
 
     def test_emmc_base_receipt(self):
         with zipfile.ZipFile(LOCAL / 'S3.zip') as archive:
             names = sorted(n for n in archive.namelist() if n.startswith('emmc/') and n.endswith('result.json'))
-            self.assertTrue(names)
-            result = json.loads(archive.read(names[-1]))
+            bases = [json.loads(archive.read(n)) for n in names]
+            bases = [r for r in bases if 'regions_verified' in r]     # userdata-layer receipts are separate
+            self.assertTrue(bases)
+            result = bases[-1]
         sys.path.insert(0, str(DEV / 'Scripts'))
         from Emulation.emmc import plan
         total, size, items = plan()
@@ -807,6 +887,50 @@ class StockBaselineTests(unittest.TestCase):
         self.assertEqual(8 * 1024 * 1024 + total * 512, size)
         self.assertIn('userdata (zero)', result['synthetic'])
         self.assertNotIn('userdata', [name for name, _, _, _ in items])
+
+    def test_userdata_layer_matches_generator(self):
+        from Emulation import userdata
+        if not userdata.LAYER.is_file():
+            self.skipTest('userdata layer not built')
+        layer = userdata.verify()
+        offset, partition = userdata.userdata_region()
+        expected = (partition - userdata.CRYPT_FOOTER) // userdata.BLOCK * userdata.BLOCK
+        self.assertEqual(expected, layer['filesystem']['bytes'])
+        self.assertEqual(offset, layer['partition_offset'])
+        self.assertLess(layer['allocated_bytes'], 256 * 1024 ** 2)
+
+    def k706_runs(self, userdata):
+        runs = [(int(re.search(r'-(\d+)/result\.json$', name).group(1)), r) for name, r in self.receipts.items()
+                if r.get('profile') == 'k706' and r.get('error') is None
+                and r.get('emmc', {}).get('userdata') == userdata]
+        return [r for _, r in sorted(runs, key=lambda item: item[0])]
+
+    def console(self, run):
+        with zipfile.ZipFile(LOCAL / 'S3.zip') as archive:
+            return archive.read(run['token'] + 'console.log').decode('utf-8', 'replace')
+
+    def test_k706_original_android_reaches_zygote(self):
+        runs = [r for r in self.k706_runs('ext4') if max(s['t'] for s in r['samples']) >= 290]
+        self.assertTrue(runs)
+        run = runs[-1]
+        for stage in ('kernel-emmc', 'kernel-gpt', 'android-super-mapped', 'android-first-stage-mount',
+                      'android-second-stage'):
+            self.assertIn(stage, run['stages'])
+        text = self.console(run)
+        for marker in ('mmcblk0: mmc0:0001', 'mmcblk0: p1 ', 'Created logical partition system on device /dev/block/dm-',
+                       "Switching root to '/system'", 'init second stage started',
+                       'on /data with fs_type=ext4 instead of f2fs', "starting service 'zygote'"):
+            self.assertIn(marker, text)
+        self.assertNotIn('timed out sending r/w cmd', text)          # Auto CMD23 removed the CMD18 timeouts
+        self.assertNotIn('Synchronous External Abort', text)
+
+    def test_k706_blank_userdata_negative_control(self):
+        runs = self.k706_runs('blank')
+        self.assertTrue(runs)
+        text = self.console(runs[-1])
+        self.assertIn('Invalid ext4 superblock', text)
+        self.assertIn('fs_mgr_mount_all returned an error', text)
+        self.assertNotIn("starting service 'zygote'", text)
 
     def test_vsm_build_reproduces_executed_monitor(self):
         from Emulation.stock import DTB_ADDR, KERNEL_ADDR, build_vsm, llvm_tools, patch_vsm
@@ -819,6 +943,46 @@ class StockBaselineTests(unittest.TestCase):
         self.assertEqual(b'K706VSM2', first[0x40:0x48])
         executed = self.latest('vsm')[0]['inputs']['vsm.bin']
         self.assertEqual(executed, hashlib.sha256(patch_vsm(first, KERNEL_ADDR, DTB_ADDR)).hexdigest())
+
+
+class McuLinkTests(unittest.TestCase):
+    """Raw relay to the ORIGINAL QF05 firmware (Emulation/mcu_link.py), as wired to ttyS0 by --mcu firmware."""
+
+    def test_raw_relay_carries_original_firmware_bytes(self):
+        import socket
+        from Emulation.mcu_link import McuRelay
+        relay = McuRelay()
+        relay.start()
+        host, port = relay.endpoint.split(':')[1:]
+        received, wake = bytearray(), command('wake')
+        ack = bytes([0x02]) + wake.body[1:]                     # TYPE 2 "ACK candidate" for the same class/id
+
+        def frames():
+            return [f.body for f in Decoder('rx').push(bytes(received))]
+
+        def pump(client, until, condition):
+            while time.monotonic() < until and not condition():
+                try:
+                    chunk = client.recv(4096)
+                except socket.timeout:
+                    continue
+                if not chunk:
+                    break
+                received.extend(chunk)
+
+        with socket.create_connection((host, int(port)), timeout=30) as client:
+            client.settimeout(0.5)
+            pump(client, time.monotonic() + 30, lambda: any(b[:2] == b'\x01\xb1' for b in frames()))
+            client.sendall(wake.encode())
+            pump(client, time.monotonic() + 60, lambda: ack in frames())
+        summary = relay.stop()
+        bodies = frames()
+        self.assertTrue(any(b[:2] == b'\x01\xb1' for b in bodies))  # spontaneous firmware report, CID B1
+        self.assertIn(ack, bodies)
+        self.assertEqual((len(wake.encode()), len(received)),
+                         (summary['guest_to_mcu_bytes'], summary['mcu_to_guest_bytes']))
+        self.assertEqual(('budget', None, 0), (summary['firmware_end'], summary['error'],
+                                                 summary['unsupported_accesses']))
 
 
 def public_suite():

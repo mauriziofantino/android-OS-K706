@@ -1,5 +1,22 @@
 # Execution receipts · K706 NEXT
 
+## Session 3c · 2026-12-16 UTC
+
+Base `78117b6`. Target: custom QEMU 11.1.4 machine `k706` (binary `5464a9b0…b937`): UMS512 addresses for GICv3, SPRD UART 0/1, SDHC r11p1 + eMMC, AON counters and DRAM; authored EL3 monitor; DT derived from the **original** runtime DT (edits listed in each receipt). Kernel and ramdisk: original, unmodified. One vCPU, TCG single thread, real time. MCU: not connected in these runs (relay tested separately).
+
+|Test|Result|Scope and exclusions|
+|---|---|---|
+|T-QEMU-BUILD|PASS|configure + build + `test` (machine `k706`; `sprd-uart`, `sprd-sdhc-r11p1`, `emmc`). Standard QEMU in `Local/qemu` and the Linux 6.12 bench untouched.|
+|T-STOCK-UART|PARTIAL|Original console on SPRD UART1 from earlycon to userspace (`console.log`). First run failed on a byte store to TXD (negative evidence kept). ttyS0 guest traffic not yet exercised.|
+|T-STOCK-EMMC|PASS|S3: `mmcblk0: mmc0:0001 QEMU!! 116 GiB`, boot0/boot1, `p1 … p46`. After the Auto-CMD23 fix no SDHC error dump in the run (`stock/k706-1797422610952226400`). QEMU eMMC model: CID "QEMU!!", EXT_CSD HS52 only, no HS200, no RPMB.|
+|T-STOCK-FIRSTSTAGE|PASS|S4–S5: logical partitions from the original `super`, `metadata` mounted, switch-root to the original system, vendor and product mounted.|
+|T-STOCK-SECONDSTAGE|PASS|S6: second-stage init, vendor precompiled SELinux policy (permissive), core services started.|
+|T-STOCK-USERDATA|PASS|Synthetic ext4 layer (content `aa9c3202…8fab`): Android e2fsck clean, resize2fs nothing to do, `/data` mounted as ext4.|
+|T-STOCK-USERDATA-NEG|PASS (negative control)|`--userdata blank`: invalid superblock, `mount_all` error, no Zygote (`stock/k706-1797424600775372100`).|
+|T-STOCK-ZYGOTE|PARTIAL|S7: init starts zygote and zygote_secondary at 72 s and later the vendor HALs (`stock/k706-1797423877572804200`, 300 s). Keymaster aborts without a TEE. System Server and boot completion not observed.|
+|T-MCU-RELAY|PASS|Original QF05 firmware behind the raw relay: spontaneous `01 B1 …`/`01 B0 40`, reply `02 10 02` to `wake`; counts match; no unsupported access.|
+|T-REG|PASS|71 tests, 0 failures, 0 errors, 0 skips (`test/1797424914941378300/`); T-PUBLIC 27/27.|
+
 ## Session 3 · 2026-12-15 UTC
 
 Base `929fe1a`. Private receipts are in `Local/S3.zip` (`stock/…`) and `Local/S2.zip` (`test/…`) and are indexed as `E-S3-*`. Target: QEMU 11.1.94 `virt` with TCG, a generic ARMv8.2 Cortex-A55 and GICv3, **not** a UMS512 model. Kernel: original 4.14.133 Image, unmodified. MCU: not connected in STOCK yet.

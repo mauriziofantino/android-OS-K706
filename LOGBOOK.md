@@ -4,6 +4,31 @@
 
 Diario in ordine cronologico inverso. Le date delle prove seguono i registri UTC del laboratorio. I riferimenti `E-…` rimandano al [registro delle evidenze](Documentation/EVIDENCE_REGISTER.csv). I dati grezzi restano locali: un riferimento a una traccia non indica che l’archivio sia distribuito da GitHub.
 
+## 2026-12-16 · Sessione 3c — Macchina `k706`: Android 10 originale fino a Zygote
+
+**Base:** `78117b6` · **Attività:** W-25, W-26, W-27, W-28, nuova W-31 · **Milestone:** MS (STOCK S3–S6 verificati, S7 parziale).
+
+**Obiettivo:** compilare il QEMU personalizzato, eseguire il kernel 4.14.133 originale sulla macchina `k706` con gli indirizzi UMS512 e superare i gate S3–S5 con il driver eMMC originale.
+
+| Passo | Osservazione | Decisione / correzione |
+|---|---|---|
+| `configure` sotto un percorso con spazi | Python del venv non eseguibile da meson; `dlltool` dei plugin; symlink del `qemu-bundle` negato (`WinError 1314`); `windres` rompe il preprocessore | Forma 8.3 mista per venv e meson (patch 0000); `--disable-plugins`; ripiego su hard link/copia (patch 0003); wrapper `tools/k706-windres.py`. Nessuna impostazione di Windows modificata (niente Developer Mode) |
+| Build | Riuscita; binario separato in `Local/k706-qemu/bin`; `test`: macchina `k706`, `sprd-uart`, `sprd-sdhc-r11p1`, `emmc` | Una modifica Kconfig ricompila quasi tutto (~30 min): i prossimi dispositivi vanno aggiunti senza nuovi simboli |
+| 1ª esecuzione | SEA in `sprd_putc+0x3c`: l’earlycon originale scrive TXD con `strb` e attende LSR bit 15 | Modello UART: accessi da 1–4 byte, `TX_OVER` sempre attivo. Il log della console arriva fino allo userspace |
+| 2ª esecuzione | SEA in `mbox_init` (initcall che ignora `status = "disabled"`, scrive AON APB `0x327d1004`) | Nodo mailbox rimosso dal DT derivato: nel banco non esistono core remoti. Motivazione e ricevuta in `K706_REMOVE` |
+| 3ª esecuzione | SEA a `0x322E000C` in `sprd_systimer_init` | Modellati i contatori AON `syst` (1 kHz) e `sysfrt` (32768 Hz) solo agli offset letti dal kernel |
+| **S3** | `mmcblk0: mmc0:0001 QEMU!! 116 GiB`, `mmcblk0boot0/1`, `mmcblk0: p1 … p46` | Driver `sprd-sdhcr11` originale sul modello SDHC r11p1 (ADMA2 a 128 bit) |
+| Letture multi-blocco | Tutti i CMD18/CMD25 in timeout; il kernel ripiegava su letture singole | Il driver usa Auto-CMD23 (Transfer Mode `0x3b`), QEMU azzerava il bit 3. Aggiunto il quirk Auto-CMD23: zero errori, second stage da 29,9 s a 14,8 s |
+| **S4–S5** | `Created logical partition product/vendor/system` su dm-0/1/2, `metadata` montata, `Switching root to '/system'`, vendor e product montate | Metadati LP del `super` originale letti dal first stage originale |
+| **S6** | `init second stage started!`; policy SELinux precompilata del vendor; logd, servicemanager, hwservicemanager, vndservicemanager, vold | — |
+| `/data` | `userdata` a zero: `Invalid ext4 superblock`, `mount_all` fallisce, nessuno Zygote | Il fstab originale non cifra `/data`. Generatore ext4 deterministico (`Emulation/userdata.py`) in un layer qcow2 sopra la base invariata; dimensione = partizione meno i 16 KiB riservati da `resize2fs`, altrimenti Android ridimensiona per minuti |
+| **S7 (parziale)** | e2fsck di Android: `clean`; `resize2fs`: `Nothing to do`; `/data` ext4 montata; `zygote` e `zygote_secondary` avviati a 72 s; poi gli HAL vendor | Il keymaster UNISOC termina con segnale 6 e riparte: manca il TEE. Avanzamento di Zygote e System Server non ancora osservato (manca la cattura di logcat) |
+| Relay MCU | Firmware QF05 originale: frame spontanei `01 B1 …`, `01 B0 40`; a `wake` (`01 10 02`) risponde `02 10 02` (TYPE 2, candidato ACK) | Verificato da solo; il lato guest (`ttyS0` da McuManagerService) dipende da S9 |
+
+**Controlli negativi:** `--userdata blank` riproduce il fallimento di `/data` (`E-S3-USERDATA-NEG`); la prima esecuzione con l’UART a 32 bit resta come prova del SEA (`E-S3-K706-UART`). **Regressione:** 71 su 71 in laboratorio, 27 su 27 nel profilo pubblico (`E-S3-REG3`).
+
+**Prossimo passo:** esecuzioni più lunghe e MTTCG con 4 CPU, cattura di logcat dal guest, gate S8 (`sys.boot_completed`), poi i servizi QF (S9) e il traffico reale su `ttyS0` (S10).
+
 ## 2026-12-15 · Sessione 3b — QEMU personalizzato ed eMMC originale (checkpoint)
 
 **Base:** `92c0529` · **Attività:** W-26, W-27, W-28 · **Milestone:** MS (STOCK S3–S5 in preparazione).
