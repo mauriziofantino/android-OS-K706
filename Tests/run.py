@@ -685,6 +685,14 @@ class StockToolTests(unittest.TestCase):
         self.assertEqual(['0000000082000100'], mount['smc_unmodelled_fids'])
         self.assertTrue(mount['userspace_reboot'])
         self.assertEqual(('no-printk', None), (classify([], [], [])['stage'], classify([], [], [])['failure_class']))
+        oops = classify(['[    0.000000] <6> Booting Linux on physical CPU 0x0',
+                         "[  264.877831] <6> init: starting service 'surfaceflinger'...",
+                         '[  311.021505] <1> Unable to handle kernel NULL pointer dereference at virtual address 00000008',
+                         '[  311.206540] <4> PC is at sprd_cam_pw_on+0x50/0x27c',
+                         '[  311.520818] <0> Kernel panic - not syncing: Fatal exception'], [], [])
+        self.assertEqual('android-surfaceflinger', oops['stage'])
+        self.assertEqual('kernel oops: Unable to handle kernel NULL pointer dereference at virtual address 00000008; '
+                         'PC is at sprd_cam_pw_on+0x50/0x27c', oops['blocker'])
 
     def test_k706_bootargs_allowlist(self):
         from Emulation.stock import k706_bootargs
@@ -898,6 +906,22 @@ class StockBaselineTests(unittest.TestCase):
         self.assertEqual(expected, layer['filesystem']['bytes'])
         self.assertEqual(offset, layer['partition_offset'])
         self.assertLess(layer['allocated_bytes'], 256 * 1024 ** 2)
+
+    def test_postmortem_data_reader(self):
+        from Emulation import datafs
+        overlay = LOCAL / 'k706-qemu/runs/last-stock.qcow2'
+        if not overlay.is_file():
+            self.skipTest('no k706 run overlay')
+        image, fs = datafs.open_data(overlay)
+        try:
+            if image.chain()[1] != 'stock-userdata-ext4.qcow2':
+                self.skipTest('last run used blank userdata')
+            self.assertEqual(['stock-userdata-ext4.qcow2', 'stock-base.qcow2'], image.chain()[1:])
+            self.assertEqual(0xEF53, struct.unpack_from('<H', fs.read(1024, 1024), 56)[0])
+            names = {path for path, _, _ in fs.paths()}
+            self.assertIn('/lost+found', names)
+        finally:
+            image.close()
 
     def k706_runs(self, userdata):
         runs = [(int(re.search(r'-(\d+)/result\.json$', name).group(1)), r) for name, r in self.receipts.items()

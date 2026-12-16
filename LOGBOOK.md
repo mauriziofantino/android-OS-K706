@@ -27,7 +27,9 @@ Diario in ordine cronologico inverso. Le date delle prove seguono i registri UTC
 
 **Controlli negativi:** `--userdata blank` riproduce il fallimento di `/data` (`E-S3-USERDATA-NEG`); la prima esecuzione con l’UART a 32 bit resta come prova del SEA (`E-S3-K706-UART`). **Regressione:** 71 su 71 in laboratorio, 27 su 27 nel profilo pubblico (`E-S3-REG3`).
 
-**Prossimo passo:** esecuzioni più lunghe e MTTCG con 4 CPU, cattura di logcat dal guest, gate S8 (`sys.boot_completed`), poi i servizi QF (S9) e il traffico reale su `ttyS0` (S10).
+**Dopo il commit `b5de7e5`:** con `--mttcg --smp 4` (600 s) l’init originale esegue le azioni `boot`, avvia le classi HAL e core e **surfaceflinger** (264,9 s); a 311,5 s un Oops per dereferenziazione NULL in `sprd_cam_pw_on` (modulo vendor `sprd_camera`, aperto dall’HAL camera) blocca il kernel: il dominio di alimentazione della camera non è modellato (`E-S3-MTTCG`). Nuovo lettore post-mortem di `/data` dall’overlay qcow2 (`Emulation/datafs.py`): 163 voci scritte da Android, `packages.xml` non ancora presente (`E-S3-DATAFS`). Il classificatore riporta ora tappe Zygote/boot/SurfaceFlinger e il punto dell’Oops.
+
+**Prossimo passo:** superare l’Oops della camera (modello del dominio di alimentazione e dei registri globali PMU/AON necessari, oppure nessuna apertura del dispositivo senza modificare le immagini originali), poi S8 (`sys.boot_completed`), servizi QF (S9) e traffico reale su `ttyS0` (S10).
 
 ## 2026-12-15 · Sessione 3b — QEMU personalizzato ed eMMC originale (checkpoint)
 

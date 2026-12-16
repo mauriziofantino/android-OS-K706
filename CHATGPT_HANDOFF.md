@@ -2,28 +2,30 @@
 
 [Guida pubblica](README.md) · [Roadmap](ROADMAP.md) · [Logbook](LOGBOOK.md) · [Stato](PROJECT_STATUS.md) · [Esiti](Documentation/TEST_RESULTS.md)
 
-## Checkpoint 3c · stato al 16 dicembre 2026
+## Checkpoint 3d · ripresa con «continua» (16 dicembre 2026)
 
-Commit successivo a `78117b6` (vedere `git log`). Nessun processo in esecuzione. Binari, alberi ed eMMC restano in `Local/`.
+Stato nel commit successivo a `b5de7e5` (vedere `git log`). Nessun processo in esecuzione. Binari QEMU, alberi sorgente, eMMC base, layer `userdata` e overlay delle corse restano in `Local/` (non versionati).
 
-**Verificato:** QEMU 11.1.4 personalizzato compilato con la toolchain MSYS2 del progetto (patch 0000–0003, wrapper `windres`, `--disable-plugins`); macchina `k706` con UART SPRD, SDHC r11p1 + eMMC, contatori AON `syst`/`sysfrt`, GICv3 e monitor EL3 del banco. Con il kernel 4.14.133 e il ramdisk originali: S3 (`mmcblk0` e GPT originale), S4–S5 (partizioni logiche del `super` originale, switch-root), S6 (second-stage init). Con la `userdata` ext4 sintetica (`Emulation/userdata.py`) l’init originale avvia Zygote (S7 parziale). Relay verso il firmware QF05 originale verificato da solo. 71 test di laboratorio e 27 pubblici superati.
+**Verificato:** QEMU 11.1.4 personalizzato (patch 0000–0003, wrapper `windres`) e macchina `k706`. Con kernel 4.14.133 e ramdisk originali: S3 (eMMC + GPT originale tramite `sprd-sdhcr11`), S4–S5 (partizioni logiche del `super` originale, switch-root), S6 (second-stage init). Con `/data` ext4 sintetica (`Emulation/userdata.py`): Zygote avviato (S7 parziale). Con `--mttcg --smp 4`: azioni `boot`, classi HAL/core e **surfaceflinger** a 265 s. Relay verso il firmware QF05 originale verificato da solo. Lettore post-mortem di `/data` (`Emulation/datafs.py`), ora integrato nelle ricevute.
 
-**Distinzioni da mantenere:** kernel e ramdisk originali non modificati; monitor EL3 scritto per il banco; DT derivato dal DT originale con modifiche elencate in ogni ricevuta (`dtb_edits`: clock fissi a 26 MHz, nodo mailbox rimosso, 262 nodi disabilitati); eMMC = modello QEMU con copie delle partizioni originali; `/data` sintetica; nessun TEE (il keymaster termina con segnale 6).
+**Blocco attuale (S7→S8):** a 311 s Oops per dereferenziazione NULL in `sprd_cam_pw_on+0x50` (modulo vendor `sprd_camera.ko`, processo HAL camera): il dominio di alimentazione camera non ha modello e il suo nodo è disabilitato, ma il modulo registra comunque il dispositivo. Con `panic_on_oops` il kernel si ferma (`E-S3-MTTCG`, ricevuta `stock/k706-1797425392496727100`). Prima di intervenire: leggere il nodo DT del dominio camera e i registri usati da `sprd_cam_pw_on` (disassemblato con l’helper già usato per `mbox_init`), decidere se modellare il dominio (registri globali PMU/AON con stati di accensione) o evitare l’apertura del dispositivo senza modificare le immagini originali. Documentare la scelta come per `K706_REMOVE`.
+
+**Distinzioni da mantenere:** kernel e ramdisk originali non modificati; monitor EL3 scritto per il banco; DT derivato dal DT originale con modifiche elencate in ogni ricevuta (`dtb_edits`); eMMC = modello QEMU con copie delle partizioni originali; `/data` sintetica; nessun TEE (keymaster in abort); MTTCG non deterministico.
 
 **Comandi di ripresa:**
 
 ```powershell
 py -3.11 -B Emulation/QEMU/k706qemu.py status
-py -3.11 -B Emulation/QEMU/k706qemu.py test                      # machine k706 e dispositivi
-py -3.11 -B Emulation/stock.py --profile k706 --seconds 300      # userdata ext4 (predefinita)
-py -3.11 -B Emulation/stock.py --profile k706 --seconds 90 --userdata blank   # controllo negativo
-py -3.11 -B Emulation/stock.py --profile k706 --seconds 300 --mcu firmware    # ttyS0 -> firmware QF05 originale
+py -3.11 -B Emulation/QEMU/k706qemu.py test
+py -3.11 -B Emulation/stock.py --profile k706 --seconds 600 --smp 4 --mttcg     # stato attuale (Oops a ~311 s)
+py -3.11 -B Emulation/stock.py --profile k706 --seconds 90 --userdata blank      # controllo negativo /data
+py -3.11 -B Emulation/datafs.py                                                  # /data dell'ultima corsa
 py -3.11 -B Tests/run.py ; py -3.11 -B Tests/run.py --public
 ```
 
-Dopo una modifica a `Emulation/QEMU/src` o alle patch: `prepare` (incrementale) e `build`. `configure` conserva gli oggetti salvo `--fresh`. Evitare nuovi simboli Kconfig: ricompilano quasi tutto (~30 min).
+Le corse lunghe superano il limite di un singolo comando: lanciarle in background (`exec_command`) e leggere poi la ricevuta `stock/k706-*` in `Local/S3.zip` (`console.log`, `mmio.log`, `vsm.log`, `data/…`). Dopo modifiche a `Emulation/QEMU/src` o alle patch: `prepare` (incrementale) e `build`; evitare nuovi simboli Kconfig (ricompilazione completa ~30 min).
 
-**Prossimi passi:** S8 con esecuzioni più lunghe (provare MTTCG con 4 CPU; i run deterministici restano a thread singolo), cattura di logcat dal guest, osservazione di System Server e `sys.boot_completed`; S9 servizi QF; S10 traffico reale McuManagerService ↔ `ttyS0` ↔ firmware QF05 con `--mcu firmware`. Ricevute in `Local/S3.zip` (`stock/k706-*`, con `console.log`, `vsm.log`, `mmio.log`).
+**Poi:** S8 (`sys.boot_completed`, System Server; `packages.xml` in `/data/system` come indizio), S9 (servizi QF), S10 (`--mcu firmware`: traffico reale McuManagerService ↔ `ttyS0` ↔ firmware QF05), S13 (confronto `-icount` sulla macchina `k706`).
 
 ## Punto di ripresa · sessione 3
 

@@ -16,6 +16,9 @@ Base `78117b6`. Target: custom QEMU 11.1.4 machine `k706` (binary `5464a9b0…b9
 |T-STOCK-ZYGOTE|PARTIAL|S7: init starts zygote and zygote_secondary at 72 s and later the vendor HALs (`stock/k706-1797423877572804200`, 300 s). Keymaster aborts without a TEE. System Server and boot completion not observed.|
 |T-MCU-RELAY|PASS|Original QF05 firmware behind the raw relay: spontaneous `01 B1 …`/`01 B0 40`, reply `02 10 02` to `wake`; counts match; no unsupported access.|
 |T-REG|PASS|71 tests, 0 failures, 0 errors, 0 skips (`test/1797424914941378300/`); T-PUBLIC 27/27.|
+|T-STOCK-MTTCG|PARTIAL|4 vCPU, multi-threaded TCG, 600 s (`stock/k706-1797425392496727100/`): `boot` actions, HAL and core classes, surfaceflinger started at 264.9 s; kernel oops (NULL dereference) in `sprd_cam_pw_on` and panic at 311.5 s. Not deterministic.|
+|T-DATAFS|PASS|Read-only walk of `/data` from the run overlay through the qcow2 chain: 163 entries written by the original Android.|
+|T-REG (checkpoint 3d)|PASS|72 tests, 0 failures (`test/1797426246999288200/`); T-PUBLIC 27/27.|
 
 ## Session 3 · 2026-12-15 UTC
 

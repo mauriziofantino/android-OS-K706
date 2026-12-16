@@ -8,6 +8,7 @@
 - New `Emulation/userdata.py`: deterministic empty ext4 for the never-acquired userdata partition, in a qcow2 layer above the unmodified base; `--userdata blank` keeps the negative control.
 - `Emulation/mcu_link.py` raw relay to the original QF05 firmware and `--mcu firmware` profile option; relay verified standalone (firmware reply `02 10 02` to `wake`).
 - Tests: 71-test lab suite (7 new) and 27-test public profile.
+- Checkpoint 3d: `--mttcg` option (4 vCPU run reaches surfaceflinger, then a vendor camera-driver NULL dereference), stage classifier with Zygote/boot/SurfaceFlinger stages and oops location, `Emulation/datafs.py` post-mortem `/data` reader collected into k706 receipts; 72-test lab suite.
 
 ## 0.3.1 · 2026-12-15 UTC · checkpoint
 

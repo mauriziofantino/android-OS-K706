@@ -6,12 +6,12 @@
 
 | Filone | Risultato | Prossimo passaggio |
 |---|---|---|
-| STOCK | Macchina `k706` (QEMU 11.1.4 personalizzato): UART SPRD, SDHC r11p1 + eMMC, contatori AON; `/data` ext4 sintetica; second stage e Zygote avviati dall’init originale | S8: esecuzioni più lunghe (MTTCG), cattura logcat, `sys.boot_completed`; poi servizi QF e traffico su `ttyS0` |
+| STOCK | Macchina `k706` (QEMU 11.1.4 personalizzato): UART SPRD, SDHC r11p1 + eMMC, contatori AON; `/data` ext4 sintetica; second stage, Zygote e (con 4 vCPU MTTCG) surfaceflinger avviati dall’init originale | Oops del driver camera vendor (`sprd_cam_pw_on`, dominio di alimentazione non modellato); poi `sys.boot_completed`, servizi QF e traffico su `ttyS0` |
 | Guest ARM64 | Linux 6.12.38 in QEMU TCG, Binder 8, console e seconda PL011 separata per la MCU | W-09 / W-23: modulo e immagini Cuttlefish compatibili prima dell’avvio Android |
 | MCU | Applicazione QF05 invariata, IRQ16 e IRQ27, avvio, versione, volume, mute e risposte a sleep/wake | W-22: distinguere heartbeat e ritrasmissioni, comportamento in assenza del peer e periferiche esterne |
 | Android | Java su JVM e DEX riproducibile. Il guest diagnostico e la JVM hanno parlato separatamente con il firmware | W-10 / W-12: framework API 36, servizio in ART e recupero dagli errori |
 | BSP | Verificatore ARM64 per 69 proprietà della scheda; patch preliminare e 58 dipendenze del Device Tree risolte | W-21 / W-24: controllare sorgenti Aidata, KMI e build del DTB su un albero Linux completo |
-| Banco e prove | Tre modalità del pannello. 71 test di laboratorio, 27 dei quali eseguibili con il solo codice del repository | W-13 / W-15: DSP e tuner a livello di bus, display e diagnostica Android |
+| Banco e prove | Tre modalità del pannello. 72 test di laboratorio, 27 dei quali eseguibili con il solo codice del repository | W-13 / W-15: DSP e tuner a livello di bus, display e diagnostica Android |
 
 ## Tracciabilità
 

@@ -64,6 +64,9 @@ STAGES = [
     ('android-super-mapped', 'Created logical partition'),
     ('android-first-stage-mount', 'init: Switching root to'),
     ('android-second-stage', 'init: init second stage started!'),
+    ('android-zygote', "init: starting service 'zygote'"),
+    ('android-boot-action', 'init: processing action (boot)'),
+    ('android-surfaceflinger', "init: starting service 'surfaceflinger'"),
     ('android-boot-completed', 'sys.boot_completed=1'),
 ]
 FAILURE_CLASSES = ('emulator-limitation', 'missing-peripheral-model', 'original-firmware-dependency',
@@ -192,9 +195,12 @@ def registers(text):
 class StockRun:
     def __init__(self, profile='vsm', seconds=25.0, smp=1, mem=1024, cpu='cortex-a55',
                  bootargs=DEFAULT_ARGS, samples=(3.0, 10.0), firmware=FIRMWARE, vault=VAULT, icount=False,
-                 mcu='none', userdata='ext4'):
+                 mcu='none', userdata='ext4', mttcg=False):
         if profile not in ('vsm', 'no-monitor', 'k706'):
             raise ValueError(profile)
+        if mttcg and icount:
+            raise ValueError('multi-threaded TCG cannot be combined with -icount (deterministic runs are single-thread)')
+        self.mttcg = mttcg
         self.profile, self.seconds, self.smp, self.mem, self.cpu = profile, seconds, smp, mem, cpu
         self.bootargs, self.samples, self.vault, self.icount = bootargs, samples, vault, icount
         if mcu not in ('none', 'firmware'):
@@ -242,7 +248,8 @@ class StockRun:
 
     def argv(self):
         timing = ['-icount', 'shift=0,align=off,sleep=off'] if self.icount else []
-        common = [*timing, '-cpu', self.cpu, '-smp', str(self.smp), '-m', str(self.mem), '-accel', 'tcg,thread=single',
+        accel = 'tcg,thread=multi' if self.mttcg else 'tcg,thread=single'
+        common = [*timing, '-cpu', self.cpu, '-smp', str(self.smp), '-m', str(self.mem), '-accel', accel,
                   '-display', 'none', '-no-reboot', '-no-shutdown', '-nodefaults', '-nic', 'none',
                   '-monitor', 'none', '-S', '-qmp', 'stdio', '-d', 'guest_errors,unimp,invalid_mem', '-D', 'mmio.log']
         if self.profile == 'no-monitor':
@@ -303,7 +310,8 @@ class StockRun:
         result = {'test': 'T-STOCK-A', 'configuration': 'STOCK', 'strategy': 'A (original kernel binary)',
                   'profile': self.profile, 'token': token, 'utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
                   'target': 'QEMU virt (generic ARMv8.2 + GICv3), not UMS512', 'smp': self.smp, 'mem_mib': self.mem,
-                  'cpu': self.cpu, 'bootargs': self.bootargs, 'icount': self.icount, 'samples': [], 'error': None}
+                  'cpu': self.cpu, 'bootargs': self.bootargs, 'icount': self.icount, 'mttcg': self.mttcg,
+                  'seconds': self.seconds, 'samples': [], 'error': None}
         with tempfile.TemporaryDirectory(dir=LOCAL / 'tmp') as folder:
             folder = Path(folder)
             (folder / 'Image').write_bytes(self.image)
@@ -371,6 +379,19 @@ class StockRun:
             logs = {name: (folder / name).read_bytes() for name in
                     ('vsm.log', 'ns-uart.log', 'console.log', 'ttyS0.log', 'mmio.log', 'ring.bin', 'board.dtb')
                     if (folder / name).exists()}
+        if self.profile == 'k706' and self.userdata == 'ext4':
+            try:                                   # read-only, after QEMU has exited
+                from Emulation import datafs
+                summary, files = datafs.collect(self.overlay)
+                result['data'] = {'entries': summary['entries'], 'chain': summary['chain'],
+                                  'top': sorted(e['path'] for e in summary['listing'] if e['path'].count('/') == 1),
+                                  'packages_xml': any(e['path'] == '/system/packages.xml' for e in summary['listing']),
+                                  'files': {name: len(data) for name, data in files.items()}}
+                logs['data-listing.json'] = json.dumps(summary['listing'], indent=1).encode('utf-8')
+                for name, data in files.items():
+                    logs['data' + name] = data
+            except Exception as exc:               # evidence collection must not hide the run result
+                result['data'] = {'error': repr(exc)}
         result['vsm_log'] = logs.get('vsm.log', b'').decode('utf-8', 'replace').splitlines()
         result.update(classify(result['dmesg'] if 'dmesg' in result else [], result['vsm_log'], result['frames']
                                if 'frames' in result else []))
@@ -502,7 +523,13 @@ def classify(dmesg, vsm_log, frames):
                        ' (stock kernel storage: MMC_SPRD_SDHCR11 or USB EHCI/OHCI platform only)')
             failure = 'missing-peripheral-model'
     elif 'Kernel panic' in text:
-        blocker = next(line for line in dmesg if 'Kernel panic' in line)
+        reason = next((line for line in dmesg if 'Unable to handle kernel' in line or 'Internal error:' in line), None)
+        where = next((line for line in dmesg if 'PC is at' in line), None)
+        if reason and where:
+            blocker = ('kernel oops: ' + reason.split('> ', 1)[-1].strip() + '; ' +
+                       where.split('> ', 1)[-1].strip())
+        else:
+            blocker = next(line for line in dmesg if 'Kernel panic' in line)
         failure = 'unknown'
     return {'stage': stage, 'stages': reached, 'blocker': blocker, 'failure_class': failure,
             'smc_calls': len(smc), 'smc_unmodelled_fids': unmodelled,
@@ -542,6 +569,8 @@ def main():
                         help='k706: connect ttyS0 to the original QF05 firmware through the raw relay')
     parser.add_argument('--userdata', choices=('ext4', 'blank'), default='ext4',
                         help='k706: synthetic empty ext4 userdata layer, or the all-zero partition (negative control)')
+    parser.add_argument('--mttcg', action='store_true',
+                        help='multi-threaded TCG (one host thread per vCPU); faster, not deterministic')
     parser.add_argument('--no-vault', action='store_true', help='do not append evidence to Local/S3.zip')
     options = parser.parse_args()
     vault = None if options.no_vault else VAULT
@@ -550,7 +579,7 @@ def main():
         print(json.dumps(verdict, indent=1))
         return 0 if verdict['passed'] else 1
     run = StockRun(options.profile, options.seconds, options.smp, options.mem, vault=vault, icount=options.icount,
-                   mcu=options.mcu, userdata=options.userdata)
+                   mcu=options.mcu, userdata=options.userdata, mttcg=options.mttcg)
     result = run.run()
     summary = {key: result.get(key) for key in ('token', 'profile', 'icount', 'stage', 'blocker', 'failure_class',
                                                  'smc_calls', 'smc_unmodelled_fids', 'userspace_reboot', 'error')}
