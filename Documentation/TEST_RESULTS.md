@@ -10,8 +10,8 @@ Base `c294e7c`. Target: custom QEMU 11.1.4 machine `k706`, binary `100f31bb…1a
 |T-STOCK-DRM|PASS|`stock/k706-1797522445424413900/` (50 s): DPU, DSI and GSP bound by the original DRM master, `/dev/dri/card0` (minor 0), panel probe after the PWM backlight; no external abort.|
 |T-STOCK-HWC|PASS|Two 660 s runs: original HWC 2.1 initialises (`SprdDrm:: Init success`, mode 720×1280@60), 0 HWC exits.|
 |T-STOCK-S8|BLOCKED|`stock/k706-1797523347152346500/`: SurfaceFlinger loads `libGLES_mali.so`, Mali base context fails (no GPU), SIGSEGV; 4 surfaceflinger and 4 zygote starts; no system_server.|
-|T-STOCK-DISPLAY-NEG|PASS (negative control)|`--display none` keeps every display node disabled (DT test); the earlier receipts show HWC exiting without `/dev/dri` (E-S3-HWC-DRM).|
-|T-REG|PASS|75 tests, 0 failures, 0 errors, 0 skips (`test/1797524269556650400/`); T-PUBLIC 28/28.|
+|T-STOCK-DISPLAY-NEG|PASS (negative control)|`--display none` with the same binary (`stock/k706-1797524691928633900/`, 330 s): no DRM device, HWC exits with status 1 (E-S3-DISPLAY-NEG).|
+|T-REG|PASS|76 tests, 0 failures, 0 errors, 0 skips (receipt in E-S3-REG6); T-PUBLIC 28/28.|
 
 ## Session 3d/3e · 2026-12-16 UTC
 

@@ -19,7 +19,7 @@ Diario in ordine cronologico inverso. Le date delle prove seguono i registri UTC
 | Corse da 660 s | HWC 2.1: modo 720×1280@60, `SprdDrm:: Init success`, 0 uscite (prima 7) (`E-S3-HWC-INIT`) | Logcat scritto su `/data/local/tmp` e letto post-mortem: niente intreccio con la console (`E-S3-LOGCAT-FILE`) |
 | Nuovo blocco S8 | SurfaceFlinger (con le modifiche QF: pannello 720×1280 ruotato, densità 160) carica `libGLES_mali.so`; Mali: `Failed creating base context during opening of kernel driver`; poi SIGSEGV, 4 crash e 4 riavvii di zygote in 660 s; il DPU non viene mai avviato (`E-S3-SF-MALI`) | La Mali-G52 non è emulabile: serve un EGL/GLES software dichiarato come Strategia C (W-33), con lo stack Mali originale come controllo negativo |
 
-**Regressione:** 75 su 75 in laboratorio, 28 su 28 nel profilo pubblico (`E-S3-REG6`).
+**Regressione:** 76 su 76 in laboratorio, 28 su 28 nel profilo pubblico (`E-S3-REG6`); controllo negativo `--display none` con lo stesso binario: niente DRM, HWC di nuovo in uscita (`E-S3-DISPLAY-NEG`).
 
 **Decisione richiesta:** scelta e reperimento del renderer software per W-33 (binari SwiftShader per Android 10 arm64 da un'immagine ufficiale di emulatore, circa 1 GB di download, oppure compilazione con NDK) e modifica tracciata di una copia della partizione vendor (`ro.hardware.egl`, librerie EGL). Senza GPU nessuna strada fedele al 100% porta a S8.
 

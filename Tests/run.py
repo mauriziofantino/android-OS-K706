@@ -1007,6 +1007,14 @@ class StockBaselineTests(unittest.TestCase):
             self.assertIn(marker, text)
         self.assertNotIn('Synchronous External Abort', text)
 
+    def test_k706_display_none_negative_control(self):
+        runs = [r for r in self.k706_runs('ext4') if r.get('display') == 'none']
+        if not runs:
+            self.skipTest('no k706 run with --display none yet')
+        text = self.console(runs[-1])
+        self.assertNotIn('[drm] Initialized sprd', text)                     # display nodes disabled
+        self.assertRegex(text, r"vendor\.hwcomposer-2-1' \(pid \d+\) exited with status 1")
+
     def test_k706_display_hwc_then_mali(self):
         runs = [r for r in self.k706_runs('ext4') if r.get('display') == 'dpu'
                 and '/local/tmp/k706-logcat.txt' in r.get('data', {}).get('files', {})]

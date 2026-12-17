@@ -6,7 +6,7 @@
 - `stock.py --display dpu|none` (default `dpu`): keeps the original display nodes, adds fixed display clocks and `sprd,initial-stop-state`, keeps `lcd_name` in the boot arguments; `none` is the negative control. ION is now enabled in every profile. Display runs end with a `screendump`.
 - Result: the original DRM driver binds and creates `/dev/dri/card0`, the panel driver probes and the original HWC 2.1 initialises without exiting. SurfaceFlinger now fails in the original Mali EGL driver (no GPU model) and crashes; this is the next S8 blocker (W-33).
 - `datafs` collects `/data/local/tmp/k706-*` so logcat can be written to `/data` by a console command and read post-mortem.
-- Tests: 75-test lab suite and 28-test public profile.
+- Tests: 76-test lab suite and 28-test public profile; `--display none` negative control re-run with the same binary.
 
 ## 0.3.3 · 2026-12-16 UTC · checkpoint 3e
 
