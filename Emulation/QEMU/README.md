@@ -42,12 +42,13 @@ tree (~30 min on the lab PC); a source change rebuilds one file and relinks (~30
 
 | Item | What it is | Fidelity |
 |---|---|---|
-| `src/hw/arm/k706.c` | `k706` machine: UMS512 addresses for GICv3, SPRD UARTs, SDHC r11p1, AON counters and DRAM; secure ROM/RAM, log UART and power GPIO for the authored EL3 monitor | Only modelled devices are mapped; every other address faults |
+| `src/hw/arm/k706.c` | `k706` machine: UMS512 addresses for GICv3, SPRD UARTs, SDHC r11p1, AON counters, PMU APB and MM AHB global registers and DRAM; secure ROM/RAM, log UART and power GPIO for the authored EL3 monitor | Only modelled devices are mapped; every other address faults |
 | `src/hw/char/sprd_uart.c` | SPRD UART after the original 4.14 `sprd_serial` driver | Behavioural FIFO, IRQ and baud model; 1–4 byte accesses; LSR `TX_OVER` always set (TX drains at once); no bit timing |
 | `src/hw/timer/sprd_systimer.c` | AON `syst` (1 kHz, 32-bit) and `sysfrt` (32768 Hz, 64-bit) counters read by `sprd_systimer_init` | Only the offsets the original kernel reads; QEMU virtual clock |
+| `src/hw/misc/sprd_glb.c` | UNISOC global register block (`sprd-glb`): PMU APB `0x327e0000` with the MM power-domain rule, MM AHB `0x62200000` | 32-bit storage with SET (+0x1000) and CLR (+0x2000) aliases; a power-domain state field follows its force-shutdown bit; first access to any other register is logged (`LOG_UNIMP`, `mmio.log`) |
 | `tools/k706-windres.py` | Build helper for `windres` below paths with spaces | Build only |
 | `patches/0000-…` | configure: venv interpreter and meson in 8.3 mixed form | Build only |
-| `patches/0001-…` | Kconfig and meson integration (machine, UART, AON counters) | Build only |
+| `patches/0001-…` | Kconfig and meson integration (machine, UART, AON counters; `sprd_glb.c` built under `CONFIG_K706` without a new symbol) | Build only |
 | `patches/0002-…` | `sprd-sdhc-r11p1`, a vendor variant of QEMU's SDHCI after the original `sprd-sdhcr11` driver | v4 block count, 128-bit ADMA2 descriptors, Auto-CMD23 (generic quirk, off for other boards), combined CMD/DATA reset, vendor window at +0x200; DLL lock is behavioural |
 | `patches/0003-…` | meson `qemu-bundle`: hard link/copy fallback without symlink privilege | Build only |
 

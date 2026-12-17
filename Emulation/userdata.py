@@ -48,8 +48,26 @@ COMPAT_EXT_ATTR = 0x0008
 INCOMPAT_FILETYPE, INCOMPAT_EXTENTS = 0x0002, 0x0040
 RO_SPARSE_SUPER, RO_LARGE_FILE, RO_DIR_NLINK, RO_EXTRA_ISIZE = 0x0001, 0x0002, 0x0020, 0x0040
 
-LAYER = emmc.STORE / 'stock-userdata-ext4.qcow2'
-STAMP = LAYER.with_suffix('.json')          # summary of the file system the layer was built from
+# Layer variants. 'ext4' is the empty file system. 'ext4-logcat' is a DIAGNOSTIC fixture: the same file
+# system plus one legacy persistent property file, /data/property/persist.logd.logpersistd = "logcatd", which
+# Android 10 init loads (and converts) when no persistent_properties file exists; it starts the stock logcatd
+# service, writing logcat to /data/misc/logd for the post-mortem reader. Nothing else differs.
+FIXTURES = {
+    'ext4': {},
+    'ext4-logcat': {'/property/persist.logd.logpersistd': b'logcatd'},
+}
+
+
+def layer_path(kind='ext4'):
+    return emmc.STORE / f'stock-userdata-{kind}.qcow2'
+
+
+def stamp_path(kind='ext4'):
+    return layer_path(kind).with_suffix('.json')
+
+
+LAYER = layer_path('ext4')
+STAMP = stamp_path('ext4')
 
 
 def set_bits(bitmap, first, end):
@@ -77,8 +95,18 @@ def has_super(group):
     return False
 
 
-def make_ext4(size):
-    """Return ({block number: 4096-byte block}, summary) for an empty ext4 file system of `size` bytes."""
+def make_ext4(size, files=None):
+    """Return ({block number: 4096-byte block}, summary) for an ext4 file system of `size` bytes.
+
+    Without `files` the file system is empty (root and lost+found). `files` maps '/<dir>/<name>' to bytes
+    (at most one block each); every <dir> becomes a root-owned 0700 directory and every file a root-owned
+    0600 regular file, all placed in group 0 right after lost+found.
+    """
+    files = dict(sorted((files or {}).items()))
+    directories = sorted({path.split('/')[1] for path in files})
+    for path, data in files.items():
+        if path.count('/') != 2 or not path.split('/')[2] or len(data) > BLOCK:
+            raise ValueError(f'unsupported fixture file {path!r}')
     blocks_count = size // BLOCK
     groups = -(-blocks_count // BLOCKS_PER_GROUP)
     gdt_blocks = -(-groups * 32 // BLOCK)
@@ -97,7 +125,17 @@ def make_ext4(size):
                        'inode_bitmap': inode_bitmap, 'inode_table': inode_table, 'used': used})
     root_block = layout[0]['inode_table'] + itable_blocks
     lpf_block = root_block + 1
-    layout[0]['used'] += 2
+    next_block, next_ino = lpf_block + 1, LPF_INO + 1
+    dir_entries = {}                                   # name -> (inode, block)
+    file_entries = {}                                  # path -> (inode, block)
+    for name in directories:
+        dir_entries[name] = (next_ino, next_block)
+        next_ino, next_block = next_ino + 1, next_block + 1
+    for path in files:
+        file_entries[path] = (next_ino, next_block)
+        next_ino, next_block = next_ino + 1, next_block + 1
+    last_ino = next_ino - 1
+    layout[0]['used'] += next_block - root_block
 
     # Bitmaps.
     free_blocks_total = 0
@@ -110,34 +148,58 @@ def make_ext4(size):
         free_blocks_total += info['free_blocks']
         inodes = bytearray(BLOCK)
         if group == 0:
-            set_bits(inodes, 0, LPF_INO)                           # inodes 1..11 in use
+            set_bits(inodes, 0, last_ino)                          # inodes 1..11 (+ fixtures) in use
         set_bits(inodes, INODES_PER_GROUP, BLOCK * 8)              # padding past inodes_per_group
         out[info['inode_bitmap']] = bytes(inodes)
-        info['free_inodes'] = INODES_PER_GROUP - (LPF_INO if group == 0 else 0)
-        info['dirs'] = 2 if group == 0 else 0
+        info['free_inodes'] = INODES_PER_GROUP - (last_ino if group == 0 else 0)
+        info['dirs'] = 2 + len(directories) if group == 0 else 0
     free_inodes_total = sum(info['free_inodes'] for info in layout)
 
     # Inodes: root (2) and lost+found (11).
-    def inode(mode, links, block):
+    def inode(mode, links, block, size=BLOCK):
         data = bytearray(INODE_SIZE)
-        struct.pack_into('<HHIIIIIHHII', data, 0, mode, 0, BLOCK, TIMESTAMP, TIMESTAMP, TIMESTAMP, 0, 0, links,
+        struct.pack_into('<HHIIIIIHHII', data, 0, mode, 0, size, TIMESTAMP, TIMESTAMP, TIMESTAMP, 0, 0, links,
                          BLOCK // 512, 0)
         struct.pack_into('<I', data, 0x28, block)                 # i_block[0]: classic block map
         struct.pack_into('<H', data, 0x80, 32)                    # i_extra_isize
         struct.pack_into('<I', data, 0x90, TIMESTAMP)             # i_crtime
         return bytes(data)
 
+    if last_ino > BLOCK // INODE_SIZE:
+        raise ValueError('too many fixture files for the first inode-table block')
     table = bytearray(BLOCK)
-    table[(ROOT_INO - 1) * INODE_SIZE:ROOT_INO * INODE_SIZE] = inode(0o040755, 3, root_block)
-    table[(LPF_INO - 1) * INODE_SIZE:LPF_INO * INODE_SIZE] = inode(0o040700, 2, lpf_block)
+
+    def place(number, record):
+        table[(number - 1) * INODE_SIZE:number * INODE_SIZE] = record
+
+    place(ROOT_INO, inode(0o040755, 3 + len(directories), root_block))
+    place(LPF_INO, inode(0o040700, 2, lpf_block))
+    for name, (number, block) in dir_entries.items():
+        place(number, inode(0o040700, 2, block))
+    for path, (number, block) in file_entries.items():
+        place(number, inode(0o100600, 1, block, size=len(files[path])))
     out[layout[0]['inode_table']] = bytes(table)
 
-    def dirent(ino, rec_len, name):
-        return struct.pack('<IHBB', ino, rec_len, len(name), 2) + name + bytes(rec_len - 8 - len(name))
+    def directory(entries):
+        """One directory block from (inode, name, type) entries; the last entry fills the block."""
+        raw_entries = []
+        for index, (number, name, kind) in enumerate(entries):
+            length = (8 + len(name) + 3) & ~3
+            if index == len(entries) - 1:
+                length = BLOCK - sum(len(e) for e in raw_entries)
+            raw_entries.append(struct.pack('<IHBB', number, length, len(name), kind) + name +
+                               bytes(length - 8 - len(name)))
+        return b''.join(raw_entries)
 
-    out[root_block] = dirent(ROOT_INO, 12, b'.') + dirent(ROOT_INO, 12, b'..') + \
-        dirent(LPF_INO, BLOCK - 24, b'lost+found')
-    out[lpf_block] = dirent(LPF_INO, 12, b'.') + dirent(ROOT_INO, BLOCK - 12, b'..')
+    out[root_block] = directory([(ROOT_INO, b'.', 2), (ROOT_INO, b'..', 2), (LPF_INO, b'lost+found', 2)] +
+                                [(dir_entries[name][0], name.encode(), 2) for name in directories])
+    out[lpf_block] = directory([(LPF_INO, b'.', 2), (ROOT_INO, b'..', 2)])
+    for name, (number, block) in dir_entries.items():
+        members = [(file_entries[path][0], path.split('/')[2].encode(), 1) for path in files
+                   if path.split('/')[1] == name]
+        out[block] = directory([(number, b'.', 2), (ROOT_INO, b'..', 2)] + members)
+    for path, (number, block) in file_entries.items():
+        out[block] = files[path].ljust(BLOCK, b'\0')
 
     # Group descriptor table (ext2 layout, 32-byte descriptors, no checksums).
     gdt = bytearray(gdt_blocks * BLOCK)
@@ -180,7 +242,7 @@ def make_ext4(size):
     summary = {'bytes': blocks_count * BLOCK, 'blocks': blocks_count, 'groups': groups,
                'inodes': groups * INODES_PER_GROUP, 'free_blocks': free_blocks_total,
                'free_inodes': free_inodes_total, 'nonzero_blocks': len(out),
-               'root_block': root_block, 'lost_found_block': lpf_block,
+               'root_block': root_block, 'lost_found_block': lpf_block, 'files': sorted(files),
                'content_sha256': image_hash.hexdigest()}
     return out, summary
 
@@ -243,23 +305,24 @@ def filesystem_bytes():
     return (userdata_region()[1] - CRYPT_FOOTER) // BLOCK * BLOCK
 
 
-def build(force=False):
-    """Write the ext4 layer above the verified base image; returns a receipt dictionary.
+def build(kind='ext4', force=False):
+    """Write the ext4 layer `kind` above the verified base image; returns a receipt dictionary.
 
     An existing layer is reused only when its stamp matches the file system this code generates.
     """
-    blocks, summary = make_ext4(filesystem_bytes())
+    blocks, summary = make_ext4(filesystem_bytes(), FIXTURES[kind])
+    layer, stamp = layer_path(kind), stamp_path(kind)
     offset, partition = userdata_region()
     if summary['bytes'] > partition:
         raise ValueError('synthetic file system larger than the userdata partition')
-    if LAYER.exists():
-        current = json.loads(STAMP.read_text(encoding='utf-8')) if STAMP.is_file() else {}
+    if layer.exists():
+        current = json.loads(stamp.read_text(encoding='utf-8')) if stamp.is_file() else {}
         if not force and current.get('content_sha256') == summary['content_sha256']:
-            return verify(summary)
-        LAYER.unlink()
-        STAMP.unlink(missing_ok=True)
+            return verify(kind, summary)
+        layer.unlink()
+        stamp.unlink(missing_ok=True)
     started = time.monotonic()
-    emmc.qemu_img('create', '-f', 'qcow2', '-F', 'qcow2', '-b', emmc.BASE_IMAGE, LAYER)
+    emmc.qemu_img('create', '-f', 'qcow2', '-F', 'qcow2', '-b', emmc.BASE_IMAGE, layer)
     with tempfile.TemporaryDirectory(dir=BASE / 'Local' / 'tmp') as folder:
         raw = Path(folder) / 'userdata-ext4.raw'
         with sparse_file(raw, summary['bytes']) as handle:
@@ -272,30 +335,33 @@ def build(force=False):
                 raise RuntimeError(f'temporary image is not sparse ({allocated} bytes allocated)')
         # The base image's userdata region is zero (never written), so zero clusters need no copy.
         emmc.qemu_img('convert', '-n', '--target-is-zero', '-f', 'raw', raw, '--target-image-opts',
-                      emmc.region(LAYER, offset, summary['bytes']))
+                      emmc.region(layer, offset, summary['bytes']))
         emmc.qemu_img('compare', '--image-opts', f'driver=raw,file.driver=file,file.filename={raw}',
-                      emmc.region(LAYER, offset, summary['bytes']))
-    STAMP.write_text(json.dumps(summary, indent=1), encoding='utf-8')
-    result = verify(summary)
+                      emmc.region(layer, offset, summary['bytes']))
+    stamp.write_text(json.dumps(summary, indent=1), encoding='utf-8')
+    result = verify(kind, summary)
     result['build_s'] = round(time.monotonic() - started, 1)
     return result
 
 
-def verify(summary=None):
-    summary = summary or make_ext4(filesystem_bytes())[1]
+def verify(kind='ext4', summary=None):
+    summary = summary or make_ext4(filesystem_bytes(), FIXTURES[kind])[1]
+    layer, stamp_file = layer_path(kind), stamp_path(kind)
     offset, partition = userdata_region()
-    info = json.loads(emmc.qemu_img('info', '--output=json', '--backing-chain', LAYER))
-    emmc.qemu_img('check', LAYER)
+    info = json.loads(emmc.qemu_img('info', '--output=json', '--backing-chain', layer))
+    emmc.qemu_img('check', layer)
     backing = info[0].get('backing-filename', '')
     if Path(backing).name != emmc.BASE_IMAGE.name:
         raise ValueError('userdata layer is not stacked on the verified base image')
-    stamp = json.loads(STAMP.read_text(encoding='utf-8')) if STAMP.is_file() else {}
+    stamp = json.loads(stamp_file.read_text(encoding='utf-8')) if stamp_file.is_file() else {}
     if stamp.get('content_sha256') != summary['content_sha256']:
         raise ValueError('userdata layer was built from a different file system; rebuild it')
-    return {'layer': str(LAYER), 'backing': backing, 'partition_offset': offset, 'partition_bytes': partition,
+    return {'layer': str(layer), 'kind': kind, 'fixture_files': sorted(FIXTURES[kind]), 'backing': backing,
+            'partition_offset': offset, 'partition_bytes': partition,
             'filesystem': summary, 'allocated_bytes': info[0].get('actual-size'),
             'synthetic': 'empty ext4 userdata generated by Emulation/userdata.py (not original data)'}
 
 
 if __name__ == '__main__':
-    print(json.dumps(emmc.receipt(build('--force' in sys.argv), prefix='userdata'), indent=1))
+    chosen = next((arg for arg in sys.argv[1:] if arg in FIXTURES), 'ext4')
+    print(json.dumps(emmc.receipt(build(chosen, '--force' in sys.argv), prefix='userdata'), indent=1))

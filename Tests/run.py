@@ -23,7 +23,7 @@ import struct
 import tempfile
 from Kernel import fdt
 from Kernel.kallsyms import Kallsyms, printk_records
-from Emulation.stock import classify
+from Emulation.stock import classify, passive_console
 
 
 class ProtocolTests(unittest.TestCase):
@@ -693,6 +693,20 @@ class StockToolTests(unittest.TestCase):
         self.assertEqual('android-surfaceflinger', oops['stage'])
         self.assertEqual('kernel oops: Unable to handle kernel NULL pointer dereference at virtual address 00000008; '
                          'PC is at sprd_cam_pw_on+0x50/0x27c', oops['blocker'])
+        # Long runs wrap the 1 MiB ring: early stages come from the passive console, never from typed-command output
+        recording = (b'[    0.000000] Booting Linux on physical CPU 0x0\n'
+                     b'[    1.000000] init: init first stage started!\n'
+                     b'console:/ $ \n'
+                     b'init: processing action (sys.boot_completed=1)\n')
+        tap = {'commands_sent': [[1.0, 'getprop']], 'trigger': 'console:/'}
+        ring = ["[  600.000000] <6> init: starting service 'surfaceflinger'..."]
+        wrapped = classify(ring, [], [], passive_console(recording, tap))
+        self.assertEqual(['kernel-start', 'android-first-stage', 'android-surfaceflinger'], wrapped['stages'])
+        self.assertEqual('android-surfaceflinger', wrapped['stage'])
+        self.assertEqual(recording[:12].decode(), passive_console(recording, dict(tap, input_offset=12)))
+        self.assertEqual(recording.decode(), passive_console(recording, None))
+        self.assertEqual(recording.decode(), passive_console(recording, {'commands_sent': [], 'trigger': 'x'}))
+        self.assertIn('android-boot-completed', classify([], [], [], passive_console(recording))['stages'])
 
     def test_k706_bootargs_allowlist(self):
         from Emulation.stock import k706_bootargs
@@ -763,6 +777,31 @@ class StockToolTests(unittest.TestCase):
             backup = blocks[group * 32768][:1024]
             self.assertEqual(sb[:0x5A], backup[:0x5A])
             self.assertEqual(group, struct.unpack_from('<H', backup, 0x5A)[0])
+        # Diagnostic fixture: one legacy persistent property file, nothing else changes
+        from Emulation.userdata import FIXTURES
+        self.assertEqual({'/property/persist.logd.logpersistd': b'logcatd'}, FIXTURES['ext4-logcat'])
+        fixture_blocks, fixture = make_ext4(size, FIXTURES['ext4-logcat'])
+        self.assertEqual((summary['free_inodes'] - 2, summary['free_blocks'] - 2),
+                         (fixture['free_inodes'], fixture['free_blocks']))
+
+        def entries_of(block):
+            found, position = [], 0
+            while position < BLOCK:
+                ino, rec_len, name_len, kind = struct.unpack_from('<IHBB', block, position)
+                found.append((ino, block[position + 8:position + 8 + name_len].decode(), kind))
+                position += rec_len
+            return found
+
+        fixture_root = entries_of(fixture_blocks[fixture['root_block']])
+        self.assertEqual((12, 'property', 2), fixture_root[-1])
+        table = fixture_blocks[first_table]
+        directory_block = struct.unpack_from('<I', table[11 * 256:12 * 256], 0x28)[0]
+        self.assertEqual([(12, '.', 2), (2, '..', 2), (13, 'persist.logd.logpersistd', 1)],
+                         entries_of(fixture_blocks[directory_block]))
+        file_inode = table[12 * 256:13 * 256]
+        self.assertEqual((0o100600, 7), (struct.unpack_from('<H', file_inode, 0)[0],
+                                         struct.unpack_from('<I', file_inode, 4)[0]))
+        self.assertEqual(b'logcatd', fixture_blocks[struct.unpack_from('<I', file_inode, 0x28)[0]][:7])
 
     def test_k706_qemu_models_contract(self):
         qemu = DEV / 'Emulation/QEMU'
@@ -774,15 +813,50 @@ class StockToolTests(unittest.TestCase):
             self.assertIn(address, machine)
         systimer = (qemu / 'src/hw/timer/sprd_systimer.c').read_text(encoding='utf-8')
         self.assertIn('#define R_VALUE_SHDW    0x0c', systimer)
+        glb = (qemu / 'src/hw/misc/sprd_glb.c').read_text(encoding='utf-8')
+        glb_header = (qemu / 'src/include/hw/misc/sprd_glb.h').read_text(encoding='utf-8')
+        self.assertIn('#define SPRD_GLB_SET_ALIAS  0x1000', glb_header)     # sprd_regmap_mmio_update_bits
+        self.assertIn('#define SPRD_GLB_CLR_ALIAS  0x2000', glb_header)
+        self.assertIn('#define SPRD_GLB_PD_OFF     7', glb_header)          # sprd_cam_pw_off waits for 7 << ctz
+        self.assertIn('LOG_UNIMP', glb)                                     # unmodelled registers stay visible
+        for token in ('K706_PD_MM_CTRL         0x24', 'K706_PD_MM_FORCE        0x02000000',
+                      'K706_PD_MM_STATUS       0x10c', 'K706_PD_MM_STATUS_MASK  0x00ff0000'):
+            self.assertIn(token, machine)
         sdhc = (qemu / 'patches/0002-hw-sd-sdhci-unisoc-sdhc-r11p1.patch').read_text(encoding='utf-8')
         for token in ('SDHCI_QUIRK_AUTO_CMD23', 'sdhci_send_auto_cmd23', 'SDHC_TRNS_ACMD23', 'SPRD_SDHC_RST_EMMC',
                       'SDHCI_QUIRK_ADMA2_V4_128BIT', 's->sdmasysad = sp->blkcnt32;'):
             self.assertIn(token, sdhc)
         build = (qemu / 'patches/0001-hw-arm-k706-machine-and-sprd-uart-build.patch').read_text(encoding='utf-8')
         self.assertIn("files('sprd_systimer.c')", build)
+        self.assertIn("system_ss.add(when: 'CONFIG_K706', if_true: files('sprd_glb.c'))", build)
         self.assertIn("'--disable-plugins'", (qemu / 'k706qemu.py').read_text(encoding='utf-8'))
         fallback = (qemu / 'patches/0003-scripts-symlink-install-tree-windows-fallback.patch').read_text(encoding='utf-8')
         self.assertIn('ERROR_PRIVILEGE_NOT_HELD = 1314', fallback)
+
+    def test_console_tap_types_commands_after_trigger(self):
+        import socket
+        from Emulation.console_tap import ConsoleTap
+        tap = ConsoleTap(['getprop ro.debuggable'], trigger='console:/')
+        tap.start()
+        host, port = tap.endpoint.split(':')[1:]
+        typed = bytearray()
+        with socket.create_connection((host, int(port)), timeout=10) as guest:
+            guest.settimeout(0.2)
+            guest.sendall(b'[    1.0] kernel line\r\n')
+            time.sleep(0.3)
+            self.assertEqual(b'', typed)                                 # nothing typed before the trigger
+            guest.sendall(b'console:/ $ ')
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and not typed.endswith(b'\n') or len(typed) < 5:
+                try:
+                    typed.extend(guest.recv(4096))
+                except socket.timeout:
+                    if time.monotonic() > deadline:
+                        break
+        summary = tap.stop()
+        self.assertEqual(b'\ngetprop ro.debuggable\n', bytes(typed))
+        self.assertEqual(b'[    1.0] kernel line\r\nconsole:/ $ ', bytes(tap.data))
+        self.assertEqual((True, 0, None), (summary['connected'], summary['commands_pending'], summary['error']))
 
     @unittest.skipUnless(sys.platform == 'win32', 'Windows 8.3 short names')
     def test_windres_wrapper_rewrites_spaced_paths(self):
@@ -872,6 +946,13 @@ class StockBaselineTests(unittest.TestCase):
         clock = struct.unpack('>I', tree.find('/k706-clk26m').get('phandle'))[0]
         self.assertEqual([clock] * 3, tree.find('/soc/ap-apb/serial@70000000').cells('clocks'))
         self.assertEqual([clock] * 3, tree.find('/soc/ap-apb/sdio@71400000').cells('clocks'))
+        ahb = struct.unpack('>I', tree.find('/k706-clk-mm-ahb').get('phandle'))[0]
+        mtx = struct.unpack('>I', tree.find('/k706-clk-mm-mtx').get('phandle'))[0]
+        self.assertEqual([clock, clock, ahb, clock, mtx, clock, clock], tree.find('/soc/mm/mm_domain').cells('clocks'))
+        for name in ('/k706-clk-mm-ahb', '/k706-clk-mm-mtx'):      # sprd_campw_probe needs a parent
+            self.assertEqual('fixed-factor-clock', tree.find(name).text('compatible'))
+            self.assertEqual([clock], tree.find(name).cells('clocks'))
+        self.assertIn('/soc/mm/mm_domain', enabled)
         self.assertFalse(tree.find('/soc/ap-apb/sdio@71400000').has('vmmc-supply'))
         self.assertEqual('sprd,sdhc-r11p1', tree.find('/soc/ap-apb/sdio@71400000').text('compatible'))
         self.assertEqual(['/soc/aon/mailbox@320a0000'], list(K706_REMOVE))
@@ -937,9 +1018,13 @@ class StockBaselineTests(unittest.TestCase):
         runs = [r for r in self.k706_runs('ext4') if max(s['t'] for s in r['samples']) >= 290]
         self.assertTrue(runs)
         run = runs[-1]
+        with zipfile.ZipFile(LOCAL / 'S3.zip') as archive:
+            recording = archive.read(run['token'] + 'console.log')
+        stages = classify(run['dmesg'], run['vsm_log'], run.get('frames', []),
+                          passive_console(recording, run.get('console_tap')))['stages']
         for stage in ('kernel-emmc', 'kernel-gpt', 'android-super-mapped', 'android-first-stage-mount',
-                      'android-second-stage'):
-            self.assertIn(stage, run['stages'])
+                      'android-second-stage', 'android-zygote'):
+            self.assertIn(stage, stages)
         text = self.console(run)
         for marker in ('mmcblk0: mmc0:0001', 'mmcblk0: p1 ', 'Created logical partition system on device /dev/block/dm-',
                        "Switching root to '/system'", 'init second stage started',

@@ -2,30 +2,33 @@
 
 [Guida pubblica](README.md) · [Roadmap](ROADMAP.md) · [Logbook](LOGBOOK.md) · [Stato](PROJECT_STATUS.md) · [Esiti](Documentation/TEST_RESULTS.md)
 
-## Checkpoint 3d · ripresa con «continua» (16 dicembre 2026)
+## Checkpoint 3e · ripresa con «continua» (16–17 dicembre 2026)
 
-Stato nel commit successivo a `b5de7e5` (vedere `git log`). Nessun processo in esecuzione. Binari QEMU, alberi sorgente, eMMC base, layer `userdata` e overlay delle corse restano in `Local/` (non versionati).
+Stato nel commit successivo a `7ec8924` (vedere `git log`). Nessun processo in esecuzione. Binari QEMU (`eb79a2a3…5eaf`), alberi sorgente, eMMC base, layer `userdata` e overlay delle corse restano in `Local/` (non versionati).
 
-**Verificato:** QEMU 11.1.4 personalizzato (patch 0000–0003, wrapper `windres`) e macchina `k706`. Con kernel 4.14.133 e ramdisk originali: S3 (eMMC + GPT originale tramite `sprd-sdhcr11`), S4–S5 (partizioni logiche del `super` originale, switch-root), S6 (second-stage init). Con `/data` ext4 sintetica (`Emulation/userdata.py`): Zygote avviato (S7 parziale). Con `--mttcg --smp 4`: azioni `boot`, classi HAL/core e **surfaceflinger** a 265 s. Relay verso il firmware QF05 originale verificato da solo. Lettore post-mortem di `/data` (`Emulation/datafs.py`), ora integrato nelle ricevute.
+**Verificato:** QEMU 11.1.4 personalizzato (patch 0000–0003, wrapper `windres`) e macchina `k706` con UART SPRD, SDHC r11p1 + eMMC, contatori AON e il nuovo modello `sprd-glb` (PMU APB `0x327e0000` con dominio MM, MM AHB `0x62200000`). Con kernel 4.14.133 e ramdisk originali: S3–S6, Zygote e surfaceflinger (S7 parziale, `--mttcg --smp 4`). Dominio camera acceso e spento dal driver originale, nessun Oops (`E-S3-CAMPW`). Console originale su `ttyS1` con percorso RX verificato: `Emulation/console_tap.py` digita comandi dopo `console:/` (`E-S3-UART-RX`); primo logcat (4.958 righe) e getprop (`E-S3-LOGCAT`). Relay verso il firmware QF05 originale verificato da solo.
 
-**Blocco attuale (S7→S8):** a 311 s Oops per dereferenziazione NULL in `sprd_cam_pw_on+0x50` (modulo vendor `sprd_camera.ko`, processo HAL camera): il dominio di alimentazione camera non ha modello e il suo nodo è disabilitato, ma il modulo registra comunque il dispositivo. Con `panic_on_oops` il kernel si ferma (`E-S3-MTTCG`, ricevuta `stock/k706-1797425392496727100`). Prima di intervenire: leggere il nodo DT del dominio camera e i registri usati da `sprd_cam_pw_on` (disassemblato con l’helper già usato per `mbox_init`), decidere se modellare il dominio (registri globali PMU/AON con stati di accensione) o evitare l’apertura del dispositivo senza modificare le immagini originali. Documentare la scelta come per `K706_REMOVE`.
+**Blocco attuale (S8):** l’HWC 2.1 UNISOC cerca `/dev/dri`, che manca perché DPU, DSI, D-PHY e pannello non hanno modello; esce con stato 1, il suo `onrestart` riavvia surfaceflinger e quello di surfaceflinger riavvia zygote ogni 25–40 s, prima che il preload termini: nessun system_server (`E-S3-HWC-DRM`). McuManagerService (pacchetto privilegiato `com.qf.framework`, apre `/dev/ttyS0` al caricamento della classe) dipende da system_server, quindi S10 attende S8/S9.
 
-**Distinzioni da mantenere:** kernel e ramdisk originali non modificati; monitor EL3 scritto per il banco; DT derivato dal DT originale con modifiche elencate in ogni ricevuta (`dtb_edits`); eMMC = modello QEMU con copie delle partizioni originali; `/data` sintetica; nessun TEE (keymaster in abort); MTTCG non deterministico.
+**Piano:**
+1. **W-32** · modello del sottosistema display per il driver DRM originale: leggere nel DT originale i nodi `display-subsystem`, DPU, DSI, D-PHY, pannello e IOMMU del display; ricavare dal binario (kallsyms + disassemblato) i registri letti nel probe e nell’inizializzazione; modellare solo ciò che serve, con `sprd-glb` per i registri globali e log di ogni accesso non modellato. Obiettivo: `/dev/dri/card0` creato dal driver originale e HWC inizializzato senza riavvii; uscita video su una console QEMU se praticabile. Nessuna identità di pannello inventata: usare quella del DT/firmware originale o dichiarare la sostituzione.
+2. **W-33** · solo dopo W-32, quando SurfaceFlinger arriva a RenderEngine: la Mali-G52 non è emulabile; un renderer software (per esempio SwiftShader) è una modifica di Strategia C da dichiarare, selezionabile per corsa e con lo stack Mali originale come controllo negativo. Eventuali download vanno autorizzati.
+3. S8 (`sys.boot_completed`), S9 (servizi QF), S10 (`--mcu firmware`: McuManagerService ↔ `ttyS0` ↔ firmware QF05), S13.
+
+**Distinzioni da mantenere:** kernel e ramdisk originali non modificati; monitor EL3 scritto per il banco; DT derivato dal DT originale con modifiche elencate in ogni ricevuta (`dtb_edits`); eMMC = modello QEMU con copie delle partizioni originali; `/data` sintetica; nessun TEE (keymaster in abort); MTTCG non deterministico; la console tap digita solo i comandi indicati.
 
 **Comandi di ripresa:**
 
 ```powershell
 py -3.11 -B Emulation/QEMU/k706qemu.py status
 py -3.11 -B Emulation/QEMU/k706qemu.py test
-py -3.11 -B Emulation/stock.py --profile k706 --seconds 600 --smp 4 --mttcg     # stato attuale (Oops a ~311 s)
+py -3.11 -B Emulation/stock.py --profile k706 --seconds 660 --smp 4 --mttcg --console-cmd "logcat -v threadtime -b all &"
 py -3.11 -B Emulation/stock.py --profile k706 --seconds 90 --userdata blank      # controllo negativo /data
 py -3.11 -B Emulation/datafs.py                                                  # /data dell'ultima corsa
 py -3.11 -B Tests/run.py ; py -3.11 -B Tests/run.py --public
 ```
 
-Le corse lunghe superano il limite di un singolo comando: lanciarle in background (`exec_command`) e leggere poi la ricevuta `stock/k706-*` in `Local/S3.zip` (`console.log`, `mmio.log`, `vsm.log`, `data/…`). Dopo modifiche a `Emulation/QEMU/src` o alle patch: `prepare` (incrementale) e `build`; evitare nuovi simboli Kconfig (ricompilazione completa ~30 min).
-
-**Poi:** S8 (`sys.boot_completed`, System Server; `packages.xml` in `/data/system` come indizio), S9 (servizi QF), S10 (`--mcu firmware`: traffico reale McuManagerService ↔ `ttyS0` ↔ firmware QF05), S13 (confronto `-icount` sulla macchina `k706`).
+Le corse lunghe superano il limite di un singolo comando: lanciarle in background (`exec_command`) e leggere poi la ricevuta `stock/k706-*` in `Local/S3.zip` (`console.log` con logcat, `mmio.log` con gli accessi non modellati, `vsm.log`, `data/…`). Dopo modifiche a `Emulation/QEMU/src` o alle patch: `prepare` (incrementale) e `build`; evitare nuovi simboli Kconfig (ricompilazione completa ~30 min).
 
 ## Punto di ripresa · sessione 3
 

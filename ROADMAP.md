@@ -17,10 +17,12 @@ Configurazioni mantenute: **STOCK** (Android 10 + Linux 4.14.133 originali), **A
 3. **W-28 · UART SPRD:** console originale su `ttyS1` e canale MCU su `ttyS0` collegato al firmware QF05 in Unicorn, senza risposte sintetiche.
 4. **W-29 · Quattro configurazioni:** selettore nel pannello, overlay indipendenti e classificazione differenziale dei guasti.
 5. **W-30 · Kernel 4.14 ricostruito:** solo come ripiego dichiarato, se il binario originale non può proseguire.
+6. **W-32 · Sottosistema display:** DPU, DSI, D-PHY, pannello e IOMMU del display agli indirizzi originali, perché il driver DRM originale crei `/dev/dri/card0` e l’HWC UNISOC si inizializzi.
+7. **W-33 · EGL/GLES senza GPU:** la Mali-G52 non ha un modello di emulazione; un renderer software è una modifica di Strategia C, selezionabile e con lo stack originale come controllo negativo.
 
 **Criterio di uscita:** ogni checkpoint da S0 a S13 della [milestone STOCK](Documentation/MILESTONES.md) è dimostrato da una ricevuta. Il first-stage init da solo **non** completa la baseline.
 
-**Stato al 16 dicembre (3c):** QEMU personalizzato compilato; sulla macchina `k706` il kernel originale rileva eMMC e GPT, il first stage monta le partizioni logiche del `super` originale, il second stage avvia i servizi e, con `/data` sintetica, Zygote (S3–S6 verificati, S7 parziale). Prossimo: S8 (`sys.boot_completed`), S9–S10 (servizi QF e `ttyS0` verso il firmware QF05). Istruzioni nel [passaggio di consegne](CHATGPT_HANDOFF.md).
+**Stato al 16 dicembre (3e):** sulla macchina `k706` il kernel originale rileva eMMC e GPT, il first stage monta le partizioni logiche del `super` originale, il second stage avvia i servizi e, con `/data` sintetica, Zygote e surfaceflinger; il dominio camera è modellato e il logcat dell’Android originale si legge dalla console (S3–S6 verificati, S7 parziale). S8 è bloccato: l’HWC UNISOC non trova un dispositivo DRM e i suoi riavvii fermano surfaceflinger e Zygote. Prossimo: W-32, poi W-33, S8–S10. Istruzioni nel [passaggio di consegne](CHATGPT_HANDOFF.md).
 
 ### A · Portare Android 16 sul banco — W-09, W-23, W-10
 
@@ -50,7 +52,7 @@ Configurazioni mantenute: **STOCK** (Android 10 + Linux 4.14.133 originali), **A
 
 | ID | Stato | Evidenza disponibile o condizione mancante |
 |---|---|---|
-| MS · Baseline STOCK | Parziale | S0–S6 verificati (eMMC, partizioni logiche, second-stage init sulla macchina `k706`); S7 parziale (Zygote avviato); S8–S13 aperti |
+| MS · Baseline STOCK | Parziale | S0–S6 verificati (eMMC, partizioni logiche, second-stage init sulla macchina `k706`); S7 parziale (Zygote e surfaceflinger avviati); S8 bloccato dal sottosistema display; S9–S13 aperti |
 | M0 · Inventario | **Verificato** | 47 immagini controllate e 10.710 file iniziali invariati |
 | M1 · Contratto hardware | Parziale | Estrazione eseguita; restano dipendenze dei servizi, permessi e compatibilità ABI |
 | M2 · Linux virtuale | **Verificato** | Avvio ARM64, Binder e UART dedicata; I/O completo per Android ancora aperto |

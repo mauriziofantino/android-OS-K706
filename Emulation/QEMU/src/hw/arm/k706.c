@@ -13,6 +13,8 @@
  *   0x12000000  GICv3 distributor; 0x12040000 redistributors (0x20000 each)   original
  *   0x32040000  AON sysfrt counter, 32768 Hz, 64 bits ("sprd,sysfrt-timer")  original
  *   0x322e0000  AON syst counter, 1 kHz, 32 bits ("sprd,syst-timer")         original
+ *   0x327e0000  PMU APB global registers (syscon) + MM power-domain rule      original
+ *   0x62200000  MM AHB global registers (syscon)                              original
  *   0x70000000  SPRD UART0, ttyS0 (MCU link, serial 0), GIC SPI 2             original
  *   0x70100000  SPRD UART1, ttyS1 (console, serial 1), GIC SPI 3              original
  *   0x71400000  UNISOC SDHC r11p1 (eMMC: -drive if=sd,index=0), GIC SPI 10    original
@@ -47,6 +49,7 @@
 #include "hw/char/pl011.h"
 #include "hw/char/sprd_uart.h"
 #include "hw/intc/arm_gicv3_common.h"
+#include "hw/misc/sprd_glb.h"
 #include "hw/sd/sd.h"
 #include "hw/sd/sdhci.h"
 #include "hw/timer/sprd_systimer.h"
@@ -74,6 +77,19 @@ struct K706MachineState {
 #define K706_GICR_SIZE          0x100000
 #define K706_AON_SYSFRT         0x32040000
 #define K706_AON_SYST           0x322e0000
+#define K706_PMU_APB            0x327e0000
+#define K706_PMU_APB_SIZE       0x10000
+#define K706_MM_AHB             0x62200000
+#define K706_MM_AHB_SIZE        0x100000
+/*
+ * MM (camera/ISP) power domain as used by the original sprd_cam_pw_on/off
+ * through the mm_domain node: force_shutdown = PMU 0x24 bit 25, state field =
+ * PMU 0x10c bits 23:16. The domain starts off (force_shutdown set).
+ */
+#define K706_PD_MM_CTRL         0x24
+#define K706_PD_MM_FORCE        0x02000000
+#define K706_PD_MM_STATUS       0x10c
+#define K706_PD_MM_STATUS_MASK  0x00ff0000
 #define K706_UART0              0x70000000
 #define K706_UART1              0x70100000
 #define K706_SDHC_EMMC          0x71400000
@@ -167,6 +183,28 @@ static void k706_create_systimer(hwaddr base, uint32_t freq_hz, bool wide)
 
     qdev_prop_set_uint32(dev, "frequency", freq_hz);
     qdev_prop_set_bit(dev, "wide", wide);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
+}
+
+/*
+ * Global register blocks reached through syscon regmaps; only the registers
+ * with a rule have behaviour, every other register is logged storage.
+ */
+static void k706_create_glb(hwaddr base, uint32_t size, const char *label,
+                            bool mm_power_domain)
+{
+    DeviceState *dev = qdev_new(TYPE_SPRD_GLB);
+
+    qdev_prop_set_string(dev, "label", label);
+    qdev_prop_set_uint32(dev, "size", size);
+    if (mm_power_domain) {
+        qdev_prop_set_uint32(dev, "pd-ctrl", K706_PD_MM_CTRL);
+        qdev_prop_set_uint32(dev, "pd-force", K706_PD_MM_FORCE);
+        qdev_prop_set_uint32(dev, "pd-status", K706_PD_MM_STATUS);
+        qdev_prop_set_uint32(dev, "pd-status-mask", K706_PD_MM_STATUS_MASK);
+        qdev_prop_set_uint32(dev, "pd-ctrl-reset", K706_PD_MM_FORCE);
+    }
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
 }
@@ -276,6 +314,8 @@ static void k706_init(MachineState *machine)
     k706_create_gic(kms, sysmem);
     k706_create_systimer(K706_AON_SYSFRT, 32768, true);
     k706_create_systimer(K706_AON_SYST, 1000, false);
+    k706_create_glb(K706_PMU_APB, K706_PMU_APB_SIZE, "pmu-apb", true);
+    k706_create_glb(K706_MM_AHB, K706_MM_AHB_SIZE, "mm-ahb", false);
     k706_create_sprd_uart(kms, K706_UART0, K706_SPI_UART0, serial_hd(0));
     k706_create_sprd_uart(kms, K706_UART1, K706_SPI_UART1, serial_hd(1));
     k706_create_emmc(kms);

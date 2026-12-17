@@ -1,5 +1,15 @@
 # Change log
 
+## 0.3.3 · 2026-12-16 UTC · checkpoint 3e
+
+- New QEMU device `sprd-glb` (`Emulation/QEMU/src/hw/misc/sprd_glb.c`): UNISOC global register block with SET/CLR aliases, an optional power-domain rule and logging of the first access to every unmodelled register. Mapped on `k706` at PMU APB `0x327e0000` (MM power domain) and MM AHB `0x62200000`; built under `CONFIG_K706` without a new Kconfig symbol.
+- Derived DT keeps the PMU/MM syscon nodes and `/soc/mm/mm_domain`, with fixed-factor clocks `/k706-clk-mm-ahb` and `/k706-clk-mm-mtx` (the camera power probe stops silently when `clk_get_parent()` is NULL). The vendor camera driver now powers its domain on and off instead of dereferencing NULL.
+- New console tap (`Emulation/console_tap.py`): serial 1 goes to a loopback recorder; `stock.py --console-cmd` (repeatable) and `--console-trigger` type commands into the stock shell. First use captured logcat and getprop from the original Android and verified the SPRD UART receive path.
+- `Emulation/userdata.py` fixtures (`ext4`, diagnostic `ext4-logcat`); `stock.py --userdata ext4|ext4-logcat|blank`; `/data` collected for every non-blank run.
+- Stage classifier also reads the passive console, because long runs wrap the 1 MiB printk ring.
+- Finding: STOCK S8 is blocked by graphics. The UNISOC HWC finds no DRM device and its restarts cascade to surfaceflinger and zygote (new tasks W-32 display subsystem model, W-33 labelled EGL/GLES fallback).
+- Tests: 73-test lab suite and 28-test public profile.
+
 ## 0.3.2 · 2026-12-16 UTC
 
 - Custom QEMU 11.1.4 now configures and builds on Windows below a path with spaces: venv/meson 8.3 mixed paths (patch 0000), `--disable-plugins`, symlink-privilege fallback for `qemu-bundle` (new patch 0003), `windres` wrapper (`Emulation/QEMU/tools/k706-windres.py`), incremental `configure` (objects kept unless `--fresh`), per-device `test` probes.

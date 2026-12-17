@@ -4,6 +4,28 @@
 
 Diario in ordine cronologico inverso. Le date delle prove seguono i registri UTC del laboratorio. I riferimenti `E-…` rimandano al [registro delle evidenze](Documentation/EVIDENCE_REGISTER.csv). I dati grezzi restano locali: un riferimento a una traccia non indica che l’archivio sia distribuito da GitHub.
 
+## 2026-12-16 · Sessione 3d — Dominio camera, console e primo logcat
+
+**Base:** `7ec8924` · **Attività:** W-28, W-31, nuove W-32 e W-33 · **Milestone:** MS (S7 parziale, S8 bloccato).
+
+**Obiettivo:** superare l’Oops di `sprd_cam_pw_on`, osservare Zygote e System Server e capire il primo ostacolo verso `sys.boot_completed`.
+
+| Passo | Osservazione | Decisione / correzione |
+|---|---|---|
+| Dominio camera | `sprd_campw_init` legge PMU APB `0x327e0000` (force-shutdown `0x24` bit 25, stato `0x10c` maschera `0x00ff0000`) e scrive MM AHB `0x62200000` | Nuovo modello `sprd-glb`: memoria a 32 bit, alias SET/CLR, regola del dominio MM (stato 0 acceso, 7 spento), primo accesso a ogni registro non modellato registrato. Nessun nuovo simbolo Kconfig: build incrementale di 103 s |
+| 1ª corsa | Niente Oops, ma `sprd_cam_pw_on … ret -2`: il probe si interrompe in silenzio se `clk_get_parent()` è NULL (`E-S3-CAMPW-CLK`) | Due clock fixed-factor ×1 nel DT derivato per AHB e matrice MM, figli del 26 MHz |
+| 2ª corsa | `cam power init end`; a 324 s `sprd_cam_pw_on … Done, uses: 1`, poi `pw_off … Done`; nessun panic in 600 s (`E-S3-CAMPW`) | Problema noto 28 risolto. L’innesco di `logcatd` con la proprietà persistente arriva solo a 428 s: troppo tardi |
+| Console | Il servizio `console` dello stock parte a 209 s su `ttyS1` (`console:/`) | Nuovo `console_tap.py`: registra ogni byte e, solo se richiesto, digita comandi dopo il prompt, come su una UART di debug. Nessuna immagine modificata |
+| 3ª corsa (660 s) | Comandi ricevuti ed eseguiti tramite il percorso RX dell’UART SPRD (`E-S3-UART-RX`); 4.958 righe di logcat e getprop (`E-S3-LOGCAT`) | Primo logcat dell’Android originale sul banco |
+| Diagnosi S8 | HWC 2.1 UNISOC: `Failed to open dri`, `Can't initialize drm object -19`, uscita con stato 1. `onrestart` riavvia surfaceflinger e quindi zygote: 7 uscite HWC e 8 avvii di zygote; il preload non finisce mai, nessun system_server (`E-S3-HWC-DRM`) | Serve il sottosistema display (DPU, DSI, D-PHY, pannello, IOMMU del display): nuova W-32. Dopo, SurfaceFlinger richiederà EGL/GLES: la Mali-G52 non è emulabile, ripiego software dichiarato come Strategia C (W-33) |
+| Classificatore | Il ring printk da 1 MiB si riavvolge nelle corse lunghe: una ricevuta ha registrato solo le tappe Android | Tappe lette anche dalla console passiva, mai dall’output dei comandi digitati (`E-S3-CLASSIFY`); ricevuta storica lasciata invariata |
+
+**Osservazioni da non sovrainterpretare:** `ro.debuggable=0` ma `console` attivo e `ro.bootmode=unknown` (manca il parametro di boot-mode nel banco, file rc di calibrazione e fabbrica che avviano la console); keymaster e `vendor.rpmbproxy` falliscono in assenza del TEE. Nessuna conclusione sulla sicurezza dell’unità fisica.
+
+**Regressione:** 73 su 73 in laboratorio, 27 → 28 nel profilo pubblico (`E-S3-REG5`).
+
+**Prossimo passo:** W-32, modello del sottosistema display per il driver DRM originale, così che l’HWC originale si inizializzi senza riavvii; poi la decisione su EGL (W-33) quando SurfaceFlinger arriva a RenderEngine.
+
 ## 2026-12-16 · Sessione 3c — Macchina `k706`: Android 10 originale fino a Zygote
 
 **Base:** `78117b6` · **Attività:** W-25, W-26, W-27, W-28, nuova W-31 · **Milestone:** MS (STOCK S3–S6 verificati, S7 parziale).

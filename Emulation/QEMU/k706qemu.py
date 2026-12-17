@@ -357,6 +357,7 @@ def test():
     # Sysbus devices are not user-creatable, so `-device help` does not list them; ask each type directly.
     checks['devices'] = {}
     for name, expected in (('sprd-uart', 'clock-frequency'), ('sprd-sdhc-r11p1', 'hcver'),
+                           ('sprd-systimer', 'frequency'), ('sprd-glb', 'pd-ctrl'),
                            ('emmc', 'boot-partition-size')):
         probe = subprocess.run([str(exe), '-device', f'{name},help'], capture_output=True, text=True, timeout=60)
         checks['devices'][name] = probe.returncode == 0 and expected in probe.stdout

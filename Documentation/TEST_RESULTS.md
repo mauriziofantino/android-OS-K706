@@ -1,5 +1,19 @@
 # Execution receipts · K706 NEXT
 
+## Session 3d/3e · 2026-12-16 UTC
+
+Base `7ec8924`. Target: custom QEMU 11.1.4 machine `k706`, binary `eb79a2a3…5eaf` (adds the `sprd-glb` global-register model at PMU APB `0x327e0000` and MM AHB `0x62200000`); original kernel and ramdisk unmodified; derived DT now keeps `mm_domain` with two fixed-factor clocks. Runs with `--mttcg --smp 4` (not deterministic). Serial 1 goes to the console tap (`Emulation/console_tap.py`), which records every byte and types commands only when asked.
+
+|Test|Result|Scope and exclusions|
+|---|---|---|
+|T-QEMU-BUILD|PASS|Incremental build without new Kconfig symbols (103 s); `test` probes `sprd-uart`, `sprd-sdhc-r11p1`, `sprd-systimer`, `sprd-glb`, `emmc`.|
+|T-STOCK-CAMPW|PASS|`stock/k706-1797433741106515300/` (600 s): camera power domain probed, powered on (`Done, uses: 1`) and off by the original driver; no oops or panic. Earlier attempt with one shared clock kept as evidence (`-2`, E-S3-CAMPW-CLK).|
+|T-STOCK-UART|PARTIAL|TX (console) and now RX: commands typed into the stock shell on `ttyS1` executed (`stock/k706-1797434575336693800/`). `ttyS0` guest traffic still pending S9.|
+|T-STOCK-LOGCAT|PASS|4,958 logcat lines and a getprop/ps snapshot captured through the stock console; no image changed.|
+|T-STOCK-S8|BLOCKED|HWC 2.1 without `/dev/dri` exits 7 times in 660 s; each exit restarts surfaceflinger and zygote; no system_server, no `sys.boot_completed` (E-S3-HWC-DRM).|
+|T-STOCK-ZYGOTE|PARTIAL|Re-checked from the latest 660 s receipt by re-classifying its own ring and passive console (E-S3-CLASSIFY).|
+|T-REG|PASS|73 tests, 0 failures, 0 errors, 0 skips (`test/1797520392642984200/`); T-PUBLIC 28/28.|
+
 ## Session 3c · 2026-12-16 UTC
 
 Base `78117b6`. Target: custom QEMU 11.1.4 machine `k706` (binary `5464a9b0…b937`): UMS512 addresses for GICv3, SPRD UART 0/1, SDHC r11p1 + eMMC, AON counters and DRAM; authored EL3 monitor; DT derived from the **original** runtime DT (edits listed in each receipt). Kernel and ramdisk: original, unmodified. One vCPU, TCG single thread, real time. MCU: not connected in these runs (relay tested separately).

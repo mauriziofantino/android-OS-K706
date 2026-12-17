@@ -95,17 +95,18 @@ def overlay(target, userdata='blank'):
     """Fresh copy-on-write overlay for one run; the base stays unchanged.
 
     userdata='blank' stacks the overlay directly on the base (userdata all zero, the negative control);
-    userdata='ext4' stacks it on the synthetic userdata layer built by Emulation/userdata.py.
+    userdata='ext4' (or the diagnostic 'ext4-logcat') stacks it on a synthetic userdata layer built by
+    Emulation/userdata.py.
     """
     target = Path(target)
     if target.exists():
         target.unlink()
+    from Emulation import userdata as synthetic
     if userdata == 'blank':
         backing = BASE_IMAGE
-    elif userdata == 'ext4':
-        from Emulation import userdata as synthetic
-        synthetic.build()
-        backing = synthetic.LAYER
+    elif userdata in synthetic.FIXTURES:
+        synthetic.build(userdata)
+        backing = synthetic.layer_path(userdata)
     else:
         raise ValueError(userdata)
     qemu_img('create', '-f', 'qcow2', '-F', 'qcow2', '-b', backing, target)

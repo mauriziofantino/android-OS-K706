@@ -167,7 +167,8 @@ def collect(overlay, limit=256 * 1024):
             wanted = path in interesting or path.startswith(('/tombstones/', '/anr/', '/system/dropbox/', '/ylog/',
                                                              '/misc/logd/'))
             if wanted and stat.S_ISREG(mode) and len(files) < 64:
-                files[path] = fs.file_data(inode, limit)
+                # persistent logcat files are the main evidence: keep up to 8 MiB of each
+                files[path] = fs.file_data(inode, 8 << 20 if path.startswith('/misc/logd/') else limit)
         return {'chain': image.chain(), 'entries': len(listing), 'listing': listing}, files
     finally:
         image.close()
