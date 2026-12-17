@@ -358,9 +358,10 @@ def test():
     checks['devices'] = {}
     for name, expected in (('sprd-uart', 'clock-frequency'), ('sprd-sdhc-r11p1', 'hcver'),
                            ('sprd-systimer', 'frequency'), ('sprd-glb', 'pd-ctrl'),
+                           ('sprd-dpu-r4p0', 'dpi-clock-hz'), ('sprd-dsi-r3p1', None),
                            ('emmc', 'boot-partition-size')):
         probe = subprocess.run([str(exe), '-device', f'{name},help'], capture_output=True, text=True, timeout=60)
-        checks['devices'][name] = probe.returncode == 0 and expected in probe.stdout
+        checks['devices'][name] = probe.returncode == 0 and (expected is None or expected in probe.stdout)
     checks['emmc_model'] = checks['devices']['emmc']
     checks['passed'] = checks['machine_k706'] and checks['virt_present'] and all(checks['devices'].values())
     print(json.dumps(checks, indent=1))

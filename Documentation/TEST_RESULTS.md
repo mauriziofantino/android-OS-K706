@@ -1,5 +1,18 @@
 # Execution receipts · K706 NEXT
 
+## Session 3f · 2026-12-17 UTC
+
+Base `c294e7c`. Target: custom QEMU 11.1.4 machine `k706`, binary `100f31bb…1ade` (adds `sprd-dpu-r4p0`, `sprd-dsi-r3p1`, AP AHB and AON PWM global registers); original kernel and ramdisk unmodified; derived DT with `--display dpu` (display nodes kept, fixed display clocks, `sprd,initial-stop-state`, `lcd_name` kept in the boot arguments, ION enabled). MTTCG, 4 vCPU, not deterministic.
+
+|Test|Result|Scope and exclusions|
+|---|---|---|
+|T-QEMU-BUILD|PASS|Incremental build 35.6 s without new Kconfig symbols; `test` probes the two new display devices.|
+|T-STOCK-DRM|PASS|`stock/k706-1797522445424413900/` (50 s): DPU, DSI and GSP bound by the original DRM master, `/dev/dri/card0` (minor 0), panel probe after the PWM backlight; no external abort.|
+|T-STOCK-HWC|PASS|Two 660 s runs: original HWC 2.1 initialises (`SprdDrm:: Init success`, mode 720×1280@60), 0 HWC exits.|
+|T-STOCK-S8|BLOCKED|`stock/k706-1797523347152346500/`: SurfaceFlinger loads `libGLES_mali.so`, Mali base context fails (no GPU), SIGSEGV; 4 surfaceflinger and 4 zygote starts; no system_server.|
+|T-STOCK-DISPLAY-NEG|PASS (negative control)|`--display none` keeps every display node disabled (DT test); the earlier receipts show HWC exiting without `/dev/dri` (E-S3-HWC-DRM).|
+|T-REG|PASS|75 tests, 0 failures, 0 errors, 0 skips (`test/1797524269556650400/`); T-PUBLIC 28/28.|
+
 ## Session 3d/3e · 2026-12-16 UTC
 
 Base `7ec8924`. Target: custom QEMU 11.1.4 machine `k706`, binary `eb79a2a3…5eaf` (adds the `sprd-glb` global-register model at PMU APB `0x327e0000` and MM AHB `0x62200000`); original kernel and ramdisk unmodified; derived DT now keeps `mm_domain` with two fixed-factor clocks. Runs with `--mttcg --smp 4` (not deterministic). Serial 1 goes to the console tap (`Emulation/console_tap.py`), which records every byte and types commands only when asked.

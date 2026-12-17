@@ -11,8 +11,12 @@
  *   0x0f000000  PL011, VSM log (serial 2)                                     secure
  *   0x0f010000  PL061 -> gpio-pwr (pin 0 power-off, pin 1 reset)              secure
  *   0x12000000  GICv3 distributor; 0x12040000 redistributors (0x20000 each)   original
+ *   0x20100000  AP AHB global registers (syscon: DPU/DSI reset, D-PHY enable) original
+ *   0x20300000  DPU r4p0 + DPU MMU (+0x800) + GSP r8p0 (+0x1000), SPI 27/26  original
+ *   0x20400000  MIPI DSI host r3p1 + D-PHY window (storage), SPI 30/31       original
  *   0x32040000  AON sysfrt counter, 32768 Hz, 64 bits ("sprd,sysfrt-timer")  original
  *   0x322e0000  AON syst counter, 1 kHz, 32 bits ("sprd,syst-timer")         original
+ *   0x32260000  AON PWM (backlight, VCOM), registers as storage               original
  *   0x327e0000  PMU APB global registers (syscon) + MM power-domain rule      original
  *   0x62200000  MM AHB global registers (syscon)                              original
  *   0x70000000  SPRD UART0, ttyS0 (MCU link, serial 0), GIC SPI 2             original
@@ -48,6 +52,8 @@
 #include "hw/arm/machines-qom.h"
 #include "hw/char/pl011.h"
 #include "hw/char/sprd_uart.h"
+#include "hw/display/sprd_dpu.h"
+#include "hw/display/sprd_dsi.h"
 #include "hw/intc/arm_gicv3_common.h"
 #include "hw/misc/sprd_glb.h"
 #include "hw/sd/sd.h"
@@ -75,6 +81,18 @@ struct K706MachineState {
 #define K706_GICD               0x12000000
 #define K706_GICR               0x12040000
 #define K706_GICR_SIZE          0x100000
+#define K706_AP_AHB             0x20100000
+#define K706_AP_AHB_SIZE        0x10000
+#define K706_DPU                0x20300000
+#define K706_DSI                0x20400000
+#define K706_AON_PWM            0x32260000
+#define K706_AON_PWM_SIZE       0x10000
+/*
+ * Pixel clock of the original panel (lcds/hx8279_sl101pm32d1720_b06_wuxga,
+ * timing0 clock-frequency), which the original driver requests with
+ * clk_set_rate(clk_dpu_dpi); it only sets the DPU frame period here.
+ */
+#define K706_DPI_CLOCK_HZ       76800000
 #define K706_AON_SYSFRT         0x32040000
 #define K706_AON_SYST           0x322e0000
 #define K706_PMU_APB            0x327e0000
@@ -101,6 +119,10 @@ struct K706MachineState {
 #define K706_SPI_UART0          2
 #define K706_SPI_UART1          3
 #define K706_SPI_SDHC_EMMC      10
+#define K706_SPI_GSP            26
+#define K706_SPI_DPU            27
+#define K706_SPI_DSI0           30
+#define K706_SPI_DSI1           31
 
 #define K706_CNTFRQ_HZ          26000000
 #define K706_EMMC_BOOT_PART     (4 * MiB)
@@ -207,6 +229,28 @@ static void k706_create_glb(hwaddr base, uint32_t size, const char *label,
     }
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
+}
+
+/*
+ * Display path of the original kernel: DPU (with its MMU and the GSP engine in
+ * the same window) and the DSI host. The panel itself has no model.
+ */
+static void k706_create_display(K706MachineState *kms, MemoryRegion *sysmem)
+{
+    DeviceState *dpu = qdev_new(TYPE_SPRD_DPU);
+    DeviceState *dsi = qdev_new(TYPE_SPRD_DSI);
+
+    qdev_prop_set_uint32(dpu, "dpi-clock-hz", K706_DPI_CLOCK_HZ);
+    object_property_set_link(OBJECT(dpu), "memory", OBJECT(sysmem), &error_fatal);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dpu), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dpu), 0, K706_DPU);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dpu), 0, qdev_get_gpio_in(kms->gic, K706_SPI_DPU));
+    sysbus_connect_irq(SYS_BUS_DEVICE(dpu), 1, qdev_get_gpio_in(kms->gic, K706_SPI_GSP));
+
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dsi), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dsi), 0, K706_DSI);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dsi), 0, qdev_get_gpio_in(kms->gic, K706_SPI_DSI0));
+    sysbus_connect_irq(SYS_BUS_DEVICE(dsi), 1, qdev_get_gpio_in(kms->gic, K706_SPI_DSI1));
 }
 
 static void k706_create_emmc(K706MachineState *kms)
@@ -316,6 +360,9 @@ static void k706_init(MachineState *machine)
     k706_create_systimer(K706_AON_SYST, 1000, false);
     k706_create_glb(K706_PMU_APB, K706_PMU_APB_SIZE, "pmu-apb", true);
     k706_create_glb(K706_MM_AHB, K706_MM_AHB_SIZE, "mm-ahb", false);
+    k706_create_glb(K706_AP_AHB, K706_AP_AHB_SIZE, "ap-ahb", false);
+    k706_create_glb(K706_AON_PWM, K706_AON_PWM_SIZE, "aon-pwm", false);
+    k706_create_display(kms, sysmem);
     k706_create_sprd_uart(kms, K706_UART0, K706_SPI_UART0, serial_hd(0));
     k706_create_sprd_uart(kms, K706_UART1, K706_SPI_UART1, serial_hd(1));
     k706_create_emmc(kms);

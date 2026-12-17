@@ -829,6 +829,23 @@ class StockToolTests(unittest.TestCase):
         build = (qemu / 'patches/0001-hw-arm-k706-machine-and-sprd-uart-build.patch').read_text(encoding='utf-8')
         self.assertIn("files('sprd_systimer.c')", build)
         self.assertIn("system_ss.add(when: 'CONFIG_K706', if_true: files('sprd_glb.c'))", build)
+        self.assertIn("system_ss.add(when: 'CONFIG_K706', if_true: files('sprd_dpu.c', 'sprd_dsi.c'))", build)
+        dpu = (qemu / 'src/hw/display/sprd_dpu.c').read_text(encoding='utf-8')
+        dpu_header = (qemu / 'src/include/hw/display/sprd_dpu.h').read_text(encoding='utf-8')
+        for token in ('SPRD_DPU_INT_EN         0x1e0', 'SPRD_DPU_INT_CLR        0x1e4',   # struct dpu_reg of dpu_r4p0
+                      'SPRD_DPU_INT_STS        0x1e8', 'SPRD_DPU_INT_RAW        0x1ec',
+                      'SPRD_DPU_CTRL_UPDATE    (1u << 2)', 'SPRD_DPU_INT_UPDATE     (1u << 4)',
+                      'SPRD_DPU_INT_VSYNC      (1u << 5)', 'SPRD_DPU_MMU            0x800',
+                      'SPRD_MMU_FIRST_VPN      0x1c', 'SPRD_DPU_GSP            0x1000'):
+            self.assertIn(token, dpu_header)
+        self.assertIn('LOG_UNIMP', dpu)                                     # unmodelled registers stay visible
+        self.assertIn('no completion interrupt', dpu)                       # GSP and write-back never invented
+        self.assertIn('LOG_UNIMP', (qemu / 'src/hw/display/sprd_dsi.c').read_text(encoding='utf-8'))
+        for token in ('K706_AP_AHB             0x20100000', 'K706_DPU                0x20300000',
+                      'K706_DSI                0x20400000', 'K706_AON_PWM            0x32260000',
+                      'K706_SPI_GSP            26', 'K706_SPI_DPU            27', 'K706_SPI_DSI0           30',
+                      'K706_SPI_DSI1           31', 'K706_DPI_CLOCK_HZ       76800000'):
+            self.assertIn(token, machine)
         self.assertIn("'--disable-plugins'", (qemu / 'k706qemu.py').read_text(encoding='utf-8'))
         fallback = (qemu / 'patches/0003-scripts-symlink-install-tree-windows-fallback.patch').read_text(encoding='utf-8')
         self.assertIn('ERROR_PRIVILEGE_NOT_HELD = 1314', fallback)
@@ -937,9 +954,11 @@ class StockBaselineTests(unittest.TestCase):
         tree = fdt.Tree.parse(blob)
         self.assertFalse(tree.root.has('serial-number'))
         args = tree.find('/chosen').text('bootargs')
-        for key in ('androidboot.serialno', 'chipid', 'efuse', 'lcd_', 'rfboard', 'pmic.chipid'):
+        for key in ('androidboot.serialno', 'chipid', 'efuse', 'lcd_id', 'lcd_base', 'lcd_size', 'rfboard',
+                    'pmic.chipid'):
             self.assertNotIn(key, args)
         self.assertIn('androidboot.boot_devices=soc/soc:ap-apb/71400000.sdio', args)
+        self.assertIn('lcd_name=hx8279_sl101pm32d1720_b06_wuxga', args)      # consumed by the kernel's sprd_panel
         enabled = {p for p, n in tree.root.walk() if n.has('compatible') and n.text('status') != 'disabled'}
         self.assertTrue(set(K706_KEEP) <= enabled)
         self.assertEqual({'cpu@0', 'cpu@100', 'cpu@200', 'cpu@300'}, {c.name for c in tree.find('/cpus').children})
@@ -959,6 +978,53 @@ class StockBaselineTests(unittest.TestCase):
         self.assertIsNone(tree.find('/soc/aon/mailbox@320a0000'))
         self.assertTrue(any('mbox_init' in e for e in edits))
         self.assertTrue(any('disabled' in e for e in edits))
+        # display profile (default dpu): original display nodes kept, fixed clocks, no boot-loader display state
+        from Emulation.stock import K706_DISPLAY_KEEP, K706_DISPLAY_CLOCKS
+        self.assertTrue(set(K706_DISPLAY_KEEP) | {'/ion'} <= enabled)
+        dpu = tree.find('/soc/ap-ahb/dpu@20300000')
+        self.assertTrue(dpu.has('sprd,initial-stop-state'))
+        phandle = {name: struct.unpack('>I', tree.find('/' + name).get('phandle'))[0] for name, _ in K706_DISPLAY_CLOCKS}
+        sources = [phandle[name] for name, _ in K706_DISPLAY_CLOCKS[:7]]
+        self.assertEqual(sources + [phandle['k706-clk-384m'], phandle['k706-clk-dpi'], clock], dpu.cells('clocks'))
+        self.assertEqual([76800000], tree.find('/k706-clk-dpi').cells('clock-frequency'))
+        self.assertEqual(['clk_parent'] + [f'clk_pwm{i}{s}' for i in range(4) for s in ('', '_eb')],
+                         tree.find('/soc/aon/pwm@32260000').strings('clock-names'))
+        self.assertTrue(any('initial-stop-state' in e for e in edits))
+        blob_none, _ = derive_k706_dtb(load_runtime_dtb(), 2 << 30, 4, 793786, display='none')
+        tree_none = fdt.Tree.parse(blob_none)
+        enabled_none = {p for p, n in tree_none.root.walk() if n.has('compatible') and n.text('status') != 'disabled'}
+        self.assertFalse(set(K706_DISPLAY_KEEP) & enabled_none)          # negative control: no DRM device
+        self.assertIn('/ion', enabled_none)
+
+    def test_k706_display_binds_original_drm(self):
+        runs = [r for r in self.k706_runs('ext4') if r.get('display') == 'dpu']
+        if not runs:
+            self.skipTest('no k706 run with the display profile yet')
+        text = self.console(runs[-1])
+        for marker in ('[drm] DPU is not initialized before entering kernel', 'bound 20300000.dpu',
+                       'bound 20400000.dsi', 'bound sprd-gsp', '[drm] Initialized sprd 1.0.0',
+                       '[drm] panel driver probe success', 'vcom_pwm_probe: success probed!'):
+            self.assertIn(marker, text)
+        self.assertNotIn('Synchronous External Abort', text)
+
+    def test_k706_display_hwc_then_mali(self):
+        runs = [r for r in self.k706_runs('ext4') if r.get('display') == 'dpu'
+                and '/local/tmp/k706-logcat.txt' in r.get('data', {}).get('files', {})]
+        if not runs:
+            self.skipTest('no display run with a logcat file yet')
+        run = runs[-1]
+        with zipfile.ZipFile(LOCAL / 'S3.zip') as archive:
+            logcat = archive.read(run['token'] + 'data/local/tmp/k706-logcat.txt').decode('utf-8', 'replace')
+        text = self.console(run)
+        # the original HWC 2.1 now finds the DRM device and stays up ...
+        self.assertIn('SprdDrm:: Init success', logcat)
+        self.assertNotIn('Init HWComposer failed', logcat)
+        self.assertNotRegex(text, r"vendor\.hwcomposer-2-1' \(pid \d+\) exited")
+        # ... and the next blocker is the GPU: no Mali kbase device behind the original EGL driver
+        self.assertIn('SurfaceFlinger is starting', logcat)
+        self.assertIn('loaded /vendor/lib64/egl/libGLES_mali.so', logcat)
+        self.assertIn('Failed creating base context during opening of kernel driver', logcat)
+        self.assertRegex(text, r"Service 'surfaceflinger' \(pid \d+\) received signal 11")
 
     def test_emmc_base_receipt(self):
         with zipfile.ZipFile(LOCAL / 'S3.zip') as archive:

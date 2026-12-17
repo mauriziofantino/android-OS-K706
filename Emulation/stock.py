@@ -195,7 +195,8 @@ def registers(text):
 class StockRun:
     def __init__(self, profile='vsm', seconds=25.0, smp=1, mem=1024, cpu='cortex-a55',
                  bootargs=DEFAULT_ARGS, samples=(3.0, 10.0), firmware=FIRMWARE, vault=VAULT, icount=False,
-                 mcu='none', userdata='ext4', mttcg=False, console_commands=(), console_trigger='console:/'):
+                 mcu='none', userdata='ext4', mttcg=False, console_commands=(), console_trigger='console:/',
+                 display='dpu'):
         if profile not in ('vsm', 'no-monitor', 'k706'):
             raise ValueError(profile)
         if mttcg and icount:
@@ -209,6 +210,9 @@ class StockRun:
         if userdata not in ('ext4', 'ext4-logcat', 'blank'):
             raise ValueError(userdata)
         self.userdata = userdata
+        if display not in ('dpu', 'none'):
+            raise ValueError(display)
+        self.display = display
         self.mcu, self.relay = mcu, None
         self.image, self.ramdisk = load_stock(firmware)
         self.symbols = Kallsyms.from_image(self.image)
@@ -323,7 +327,8 @@ class StockRun:
                 binary, result['vsm_build'] = build_vsm(folder)
                 (folder / 'vsm.bin').write_bytes(patch_vsm(binary, K706_KERNEL, K706_DTB, **K706_PLATFORM))
                 dtb, result['dtb_edits'] = derive_k706_dtb(load_runtime_dtb(self.firmware), self.mem << 20,
-                                                           self.smp, len(self.ramdisk))
+                                                           self.smp, len(self.ramdisk), self.display)
+                result['display'] = self.display
                 (folder / 'board.dtb').write_bytes(dtb)
                 K706_RUNS.mkdir(parents=True, exist_ok=True)
                 self.overlay = emmc.overlay(K706_RUNS / 'last-stock.qcow2', userdata=self.userdata)
@@ -371,6 +376,11 @@ class StockRun:
                     if boundary < self.seconds:
                         vm.request('cont')
                 result['registers'] = info
+                if self.profile == 'k706' and self.display == 'dpu':
+                    try:                       # scan-out of the DPU model at the end of the run
+                        vm.request('screendump', filename='screen.ppm')
+                    except Exception as exc:
+                        result['screendump_error'] = repr(exc)
                 result['frames'] = self.frame_chain(vm, folder, registers(info).get('X29'))
                 result['printk_state'], records = self.printk(vm, folder)
                 result['dmesg'] = [r.line() for r in records]
@@ -384,7 +394,8 @@ class StockRun:
                 if self.console_tap is not None:
                     result['console_tap'] = self.console_tap.stop()
             logs = {name: (folder / name).read_bytes() for name in
-                    ('vsm.log', 'ns-uart.log', 'console.log', 'ttyS0.log', 'mmio.log', 'ring.bin', 'board.dtb')
+                    ('vsm.log', 'ns-uart.log', 'console.log', 'ttyS0.log', 'mmio.log', 'ring.bin', 'board.dtb',
+                     'screen.ppm')
                     if (folder / name).exists()}
             if self.console_tap is not None:
                 logs['console.log'] = bytes(self.console_tap.data)
@@ -424,7 +435,19 @@ K706_PLATFORM = {'uart': 0x0F000000, 'gpio': 0x0F010000, 'gicd': 0x12000000, 'gi
 K706_KEEP = ('/soc/ap-apb/serial@70000000', '/soc/ap-apb/serial@70100000', '/soc/ap-apb/sdio@71400000',
              '/interrupt-controller@12000000', '/timer', '/psci', '/firmware/android', '/firmware/android/vbmeta',
              '/soc/aon/timer@32040000', '/soc/aon/timer@322e0000',
-             '/soc/syscon@327e0000', '/soc/syscon@62200000', '/soc/mm/mm_domain')
+             '/soc/syscon@327e0000', '/soc/syscon@62200000', '/soc/mm/mm_domain', '/ion')
+# Display path kept with --display dpu: DPU (+MMU, GSP), DSI host, D-PHY and panel, the DRM master, backlight and
+# VCOM PWM users, the AON PWM and the AP AHB syscon with the DPU/DSI resets.
+K706_DISPLAY_KEEP = ('/soc/syscon@20100000', '/soc/ap-ahb/dpu@20300000', '/soc/ap-ahb/gsp@20300000',
+                     '/soc/ap-ahb/iommu@20300000', '/soc/ap-ahb/dsi@20400000', '/soc/ap-ahb/dsi@20400000/panel',
+                     '/soc/ap-ahb/dphy', '/display-subsystem', '/sprd-gsp', '/backlight', '/vcom-pwm',
+                     '/soc/aon/pwm@32260000')
+# Fixed clocks standing in for the AP clock tree on the display path: the DPU source clocks at their nominal
+# rates, the DPU core at the rate dpu_clk_init selects (384 MHz) and the DPI clock at the original panel's
+# pixel clock (lcds/<lcd_name>/display-timings/timing0, requested by the driver with clk_set_rate).
+K706_DISPLAY_CLOCKS = (('k706-clk-96m', 96000000), ('k706-clk-128m', 128000000), ('k706-clk-153m6', 153600000),
+                       ('k706-clk-192m', 192000000), ('k706-clk-256m', 256000000), ('k706-clk-307m2', 307200000),
+                       ('k706-clk-384m', 384000000), ('k706-clk-dpi', 76800000))
 # Nodes deleted (not just disabled) because their vendor code initialises the hardware from an initcall that
 # ignores status = "disabled"; each entry records the evidence that required it.
 K706_REMOVE = {
@@ -438,7 +461,8 @@ K706_BOOTARGS = ('earlycon', 'console', 'init', 'root', 'rw', 'androidboot.hardw
                  'printk.devkmsg', 'androidboot.boot_devices', 'swiotlb', 'androidboot.verifiedbootstate',
                  'androidboot.flash.locked', 'androidboot.vbmeta.device', 'androidboot.vbmeta.avb_version',
                  'androidboot.vbmeta.device_state', 'androidboot.vbmeta.hash_alg', 'androidboot.vbmeta.size',
-                 'androidboot.vbmeta.digest', 'androidboot.vbmeta.invalidate_on_error', 'androidboot.veritymode')
+                 'androidboot.vbmeta.digest', 'androidboot.vbmeta.invalidate_on_error', 'androidboot.veritymode',
+                 'lcd_name')
 
 
 def k706_bootargs(original):
@@ -446,7 +470,7 @@ def k706_bootargs(original):
     return ' '.join(kept + ['loglevel=8'])
 
 
-def derive_k706_dtb(original, ram_bytes, smp, initrd_size):
+def derive_k706_dtb(original, ram_bytes, smp, initrd_size, display='dpu'):
     """Original runtime DT adapted to the k706 machine; returns (blob, edits). Private: stays under Local/."""
     tree = fdt.Tree.parse(original)
     edits = []
@@ -518,6 +542,9 @@ def derive_k706_dtb(original, ram_bytes, smp, initrd_size):
         if len(parent.children) != before:
             edits.append(f'{path}: node removed ({reason})')
     keep = set(K706_KEEP) | {'/k706-clk26m', '/k706-clk-mm-ahb', '/k706-clk-mm-mtx'}
+    edits.append('/ion: kept enabled (software ION allocator; its carveouts are in the original reserved memory)')
+    if display == 'dpu':
+        keep |= derive_k706_display(tree, clk26m, edits)
     ancestors = {'/'.join(p.split('/')[:i]) or '/' for p in keep for i in range(1, p.count('/') + 1)}
     disabled = 0
     for path, node in root.walk():
@@ -529,6 +556,40 @@ def derive_k706_dtb(original, ram_bytes, smp, initrd_size):
             disabled += 1
     edits.append(f'{disabled} other compatible nodes set status = "disabled" (no model)')
     return tree.serialize(), edits
+
+
+def derive_k706_display(tree, clk26m, edits):
+    """Display path for the custom k706 machine (sprd-dpu-r4p0, sprd-dsi-r3p1, sprd-glb AP AHB and PWM)."""
+    root = tree.root
+    phandle = max(struct.unpack('>I', n.get('phandle'))[0] for _, n in root.walk() if n.has('phandle'))
+    clocks = {}
+    for name, rate in K706_DISPLAY_CLOCKS:
+        phandle += 1
+        node = root.child(name, create=True)
+        node.set('compatible', 'fixed-clock')
+        node.set('#clock-cells', 0)
+        node.set('clock-frequency', rate)
+        node.set('clock-output-names', name.replace('-', '_'))
+        node.set('phandle', phandle)
+        clocks[name] = phandle
+    sources = [clocks[name] for name, _ in K706_DISPLAY_CLOCKS[:7]]
+    dpu = tree.find('/soc/ap-ahb/dpu@20300000')
+    # clk_src_96m ... clk_src_384m, clk_dpu_core, clk_dpu_dpi, clk_ap_ahb_disp_eb
+    dpu.set('clocks', sources + [clocks['k706-clk-384m'], clocks['k706-clk-dpi'], clk26m])
+    dpu.set('sprd,initial-stop-state', b'')
+    tree.find('/soc/ap-ahb/gsp@20300000').set('clocks', [clocks['k706-clk-384m'], clocks['k706-clk-384m'], clk26m])
+    tree.find('/soc/ap-ahb/dsi@20400000').set('clocks', [clk26m])
+    pwm = tree.find('/soc/aon/pwm@32260000')
+    pwm.set('clocks', [clk26m] * len(pwm.strings('clock-names')))
+    edits.append('display: kept ' + ', '.join(K706_DISPLAY_KEEP) + ' (sprd-dpu-r4p0, sprd-dsi-r3p1, sprd-glb models)')
+    edits.append('display: fixed clocks ' + ', '.join(f'{n}={r}' for n, r in K706_DISPLAY_CLOCKS) +
+                 ' for the DPU sources/core/DPI and the GSP core; AHB gates (disp_eb, dsi_eb) and the 9 PWM clocks '
+                 '-> k706-clk26m (ap-clk, pll2, apahb-gate and aon gates have no model; clk_set_parent fails with a '
+                 'warning, clk_set_rate(dpi) matches the fixed 76.8 MHz)')
+    edits.append('/soc/ap-ahb/dpu@20300000: sprd,initial-stop-state added (the driver\'s own binding for a kernel '
+                 'entered without boot-loader display initialisation: the bench runs no U-Boot splash, so the DPU '
+                 'starts in reset and the driver resets, initialises and runs it)')
+    return set(K706_DISPLAY_KEEP) | {'/' + name for name, _ in K706_DISPLAY_CLOCKS}
 
 
 def passive_console(data, tap=None):
@@ -629,6 +690,9 @@ def main():
                              'text appears; repeatable')
     parser.add_argument('--console-trigger', default='console:/',
                         help='k706: text that must appear on ttyS1 before each --console-cmd is typed')
+    parser.add_argument('--display', choices=('dpu', 'none'), default='dpu',
+                        help='k706: dpu = display path (DPU/DSI models, display nodes kept); none = display nodes '
+                             'disabled as before (negative control: no DRM device)')
     parser.add_argument('--mttcg', action='store_true',
                         help='multi-threaded TCG (one host thread per vCPU); faster, not deterministic')
     parser.add_argument('--no-vault', action='store_true', help='do not append evidence to Local/S3.zip')
@@ -640,7 +704,8 @@ def main():
         return 0 if verdict['passed'] else 1
     run = StockRun(options.profile, options.seconds, options.smp, options.mem, vault=vault, icount=options.icount,
                    mcu=options.mcu, userdata=options.userdata, mttcg=options.mttcg,
-                   console_commands=options.console_cmd, console_trigger=options.console_trigger)
+                   console_commands=options.console_cmd, console_trigger=options.console_trigger,
+                   display=options.display)
     result = run.run()
     summary = {key: result.get(key) for key in ('token', 'profile', 'icount', 'stage', 'blocker', 'failure_class',
                                                  'smc_calls', 'smc_unmodelled_fids', 'userspace_reboot', 'error')}

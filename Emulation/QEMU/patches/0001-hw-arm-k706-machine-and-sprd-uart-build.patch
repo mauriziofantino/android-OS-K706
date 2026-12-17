@@ -1,9 +1,10 @@
 From: K706 NEXT Engineering <k706-engineering@localhost.invalid>
-Subject: [PATCH 1/3] hw/arm, hw/char, hw/misc, hw/timer: build the k706 machine and its SPRD devices
+Subject: [PATCH 1/3] hw/arm, hw/char, hw/display, hw/misc, hw/timer: build the k706 machine and its SPRD devices
 
 Kconfig and meson integration for files added from Emulation/QEMU/src:
-hw/arm/k706.c, hw/char/sprd_uart.c, hw/misc/sprd_glb.c (built with CONFIG_K706, no
-new symbol), hw/timer/sprd_systimer.c and their headers under include/hw.
+hw/arm/k706.c, hw/char/sprd_uart.c, hw/misc/sprd_glb.c and hw/display/sprd_dpu.c,
+hw/display/sprd_dsi.c (built with CONFIG_K706, no new symbol), hw/timer/sprd_systimer.c
+and their headers under include/hw.
 
 SPDX-License-Identifier: GPL-2.0-or-later
 ---
@@ -65,6 +66,17 @@ diff --git a/hw/char/meson.build b/hw/char/meson.build
  system_ss.add(when: 'CONFIG_VIRTIO', if_true: files('virtio-serial-bus.c'))
  system_ss.add(when: 'CONFIG_VIRTIO_SERIAL', if_true: files('virtio-console.c'))
  system_ss.add(when: 'CONFIG_XEN_BUS', if_true: files('xen_console.c'))
+diff --git a/hw/display/meson.build b/hw/display/meson.build
+--- a/hw/display/meson.build
++++ b/hw/display/meson.build
+@@ -12,6 +12,7 @@
+ system_ss.add(when: 'CONFIG_G364FB', if_true: files('g364fb.c'))
+ system_ss.add(when: 'CONFIG_JAZZ_LED', if_true: files('jazz_led.c'))
+ system_ss.add(when: 'CONFIG_PL110', if_true: files('pl110.c'))
++system_ss.add(when: 'CONFIG_K706', if_true: files('sprd_dpu.c', 'sprd_dsi.c'))
+ system_ss.add(when: 'CONFIG_IMX6UL_LCDIF', if_true: files('imx6ul_lcdif.c'))
+ system_ss.add(when: 'CONFIG_SII9022', if_true: files('sii9022.c'))
+ system_ss.add(when: 'CONFIG_SSD0303', if_true: files('ssd0303.c'))
 diff --git a/hw/misc/meson.build b/hw/misc/meson.build
 --- a/hw/misc/meson.build
 +++ b/hw/misc/meson.build

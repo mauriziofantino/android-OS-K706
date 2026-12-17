@@ -1,5 +1,13 @@
 # Change log
 
+## 0.3.4 · 2026-12-17 UTC · checkpoint 3f
+
+- New QEMU devices `sprd-dpu-r4p0` (DPU r4p0 with MMU and GSP window: run/stop/update, interrupts, frame timer, scan-out to a graphic console) and `sprd-dsi-r3p1` (storage), plus AP AHB and AON PWM register blocks on the `k706` machine. No new Kconfig symbol.
+- `stock.py --display dpu|none` (default `dpu`): keeps the original display nodes, adds fixed display clocks and `sprd,initial-stop-state`, keeps `lcd_name` in the boot arguments; `none` is the negative control. ION is now enabled in every profile. Display runs end with a `screendump`.
+- Result: the original DRM driver binds and creates `/dev/dri/card0`, the panel driver probes and the original HWC 2.1 initialises without exiting. SurfaceFlinger now fails in the original Mali EGL driver (no GPU model) and crashes; this is the next S8 blocker (W-33).
+- `datafs` collects `/data/local/tmp/k706-*` so logcat can be written to `/data` by a console command and read post-mortem.
+- Tests: 75-test lab suite and 28-test public profile.
+
 ## 0.3.3 · 2026-12-16 UTC · checkpoint 3e
 
 - New QEMU device `sprd-glb` (`Emulation/QEMU/src/hw/misc/sprd_glb.c`): UNISOC global register block with SET/CLR aliases, an optional power-domain rule and logging of the first access to every unmodelled register. Mapped on `k706` at PMU APB `0x327e0000` (MM power domain) and MM AHB `0x62200000`; built under `CONFIG_K706` without a new Kconfig symbol.

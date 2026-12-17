@@ -4,6 +4,25 @@
 
 Diario in ordine cronologico inverso. Le date delle prove seguono i registri UTC del laboratorio. I riferimenti `E-…` rimandano al [registro delle evidenze](Documentation/EVIDENCE_REGISTER.csv). I dati grezzi restano locali: un riferimento a una traccia non indica che l’archivio sia distribuito da GitHub.
 
+## 2026-12-17 · Sessione 3f — Percorso display: DRM e HWC originali sui modelli DPU/DSI
+
+**Base:** `c294e7c` · **Attività:** W-32 (parziale), W-33 · **Milestone:** MS (S8 bloccato dalla GPU).
+
+**Obiettivo:** far creare `/dev/dri/card0` al driver DRM originale e fermare il ciclo di riavvii dell'HWC, senza modificare le immagini originali.
+
+| Passo | Osservazione | Decisione / correzione |
+|---|---|---|
+| Analisi | Driver DRM UNISOC compilato nel kernel: DPU `dpu-r4p0`, DSI `r3p1`, D-PHY, pannello, IOMMU `iommuvaul5p-dispc`, GSP r8p0 come componente DRM; registri ricavati dal sorgente GPL Motorola 4.14.133 (`28b19e34`) e confrontati col binario | Al primo enable il kernel originale **non** programma DSI, D-PHY e pannello (variabile statica `sprd_dsi_encoder_enable.is_enabled`, verificata nel disassemblato): presuppone il bootloader |
+| Modelli | `sprd-dpu-r4p0` (RUN/STOP/REG_UPDATE, interrupt, timer di quadro, scan-out tramite la tabella MMU), `sprd-dsi-r3p1` (solo memoria e log), AP AHB e PWM come `sprd-glb` | Build incrementale 35,6 s, binario `100f31bb…1ade`. Nessun nuovo simbolo Kconfig |
+| DT derivato | Nodi display mantenuti, clock fissi (sorgenti DPU, core 384 MHz, DPI 76,8 MHz del pannello originale), `sprd,initial-stop-state` (nessuno splash U-Boot), `lcd_name` tra gli argomenti di boot, ION abilitato | `--display none` resta il controllo negativo |
+| Corsa da 50 s | `[drm] Initialized sprd 1.0.0 … on minor 0`, DPU/DSI/GSP legati, `panel driver probe success`, VCOM PWM; nessun abort (`E-S3-DRM-BIND`) | — |
+| Corse da 660 s | HWC 2.1: modo 720×1280@60, `SprdDrm:: Init success`, 0 uscite (prima 7) (`E-S3-HWC-INIT`) | Logcat scritto su `/data/local/tmp` e letto post-mortem: niente intreccio con la console (`E-S3-LOGCAT-FILE`) |
+| Nuovo blocco S8 | SurfaceFlinger (con le modifiche QF: pannello 720×1280 ruotato, densità 160) carica `libGLES_mali.so`; Mali: `Failed creating base context during opening of kernel driver`; poi SIGSEGV, 4 crash e 4 riavvii di zygote in 660 s; il DPU non viene mai avviato (`E-S3-SF-MALI`) | La Mali-G52 non è emulabile: serve un EGL/GLES software dichiarato come Strategia C (W-33), con lo stack Mali originale come controllo negativo |
+
+**Regressione:** 75 su 75 in laboratorio, 28 su 28 nel profilo pubblico (`E-S3-REG6`).
+
+**Decisione richiesta:** scelta e reperimento del renderer software per W-33 (binari SwiftShader per Android 10 arm64 da un'immagine ufficiale di emulatore, circa 1 GB di download, oppure compilazione con NDK) e modifica tracciata di una copia della partizione vendor (`ro.hardware.egl`, librerie EGL). Senza GPU nessuna strada fedele al 100% porta a S8.
+
 ## 2026-12-16 · Sessione 3d — Dominio camera, console e primo logcat
 
 **Base:** `7ec8924` · **Attività:** W-28, W-31, nuove W-32 e W-33 · **Milestone:** MS (S7 parziale, S8 bloccato).

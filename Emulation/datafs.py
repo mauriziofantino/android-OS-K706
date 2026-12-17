@@ -165,10 +165,12 @@ def collect(overlay, limit=256 * 1024):
             size = u32(inode, 4) | (u32(inode, 108) << 32)
             listing.append({'path': path, 'dir': stat.S_ISDIR(mode), 'size': size})
             wanted = path in interesting or path.startswith(('/tombstones/', '/anr/', '/system/dropbox/', '/ylog/',
-                                                             '/misc/logd/'))
+                                                             '/misc/logd/', '/local/tmp/k706-'))
             if wanted and stat.S_ISREG(mode) and len(files) < 64:
-                # persistent logcat files are the main evidence: keep up to 8 MiB of each
-                files[path] = fs.file_data(inode, 8 << 20 if path.startswith('/misc/logd/') else limit)
+                # logcat files (persistent logd ones, or written by a console-tap command to /data/local/tmp/k706-*)
+                # are the main evidence: keep up to 8 MiB of each
+                large = path.startswith(('/misc/logd/', '/local/tmp/k706-'))
+                files[path] = fs.file_data(inode, 8 << 20 if large else limit)
         return {'chain': image.chain(), 'entries': len(listing), 'listing': listing}, files
     finally:
         image.close()

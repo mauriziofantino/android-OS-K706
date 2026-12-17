@@ -22,7 +22,7 @@ Configurazioni mantenute: **STOCK** (Android 10 + Linux 4.14.133 originali), **A
 
 **Criterio di uscita:** ogni checkpoint da S0 a S13 della [milestone STOCK](Documentation/MILESTONES.md) è dimostrato da una ricevuta. Il first-stage init da solo **non** completa la baseline.
 
-**Stato al 16 dicembre (3e):** sulla macchina `k706` il kernel originale rileva eMMC e GPT, il first stage monta le partizioni logiche del `super` originale, il second stage avvia i servizi e, con `/data` sintetica, Zygote e surfaceflinger; il dominio camera è modellato e il logcat dell’Android originale si legge dalla console (S3–S6 verificati, S7 parziale). S8 è bloccato: l’HWC UNISOC non trova un dispositivo DRM e i suoi riavvii fermano surfaceflinger e Zygote. Prossimo: W-32, poi W-33, S8–S10. Istruzioni nel [passaggio di consegne](CHATGPT_HANDOFF.md).
+**Stato al 17 dicembre (3f):** sulla macchina `k706` il kernel originale arriva a Zygote e surfaceflinger; con i modelli DPU/DSI il driver DRM originale crea `/dev/dri/card0` e l'HWC UNISOC si inizializza (W-32 parziale). S8 è ora bloccato dalla GPU: SurfaceFlinger muore nel driver EGL Mali, che non trova la GPU. Prossimo: W-33 (renderer software dichiarato, da autorizzare), poi S8–S10. Istruzioni nel [passaggio di consegne](CHATGPT_HANDOFF.md).
 
 ### A · Portare Android 16 sul banco — W-09, W-23, W-10
 
@@ -52,7 +52,7 @@ Configurazioni mantenute: **STOCK** (Android 10 + Linux 4.14.133 originali), **A
 
 | ID | Stato | Evidenza disponibile o condizione mancante |
 |---|---|---|
-| MS · Baseline STOCK | Parziale | S0–S6 verificati (eMMC, partizioni logiche, second-stage init sulla macchina `k706`); S7 parziale (Zygote e surfaceflinger avviati); S8 bloccato dal sottosistema display; S9–S13 aperti |
+| MS · Baseline STOCK | Parziale | S0–S6 verificati; S7 parziale (Zygote, surfaceflinger, DRM e HWC originali); S8 bloccato dalla GPU Mali (renderer software W-33); S9–S13 aperti |
 | M0 · Inventario | **Verificato** | 47 immagini controllate e 10.710 file iniziali invariati |
 | M1 · Contratto hardware | Parziale | Estrazione eseguita; restano dipendenze dei servizi, permessi e compatibilità ABI |
 | M2 · Linux virtuale | **Verificato** | Avvio ARM64, Binder e UART dedicata; I/O completo per Android ancora aperto |
