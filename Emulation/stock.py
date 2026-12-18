@@ -196,11 +196,18 @@ class StockRun:
     def __init__(self, profile='vsm', seconds=25.0, smp=1, mem=1024, cpu='cortex-a55',
                  bootargs=DEFAULT_ARGS, samples=(3.0, 10.0), firmware=FIRMWARE, vault=VAULT, icount=False,
                  mcu='none', userdata='ext4', mttcg=False, console_commands=(), console_trigger='console:/',
-                 display='dpu', graphics='mali', screendumps=()):
+                 display='dpu', graphics='mali', screendumps=(), from_state=None, save_state=None):
         if profile not in ('vsm', 'no-monitor', 'k706'):
             raise ValueError(profile)
         if mttcg and icount:
             raise ValueError('multi-threaded TCG cannot be combined with -icount (deterministic runs are single-thread)')
+        if (from_state or save_state) and profile != 'k706':
+            raise ValueError('device states need --profile k706')
+        self.from_state, self.save_state, self.state = from_state, save_state, None
+        if from_state:                       # warm boot: the state fixes the userdata and graphics layers below it
+            from Emulation import emmc
+            _, self.state = emmc.load_state(from_state)
+            userdata, graphics = self.state['userdata'], self.state['graphics']
         self.mttcg = mttcg
         self.console_commands, self.console_trigger, self.console_tap = tuple(console_commands), console_trigger, None
         self.profile, self.seconds, self.smp, self.mem, self.cpu = profile, seconds, smp, mem, cpu
@@ -341,21 +348,36 @@ class StockRun:
                 result['display'] = self.display
                 (folder / 'board.dtb').write_bytes(dtb)
                 K706_RUNS.mkdir(parents=True, exist_ok=True)
-                self.overlay = emmc.overlay(K706_RUNS / 'last-stock.qcow2', userdata=self.userdata,
-                                            graphics=self.graphics)
+                if self.from_state:
+                    self.overlay, self.state = emmc.state_overlay(K706_RUNS / 'last-stock.qcow2', self.from_state)
+                else:
+                    self.overlay = emmc.overlay(K706_RUNS / 'last-stock.qcow2', userdata=self.userdata,
+                                                graphics=self.graphics)
                 result['emmc'] = {'base': str(emmc.BASE_IMAGE), 'overlay': str(self.overlay),
                                   'userdata': self.userdata}
+                if self.state:
+                    result['emmc']['state'] = {key: self.state[key] for key in
+                                               ('name', 'sha256', 'bytes', 'backing', 'source', 'utc')}
                 if self.userdata != 'blank':
                     from Emulation import userdata as synthetic
                     result['emmc']['userdata_layer'] = synthetic.verify(self.userdata)
-                from Emulation.graphics import profiles as graphics_profiles
-                layer = graphics_profiles.build(self.graphics, self.userdata)
-                result['graphics'] = {'profile': graphics_profiles.PROFILES[self.graphics]['id'],
-                                      'modified': graphics_profiles.PROFILES[self.graphics]['modified'],
-                                      'layer': layer.get('layer'), 'content_sha256': layer.get('content_sha256'),
-                                      'changes_sha256': hashlib.sha256(json.dumps(
-                                          layer.get('changes'), sort_keys=True).encode()).hexdigest()
-                                      if layer.get('changes') else None}
+                if self.state and self.state['source'].get('graphics'):
+                    # never rebuild a layer below a state: load_state() verified it, the record travels with it
+                    result['graphics'] = dict(self.state['source']['graphics'], via_state=self.state['name'])
+                else:
+                    from Emulation.graphics import profiles as graphics_profiles
+                    if self.state:
+                        if self.graphics != 'mali':
+                            raise ValueError('state without a graphics record above a profile layer')
+                        layer = {}
+                    else:
+                        layer = graphics_profiles.build(self.graphics, self.userdata)
+                    result['graphics'] = {'profile': graphics_profiles.PROFILES[self.graphics]['id'],
+                                          'modified': graphics_profiles.PROFILES[self.graphics]['modified'],
+                                          'layer': layer.get('layer'), 'content_sha256': layer.get('content_sha256'),
+                                          'changes_sha256': hashlib.sha256(json.dumps(
+                                              layer.get('changes'), sort_keys=True).encode()).hexdigest()
+                                          if layer.get('changes') else None}
                 from Emulation.console_tap import ConsoleTap
                 self.console_tap = ConsoleTap(self.console_commands, self.console_trigger)
                 self.console_tap.start()
@@ -443,6 +465,17 @@ class StockRun:
         console = passive_console(logs.get('console.log', b''), result.get('console_tap'))
         result.update(classify(result['dmesg'] if 'dmesg' in result else [], result['vsm_log'], result['frames']
                                if 'frames' in result else [], console))
+        overlay = getattr(self, 'overlay', None)
+        if self.save_state and result.get('error') is None and overlay is not None:
+            from Emulation import emmc            # after QEMU has exited and the evidence was read
+            source = {'token': token, 'stage': result.get('stage'), 'seconds': self.seconds,
+                      'graphics': result.get('graphics'), 'from_state': self.from_state,
+                      'packages_xml': result.get('data', {}).get('packages_xml')}
+            try:
+                saved = emmc.save_state(self.save_state, overlay, source)
+                result['saved_state'] = {key: saved[key] for key in ('name', 'image', 'sha256', 'bytes', 'utc')}
+            except Exception as exc:              # a failed save must not hide the run result
+                result['saved_state'] = {'error': repr(exc)}
         if self.vault:
             with zipfile.ZipFile(self.vault, 'a', zipfile.ZIP_DEFLATED) as out:
                 for name, data in logs.items():
@@ -743,8 +776,17 @@ def main():
                         help='k706 display runs: also capture the DPU scan-out at this many seconds; repeatable')
     parser.add_argument('--mttcg', action='store_true',
                         help='multi-threaded TCG (one host thread per vCPU); faster, not deterministic')
+    parser.add_argument('--from-state', metavar='NAME',
+                        help='k706: boot on a saved device state (warm boot); the state fixes the userdata and '
+                             'graphics layers and is verified by SHA-256 together with every layer below it')
+    parser.add_argument('--save-state', metavar='NAME',
+                        help='k706: after the run, freeze its overlay as the read-only device state NAME')
     parser.add_argument('--no-vault', action='store_true', help='do not append evidence to Local/S3.zip')
     options = parser.parse_args()
+    if options.from_state:
+        explicit = [flag for flag in ('--userdata', '--graphics') if any(a.startswith(flag) for a in sys.argv[1:])]
+        if explicit:
+            parser.error(f'{", ".join(explicit)} cannot be combined with --from-state (the state fixes them)')
     vault = None if options.no_vault else VAULT
     if options.determinism:
         verdict = determinism(min(options.seconds, 20.0), vault)
@@ -753,10 +795,12 @@ def main():
     run = StockRun(options.profile, options.seconds, options.smp, options.mem, vault=vault, icount=options.icount,
                    mcu=options.mcu, userdata=options.userdata, mttcg=options.mttcg,
                    console_commands=options.console_cmd, console_trigger=options.console_trigger,
-                   display=options.display, graphics=options.graphics, screendumps=options.screendump_at)
+                   display=options.display, graphics=options.graphics, screendumps=options.screendump_at,
+                   from_state=options.from_state, save_state=options.save_state)
     result = run.run()
     summary = {key: result.get(key) for key in ('token', 'profile', 'icount', 'stage', 'blocker', 'failure_class',
-                                                 'smc_calls', 'smc_unmodelled_fids', 'userspace_reboot', 'error')}
+                                                 'smc_calls', 'smc_unmodelled_fids', 'userspace_reboot', 'error',
+                                                 'saved_state')}
     print(json.dumps(summary, indent=1))
     for line in result.get('dmesg', [])[-6:]:
         print(line)

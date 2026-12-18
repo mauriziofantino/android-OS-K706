@@ -19,6 +19,8 @@ py -3.11 -B Emulation/graphics/afbc.py                        # politica AFBC de
 
 La funzione `snap` scrive `/data/local/tmp/k706-{props,ps,tty,ttyfd,services,sf}-N.txt`; la console è root (`console:/ #`).
 
+**Avvio a caldo (W-38):** `stock.py … --save-state NOME` congela l'overlay di una corsa finita come stato di sola lettura in `Local/k706-qemu/states/` (SHA-256 dello stato e degli strati sottostanti); `stock.py --profile k706 … --from-state NOME` riparte da quello stato senza ricostruire gli strati (userdata e profilo grafico sono fissati dallo stato). Per l'overlay dell'ultima corsa: `py -3.11 -B Emulation/emmc.py save-state NOME`.
+
 ## Checkpoint 3g · W-33 profili grafici (18 dicembre 2026)
 
 Stato nel commit successivo a `e87b9ac` (vedere `git log`). Binario QEMU `ac5c3d58…ed86` (DPU/DSI con accessi a 64 bit e proprietà `boot-running`). Download autorizzato in `Local/gfx/downloads/` (immagine ufficiale `system-images;android-29;default;arm64-v8a` r8, verificata con SHA-1 del manifest e SHA-256 in `Emulation/graphics/swiftshader.lock.json`); librerie estratte, sysroot di link e binario di test in `Local/gfx/` (mai versionati).

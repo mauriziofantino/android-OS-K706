@@ -876,6 +876,19 @@ class StockToolTests(unittest.TestCase):
         self.assertEqual((True, 0, None), (summary['connected'], summary['commands_pending'], summary['error']))
 
     @unittest.skipUnless(sys.platform == 'win32', 'Windows 8.3 short names')
+    def test_device_state_names_and_profiles(self):
+        """Warm-boot states: validated names, profiles inferred from the layers below a run overlay."""
+        from Emulation import emmc
+        for bad in ('', 'Upper', 'has space', '-lead', 'x' * 49, '../escape'):
+            with self.assertRaises(Exception):
+                emmc.state_paths(bad)
+        image, meta = emmc.state_paths('first-boot-1')
+        self.assertEqual(('k706-state-first-boot-1.qcow2', 'k706-state-first-boot-1.json'), (image.name, meta.name))
+        chain = [('x/stock-gfx-swiftshader-ext4-silent.qcow2', 'qcow2'), ('x/stock-userdata-ext4-silent.qcow2', 'qcow2'),
+                 ('x/stock-base.qcow2', 'qcow2')]
+        self.assertEqual(('ext4-silent', 'swiftshader'), emmc.infer_profiles(chain))
+        self.assertEqual(('blank', 'mali'), emmc.infer_profiles([('x/stock-base.qcow2', 'qcow2')]))
+
     def test_windres_wrapper_rewrites_spaced_paths(self):
         import importlib.util
         import os
@@ -1073,15 +1086,19 @@ class StockBaselineTests(unittest.TestCase):
         overlay = LOCAL / 'k706-qemu/runs/last-stock.qcow2'
         if not overlay.is_file():
             self.skipTest('no k706 run overlay')
+        if k706_qemu_running():
+            self.skipTest('the run overlay is being written by a running k706 QEMU')
         image, fs = datafs.open_data(overlay)
         try:
             chain = image.chain()[1:]
             userdata_layers = [name for name in chain if name.startswith('stock-userdata-')]
             if not userdata_layers:
                 self.skipTest('last run used blank userdata')
-            # run overlay -> optional graphics profile layer (W-33) -> synthetic userdata layer -> verified base
+            # run overlay -> optional device states (W-38) -> optional graphics profile layer (W-33)
+            # -> synthetic userdata layer -> verified base
             graphics = [name for name in chain if name.startswith('stock-gfx-')]
-            self.assertEqual(graphics + userdata_layers + ['stock-base.qcow2'], chain)
+            states = [name for name in chain if name.startswith('k706-state-')]       # warm boot (W-38)
+            self.assertEqual(states + graphics + userdata_layers + ['stock-base.qcow2'], chain)
             self.assertEqual(1, len(userdata_layers))
             kind = userdata_layers[0][len('stock-userdata-'):-len('.qcow2')]
             self.assertTrue(all(name.endswith(f'-{kind}.qcow2') for name in graphics))
@@ -1090,6 +1107,50 @@ class StockBaselineTests(unittest.TestCase):
             self.assertIn('/lost+found', names)
         finally:
             image.close()
+
+    def test_device_state_save_warm_overlay_and_tamper(self):
+        """W-38 warm boot: a frozen run overlay becomes a verified, read-only backing for later runs."""
+        import os
+        import stat as stat_module
+        from Emulation import emmc
+        if not emmc.QEMU_IMG.is_file():
+            self.skipTest('qemu-img not installed')
+        original_states, original_base = emmc.STATES, emmc.BASE_IMAGE
+        with tempfile.TemporaryDirectory(dir=LOCAL / 'tmp') as folder:
+            folder = Path(folder)
+            emmc.STATES, emmc.BASE_IMAGE = folder / 'states', folder / 'stock-base.qcow2'
+            try:
+                emmc.qemu_img('create', '-f', 'qcow2', emmc.BASE_IMAGE, '1M')
+                layer = folder / 'stock-userdata-ext4-silent.qcow2'
+                emmc.qemu_img('create', '-f', 'qcow2', '-F', 'qcow2', '-b', emmc.BASE_IMAGE, layer)
+                run_overlay = folder / 'last-stock.qcow2'
+                emmc.qemu_img('create', '-f', 'qcow2', '-F', 'qcow2', '-b', layer, run_overlay)
+                saved = emmc.save_state('unit-test', run_overlay, {'token': 'stock/k706-0/'})
+                self.assertEqual(('ext4-silent', 'mali'), (saved['userdata'], saved['graphics']))
+                self.assertEqual([str(layer), str(emmc.BASE_IMAGE)], [entry['path'] for entry in saved['layers']])
+                self.assertIn('sha256', saved['layers'][0])
+                self.assertIn('mtime_ns', saved['layers'][1])                     # the base is not re-hashed
+                image = Path(saved['image'])
+                self.assertFalse(os.access(image, os.W_OK))
+                with self.assertRaisesRegex(Exception, 'already exists'):
+                    emmc.save_state('unit-test', run_overlay, {})
+                child, description = emmc.state_overlay(folder / 'warm.qcow2', 'unit-test')
+                self.assertEqual([str(image), str(layer), str(emmc.BASE_IMAGE)],
+                                 [path for path, _ in emmc.backing_chain(child)])
+                self.assertEqual(['unit-test'], [state['name'] for state in emmc.list_states()])
+                emmc.qemu_img('create', '-f', 'qcow2', '-o', 'cluster_size=4096', '-F', 'qcow2', '-b',
+                              emmc.BASE_IMAGE, layer)                                # a rebuilt layer below
+                with self.assertRaisesRegex(Exception, 'layer below state unit-test changed'):
+                    emmc.load_state('unit-test')
+                os.chmod(image, stat_module.S_IREAD | stat_module.S_IWRITE)
+                with open(image, 'ab') as handle:
+                    handle.write(b'\0')
+                with self.assertRaisesRegex(Exception, 'state unit-test changed since it was saved'):
+                    emmc.load_state('unit-test')
+            finally:
+                emmc.STATES, emmc.BASE_IMAGE = original_states, original_base
+                for path in folder.rglob('*'):
+                    os.chmod(path, stat_module.S_IREAD | stat_module.S_IWRITE)
 
     def k706_runs(self, userdata):
         runs = [(int(re.search(r'-(\d+)/result\.json$', name).group(1)), r) for name, r in self.receipts.items()
@@ -1179,6 +1240,17 @@ class McuLinkTests(unittest.TestCase):
                          (summary['guest_to_mcu_bytes'], summary['mcu_to_guest_bytes']))
         self.assertEqual(('budget', None, 0), (summary['firmware_end'], summary['error'],
                                                  summary['unsupported_accesses']))
+
+
+def k706_qemu_running():
+    """True while a custom k706 QEMU process exists (its run overlay is then live and must not be read)."""
+    import subprocess
+    if sys.platform == 'win32':
+        listing = subprocess.run(['tasklist', '/FI', 'IMAGENAME eq qemu-k706-system-aarch64.exe', '/FO', 'CSV', '/NH'],
+                                 capture_output=True, text=True)
+        return 'qemu-k706-system-aarch64.exe' in listing.stdout
+    listing = subprocess.run(['pgrep', '-f', 'qemu-k706-system-aarch64'], capture_output=True, text=True)
+    return listing.returncode == 0
 
 
 def ppm_pixels(data):

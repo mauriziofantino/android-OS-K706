@@ -1,5 +1,11 @@
 # Change log
 
+## 0.3.7 · 2026-12-18 UTC · checkpoint 3i (W-38 warm boot)
+
+- Device states for the `k706` STOCK runs (`Emulation/emmc.py`): `save_state()` freezes a finished run overlay as a read-only `Local/k706-qemu/states/k706-state-<name>.qcow2` with a JSON description (SHA-256 of the state and of every layer below it except the verified base, inferred userdata kind and graphics profile, source run); `state_overlay()` creates a fresh run overlay on a state after checking all of it, so a changed or rebuilt layer is refused. CLI: `emmc.py save-state NAME [OVERLAY]`, `emmc.py states`.
+- `stock.py --save-state NAME` (after the run, once the evidence is read) and `--from-state NAME` (warm boot; the state fixes `--userdata` and `--graphics`, layers below a state are never rebuilt, the receipt records the state).
+- Tests: public state-name and profile-inference test; lab test of save, warm overlay, refusal of a rebuilt layer and of a modified state; the post-mortem reader test accepts state layers in the chain.
+
 ## 0.3.6 · 2026-12-18 UTC · checkpoint 3h (W-33 presentation analysis)
 
 - `Emulation/graphics/afbc.py`: static decoder of the original Mali gralloc's AFBC policy (small A64 subset: ADRP, MOVZ, ORR immediate, MOV, ADD/LDR/STR/STRB immediate, TST, TBZ/TBNZ, BL; unknown instructions drop register knowledge). Reports the build-constant IP capability words (GPU 0x188f, DPU 0x807, VPU 0x1803; six inlined initialiser copies), their IP mapping, the CPU usage mask 0x66 that forces linear buffers, loader imports and property names, and the internal format predicted for an RGBA8888 GPU-to-DPU buffer (0x300000001).

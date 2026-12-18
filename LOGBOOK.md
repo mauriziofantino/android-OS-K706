@@ -4,6 +4,14 @@
 
 Diario in ordine cronologico inverso. Le date delle prove seguono i registri UTC del laboratorio. I riferimenti `E-…` rimandano al [registro delle evidenze](Documentation/EVIDENCE_REGISTER.csv). I dati grezzi restano locali: un riferimento a una traccia non indica che l’archivio sia distribuito da GitHub.
 
+## 2026-12-18 · Sessione 3i — W-38: stati del dispositivo per l'avvio a caldo
+
+**Base:** `8e40a9b` · **Attività:** W-38.
+
+Ogni corsa STOCK parte da `/data` vuota, quindi ripete la scansione del primo avvio (oltre 30 minuti sotto TCG). `stock.py --save-state NOME` congela l'overlay di una corsa finita come stato di sola lettura (`Local/k706-qemu/states/`), con l'impronta SHA-256 dello stato e di ogni strato sottostante; `--from-state NOME` crea l'overlay della corsa successiva sopra quello stato, rifiuta strati ricostruiti o stati modificati e non ricostruisce mai gli strati sotto uno stato. Test di laboratorio con `qemu-img` reale su immagini temporanee. Il test di lettura post-mortem ora si salta mentre un QEMU `k706` scrive l'overlay: un primo tentativo durante la corsa W-38 aveva letto il disco a metà scrittura (`bad directory`).
+
+**Regressione:** `E-S3-REG9` (100 test, 1 saltato con motivo; profilo pubblico 35/35).
+
 ## 2026-12-18 · Sessione 3h — W-33: perché lo schermo resta nero (AFBC) e controllo negativo Mali
 
 **Base:** `726f557` · **Attività:** W-33, nuove W-37 (decisione AFBC) e W-38 (avvio completo senza display) · **Milestone:** MS (S8 parziale; S11 bloccato in attesa di una decisione).

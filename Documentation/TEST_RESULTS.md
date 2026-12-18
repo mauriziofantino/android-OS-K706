@@ -1,5 +1,14 @@
 # Execution receipts · K706 NEXT
 
+## Session 3i · 2026-12-18 UTC (W-38 warm boot)
+
+Base `8e40a9b`. Tooling only; the W-38 run started at checkpoint 3h continues with the same binaries.
+
+|Test|Result|Scope and exclusions|
+|---|---|---|
+|T-STOCK-WARM|PASS (unit)|Lab test on temporary qcow2 images with the real `qemu-img`: a frozen overlay is read-only, its warm child chains state → layer → base, a rebuilt layer and a modified state are refused. Not yet exercised with a real STOCK boot.|
+|T-REG|PASS|100 tests, 0 failures, 0 errors, 1 skip (post-mortem reader while the W-38 QEMU writes its overlay) (`test/1797598668173555800/`, E-S3-REG9); T-PUBLIC 35/35.|
+
 ## Session 3h · 2026-12-18 UTC (W-33 presentation analysis, W-38)
 
 Base `726f557`. Target: custom QEMU 11.1.4 machine `k706`, binary `ac5c3d58…ed86` (unchanged); original kernel and ramdisk unmodified; `--display dpu` (boot-loader handoff). MTTCG, 4 vCPU, 2 GiB, not deterministic.
