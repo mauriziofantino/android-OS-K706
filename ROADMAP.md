@@ -24,10 +24,11 @@ Configurazioni mantenute: **STOCK** (Android 10 + Linux 4.14.133 originali), **A
 10. **W-36 · Percorso audio minimo:** `media.audio_policy` pubblicato senza il codec fisico, così che il bootanimation originale non cada nel suo percorso di errore audio (oggi aggirato con la fixture diagnostica `ext4-silent`).
 11. **W-37 · Client target AFBC (decisione dell'utente):** in STOCK_SWIFTSHADER il gralloc originale alloca AFBC il client target di SurfaceFlinger e SwiftShader lo riempie in modo lineare; nessuna proprietà lo cambia. Opzioni A (capacità GPU adattata nello strato del profilo), B (adattatore di allocazione), C (SwiftShader con codifica AFBC e decodifica AFBC nel modello DPU), D (proseguire senza display), descritte in [profili grafici](Documentation/GRAPHICS_PROFILES.md).
 12. **W-38 · Primo avvio completo senza display:** `sys.boot_completed`, servizi QF e `ttyS0` con il firmware QF05 originale, in corse lunghe con istantanee periodiche.
+13. **W-39 · Stallo dell'init originale (decisione dell'utente):** mitigazione nel banco — A modellare l'hardware dietro i cicli di riavvio, B strato di prova che disattiva i sei servizi in ciclo, C shim per `net.core.wmem_default`, D tentativi ripetuti.
 
 **Criterio di uscita:** ogni checkpoint da S0 a S13 della [milestone STOCK](Documentation/MILESTONES.md) è dimostrato da una ricevuta. Il first-stage init da solo **non** completa la baseline.
 
-**Stato al 18 dicembre (3j):** W-33 in corso: strato STOCK_SWIFTSHADER verificato, test isolati 7/0/1, controllo negativo Mali 3/1/4; schermo nero per il client target AFBC, in attesa della decisione W-37. W-38: il primo avvio completa la scansione dei pacchetti a 2713 s; dal disco salvato (`first-boot-scan`) un avvio a caldo raggiunge `pms_ready` a 1714 s e avvia i servizi fino a InputManagerService; audioserver resta bloccato su un socket e nessun servizio QF ha ancora aperto `ttyS0`. Istruzioni nel [passaggio di consegne](CHATGPT_HANDOFF.md).
+**Stato al 18 dicembre (3k):** W-33: strato STOCK_SWIFTSHADER verificato, test isolati 7/0/1, controllo negativo Mali 3/1/4; schermo nero per il client target AFBC (decisione W-37). W-38: primo avvio con scansione completa e avvii a caldo da stati salvati fino a `pms_ready` e InputManagerService; il blocco di S8 è uno stallo nell'init originale (servizio proprietà), reso raggiungibile dai cicli di riavvio dei servizi senza hardware modellato (decisione W-39). `ttyS0` non ancora aperto. Istruzioni nel [passaggio di consegne](CHATGPT_HANDOFF.md).
 
 ### A · Portare Android 16 sul banco — W-09, W-23, W-10
 

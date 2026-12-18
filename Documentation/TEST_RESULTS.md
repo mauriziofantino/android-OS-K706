@@ -1,5 +1,17 @@
 # Execution receipts · K706 NEXT
 
+## Session 3k · 2026-12-18 UTC (W-38 S8 root cause)
+
+Base `74d6247`. Same binaries; warm boots chained from the saved states (E-S3-STATES).
+
+|Test|Result|Scope and exclusions|
+|---|---|---|
+|T-STOCK-INIT|FAIL (root cause found)|`stock/k706-1797616021293937900/`: init's main thread in `recvfrom` waiting for its own property reply, its property thread blocked in `sendto` to the main thread; other clients in `unix_wait_for_peer` (E-S3-INIT-DEADLOCK). Static: the original init routes the main thread's `property_set` through the socket. Restart loops of unmodelled-hardware services feed it (E-S3-RESTART-STORM).|
+|T-STOCK-BOOT|BLOCKED|S8 waits for the W-39 decision. Warm boots 2–4: `pms_ready`, services up to the QF audio service and InputManagerService; audioserver and the audio HAL initialise (E-S3-W38-WARM2).|
+|T-STOCK-WARM|PASS|Five chained states saved and verified (E-S3-STATES).|
+|T-STOCK-MCU|NOT YET|`ttyS0` never opened in any boot; relay 33 bytes from the firmware, 0 from the guest.|
+|T-REG|PASS|106 tests, 0 failures, 0 errors, 0 skips (`test/1797618944512124700/`, E-S3-REG11); T-PUBLIC 36/36.|
+
 ## Session 3j · 2026-12-18 UTC (W-38 first boot and warm boot)
 
 Base `c3031e8`. Same binaries; STOCK_SWIFTSHADER, `ext4-silent`, original QF05 firmware on `ttyS0` through the relay.

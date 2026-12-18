@@ -876,6 +876,20 @@ class StockToolTests(unittest.TestCase):
         self.assertEqual((True, 0, None), (summary['connected'], summary['commands_pending'], summary['error']))
 
     @unittest.skipUnless(sys.platform == 'win32', 'Windows 8.3 short names')
+    def test_dexinfo_tables(self):
+        """Scripts/dexinfo.py: LEB128 and Dalvik instruction lengths used to walk original bytecode."""
+        sys.path.insert(0, str(DEV / 'Scripts'))
+        import dexinfo
+        self.assertEqual((0x7F, 1), dexinfo.uleb128(bytes([0x7F]), 0))
+        self.assertEqual((0x80, 2), dexinfo.uleb128(bytes([0x80, 0x01]), 0))
+        self.assertEqual((624485, 3), dexinfo.uleb128(bytes([0xE5, 0x8E, 0x26]), 0))
+        expected = {0x00: 1, 0x0e: 1, 0x12: 1, 0x13: 2, 0x14: 3, 0x18: 5, 0x1a: 2, 0x1b: 3, 0x22: 2, 0x26: 3,
+                    0x2b: 3, 0x38: 2, 0x52: 2, 0x60: 2, 0x6e: 3, 0x74: 3, 0x90: 2, 0xb0: 1, 0xd0: 2, 0xd8: 2,
+                    0xfa: 4, 0xfc: 3, 0xfe: 2}
+        self.assertEqual(expected, {op: dexinfo.LENGTHS[op] for op in expected})
+        with self.assertRaises(ValueError):
+            dexinfo.Dex(b'not a dex file')
+
     def test_device_state_names_and_profiles(self):
         """Warm-boot states: validated names, profiles inferred from the layers below a run overlay."""
         from Emulation import emmc
@@ -1151,6 +1165,85 @@ class StockBaselineTests(unittest.TestCase):
                 emmc.STATES, emmc.BASE_IMAGE = original_states, original_base
                 for path in folder.rglob('*'):
                     os.chmod(path, stat_module.S_IREAD | stat_module.S_IWRITE)
+
+    def test_original_system_server_adds_qf_audio_service(self):
+        """E-S3-QF-SYSTEMSERVER: the original SystemServer registers the QF audio service before InputManager."""
+        if not (LOCAL / 'Firmware.zip').is_file():
+            self.skipTest('original firmware not available')
+        sys.path.insert(0, str(DEV / 'Scripts'))
+        import dexinfo
+        from Emulation.graphics import ext4edit, swiftshader
+        start, length = swiftshader.stored_member(LOCAL / 'Firmware.zip', 'raw/system.img')
+        system = ext4edit.Ext4(ext4edit.FileBlocks([(LOCAL / 'Firmware.zip', start, length)]))
+        try:
+            services = system.read(system.inode(system.lookup('/system/framework/services.jar')))
+            framework = system.read(system.inode(system.lookup('/system/framework/framework.jar')))
+        finally:
+            system.source.close()
+        with tempfile.TemporaryDirectory(dir=LOCAL / 'tmp') as folder:
+            (Path(folder) / 'services.jar').write_bytes(services)
+            (Path(folder) / 'framework.jar').write_bytes(framework)
+            dex, server = dexinfo.find_class(dexinfo.load(Path(folder) / 'services.jar'),
+                                             'Lcom/android/server/SystemServer;')
+            frameworks = dexinfo.load(Path(folder) / 'framework.jar')
+        code = next(code for index, _, code in dex.methods(server['class_data'])
+                    if '->startOtherServices()' in dex.method(index))
+        refs = [(kind, target) for _, kind, target in dex.references(code)]
+        at = refs.index(('const-string', "'StartQFAudioService'"))
+        self.assertEqual([('invoke-static', 'Lcom/android/server/SystemServer;->traceBeginAndSlog(Ljava/lang/String;)V'),
+                          ('new-instance', 'Landroid/qf/os/QFAudioService;'),
+                          ('invoke-direct', 'Landroid/qf/os/QFAudioService;-><init>(Landroid/content/Context;)V'),
+                          ('const-string/jumbo', "'qfaudio'"),
+                          ('invoke-static', 'Landroid/os/ServiceManager;->addService(Ljava/lang/String;Landroid/os/IBinder;)V'),
+                          ('invoke-static', 'Lcom/android/server/SystemServer;->traceEnd()V'),
+                          ('const-string', "'StartInputManagerService'")], refs[at + 1:at + 8])
+        _, audio = dexinfo.find_class(frameworks, 'Landroid/qf/os/QFAudioService;')
+        self.assertEqual('Landroid/qf/os/IQFAudioService$Stub;', audio['super'])
+
+    def test_original_init_routes_main_thread_property_set_through_its_socket(self):
+        """E-S3-INIT-DEADLOCK (static): StartPropertyService swaps init's property_set for the socket client."""
+        if not (LOCAL / 'Firmware.zip').is_file():
+            self.skipTest('original firmware not available')
+        import lzma
+        from Emulation.graphics import afbc, ext4edit, swiftshader
+        start, length = swiftshader.stored_member(LOCAL / 'Firmware.zip', 'raw/system.img')
+        system = ext4edit.Ext4(ext4edit.FileBlocks([(LOCAL / 'Firmware.zip', start, length)]))
+        try:
+            binary = system.read(system.inode(system.lookup('/system/bin/init')))
+        finally:
+            system.source.close()
+        elf = swiftshader.Elf(binary)
+        section = next(s for s in elf.sections if s['label'] == '.gnu_debugdata')
+        mini = lzma.decompress(binary[section['offset']:section['offset'] + section['size']])
+        mini_elf = swiftshader.Elf(mini)
+        symtab = next(s for s in mini_elf.sections if s['type'] == 2)
+        names = mini_elf.sections[symtab['link']]['offset']
+        symbols = {}
+        for position in range(symtab['offset'], symtab['offset'] + symtab['size'], 24):
+            name_offset, info, _, _, value, size = struct.unpack_from('<IBBHQQ', mini, position)
+            symbols[mini_elf.cstr(names + name_offset)] = value
+        self.assertIn(b'init_dedicated_recv_socket', binary)
+        self.assertIn('_ZN7android4initL21PropertyServiceThreadEv', symbols)
+        start_service = symbols['_ZN7android4init20StartPropertyServiceEPi']
+        self.assertEqual(0x601e8, start_service)
+
+        def word(address):
+            offset = afbc.file_offset(elf, address)
+            return struct.unpack_from('<I', binary, offset)[0]
+
+        # socketpair(AF_UNIX, SOCK_SEQPACKET, 0, ...): created before init.rc raises max_dgram_qlen
+        self.assertEqual(('const', {'rd': 0, 'value': 1}), afbc.decode(word(0x6029c), 0x6029c))
+        self.assertEqual(('const', {'rd': 1, 'value': 5}), afbc.decode(word(0x602a0), 0x602a0))
+        # x23 = &property_set (GOT), then property_set = lambda calling android::base::SetProperty
+        self.assertEqual(('const', {'rd': 23, 'value': 0xb0000}), afbc.decode(word(0x60208), 0x60208))
+        self.assertEqual(('load', {'rd': 23, 'rn': 23, 'offset': 0x128}), afbc.decode(word(0x6020c), 0x6020c))
+        got = struct.unpack_from('<Q', binary, afbc.file_offset(elf, 0xb0128))[0]
+        self.assertEqual(symbols['_ZN7android4init12property_setE'], got)
+        self.assertEqual(('const', {'rd': 8, 'value': 0x62000}), afbc.decode(word(0x60370), 0x60370))
+        self.assertEqual(('add', {'rd': 8, 'rn': 8, 'imm': 0x484}), afbc.decode(word(0x60374), 0x60374))
+        self.assertEqual(('store', {'rt': 8, 'rn': 23, 'offset': 0, 'size': 8}), afbc.decode(word(0x60378), 0x60378))
+        lambda_name = next(name for name, value in symbols.items() if value == 0x62484 and 'StartPropertyService' in name)
+        self.assertIn('invoke', lambda_name)
 
     def k706_runs(self, userdata):
         runs = [(int(re.search(r'-(\d+)/result\.json$', name).group(1)), r) for name, r in self.receipts.items()
@@ -1707,6 +1800,20 @@ class GraphicsReceiptTests(unittest.TestCase):
         self.assertIn('I SystemServer: StartInputManagerService', logcat)
         self.assertIn('unix_wait_for_peer audioserver', self.read(run, 'data/local/tmp/k706-ps-1.txt'))
         self.assertEqual(0, run['mcu_link']['guest_to_mcu_bytes'])
+
+    def test_init_property_service_deadlock_in_warm_boot(self):
+        """E-S3-INIT-DEADLOCK: init's main thread awaits its own property reply while its property thread cannot send."""
+        runs = [r for r in self.runs if '/local/tmp/k706-init-1.txt' in r.get('data', {}).get('files', {})]
+        if not runs:
+            self.skipTest('no warm boot with init diagnostics')
+        run = runs[0]
+        state = self.read(run, 'data/local/tmp/k706-init-1.txt')
+        self.assertIn('/proc/1/task/1 init unix_stream_read_generic 207 0x11 ', state)     # recvfrom(fd 17)
+        self.assertRegex(state, r'/proc/1/task/\d+ init sock_alloc_send_pskb 206 0x8 0x[0-9a-f]+ 0x18 ')
+        self.assertIn('unix_stream_recvmsg', state)
+        self.assertIn('debuggerd: failed to dump process 1', self.read(run, 'data/local/tmp/k706-bt-init-1.txt'))
+        trace = self.read(run, 'data/anr/trace_00')
+        self.assertIn('Cmd line: system_server', trace)                                    # ART SIGQUIT trace works
 
     def test_isolated_graphics_negative_control_on_original_mali(self):
         """STOCK_MALI negative control: original gralloc CPU paths pass, original Mali EGL cannot open a GPU."""

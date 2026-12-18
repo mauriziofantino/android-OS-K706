@@ -1,5 +1,12 @@
 # Change log
 
+## 0.3.8 · 2026-12-18 UTC · checkpoint 3k (S8 root cause)
+
+- `Scripts/dexinfo.py`: standard-library DEX reader (classes, methods, per-method references: invokes, fields, types, strings) for the original framework and services jars.
+- Finding: the S8 blocker is a deadlock in the original init. This Android 10 build carries an Android-11-style split property service; init's main thread sets properties through the property socket and waits for the reply while the property thread is blocked sending it a change notification it does not read; every other property client then hangs. Reached under TCG through restart loops of services whose hardware is not modelled (TEE/Trusty, RPMB, modem, vibrator). Audio, the QF audio service and the MCU are not the cause. Mitigation options are listed as W-39 and wait for the user's decision.
+- Console snapshots v4/v5: init per-thread state, syscalls, file descriptors, `/proc/net/unix`, property waiters and ART SIGQUIT traces (written to `/data/anr`, collected post-mortem); `debuggerd -j` is not usable on this build.
+- Tests: DEX reader tables (public); the original SystemServer's QF audio step and the original init's property-set routing (lab, static); receipt tests for the init deadlock.
+
 ## 0.3.7 · 2026-12-18 UTC · checkpoints 3i–3j (W-38 warm boot)
 
 - Device states for the `k706` STOCK runs (`Emulation/emmc.py`): `save_state()` freezes a finished run overlay as a read-only `Local/k706-qemu/states/k706-state-<name>.qcow2` with a JSON description (SHA-256 of the state and of every layer below it except the verified base, inferred userdata kind and graphics profile, source run); `state_overlay()` creates a fresh run overlay on a state after checking all of it, so a changed or rebuilt layer is refused. CLI: `emmc.py save-state NAME [OVERLAY]`, `emmc.py states`.

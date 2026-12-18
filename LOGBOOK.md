@@ -4,6 +4,26 @@
 
 Diario in ordine cronologico inverso. Le date delle prove seguono i registri UTC del laboratorio. I riferimenti `E-…` rimandano al [registro delle evidenze](Documentation/EVIDENCE_REGISTER.csv). I dati grezzi restano locali: un riferimento a una traccia non indica che l’archivio sia distribuito da GitHub.
 
+## 2026-12-18 · Sessione 3k — S8: stallo nell'init originale
+
+**Base:** `74d6247` · **Attività:** W-38, nuova W-39 (decisione) · **Milestone:** MS (S8 bloccato, causa individuata).
+
+| Passo | Osservazione | Decisione / correzione |
+|---|---|---|
+| Avvio a caldo 2 | audioserver e HAL audio inizializzati e inattivi; ultimo passo registrato di system_server `StartQFAudioService`, ma `qfaudio` è registrato, quindi il thread lo aveva superato (`E-S3-W38-WARM2`) | Lettore DEX `Scripts/dexinfo.py`: in `SystemServer` originale il passo QF precede InputManager e WindowManager (`E-S3-QF-SYSTEMSERVER`) |
+| Colonna WCHAN | In tutti gli avvii a caldo init (PID 1) è in `unix_stream_read_generic` e chi imposta proprietà (audioserver, system_server) in `unix_wait_for_peer` (`E-S3-W38-WARM3`) | Diagnostica mirata su init |
+| Avvio a caldo 4 | Thread principale di init in `recvfrom` della risposta al proprio `property_set`; thread del servizio proprietà bloccato in `sendto` verso il thread principale; init tace da circa 1501 s (`E-S3-INIT-DEADLOCK`) | Stallo reciproco nell'init originale |
+| Analisi statica di init | Servizio proprietà in stile Android 11 riportato su Android 10: `StartPropertyService` crea la coppia SEQPACKET prima di `init.rc` e alla fine fa passare `property_set` del thread principale dal socket | Difetto latente dell'init originale |
+| Cicli di riavvio | rpmbproxy 21, tsupplicant 18, vibrator 16, keymaster 11, refnotify 5, nsproxy 5 riavvii in 1500 s: hardware non modellato (TEE, RPMB, modem, vibrazione) (`E-S3-RESTART-STORM`) | Alimentano lo stallo; opzioni A–D in W-39, decisione dell'utente |
+
+**Regressione:** vedere `E-S3-REG11`.
+
+**Funzione `snap` v5** (testo esatto, diagnostica di init):
+
+```sh
+snap() { { echo '== syscall'; cat /proc/1/syscall; echo '== stack'; cat /proc/1/stack; echo '== tasks'; for t in /proc/1/task/*; do echo "$t $(cat $t/comm) $(cat $t/wchan) $(cat $t/syscall)"; done; echo '== fds'; ls -l /proc/1/fd; } > /data/local/tmp/k706-init-$1.txt 2>&1; cat /proc/net/unix > /data/local/tmp/k706-unix-$1.txt 2>&1; ps -A -o PID,PPID,STAT,TIME,WCHAN,NAME > /data/local/tmp/k706-ps-$1.txt; ps -A -o PID,WCHAN | grep unix_wait_for_peer | while read q w; do echo "== $q $(cat /proc/$q/comm)"; cat /proc/$q/syscall; ls -l /proc/$q/fd | grep socket; done > /data/local/tmp/k706-waiters-$1.txt 2>&1; sync; timeout -s 9 120 debuggerd -b 1 > /data/local/tmp/k706-bt-init-$1.txt 2>&1; getprop > /data/local/tmp/k706-props-$1.txt; p=$(pidof system_server); kill -3 $p; sleep 60; ls -l /data/anr > /data/local/tmp/k706-anr-$1.txt 2>&1; sync; echo K706-SNAPSHOT-$1; }
+```
+
 ## 2026-12-18 · Sessione 3j — W-38: primo avvio completo della scansione e avvio a caldo
 
 **Base:** `c3031e8` · **Attività:** W-38 · **Milestone:** MS (S8 parziale).

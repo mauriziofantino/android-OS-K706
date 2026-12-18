@@ -2,6 +2,18 @@
 
 [Guida pubblica](README.md) · [Roadmap](ROADMAP.md) · [Logbook](LOGBOOK.md) · [Stato](PROJECT_STATUS.md) · [Esiti](Documentation/TEST_RESULTS.md)
 
+## Checkpoint 3k · causa del blocco S8 (18 dicembre 2026)
+
+Stato nel commit successivo a `74d6247` (vedere `git log`). Stati in `Local/k706-qemu/states/`: `first-boot-scan` → `warm-boot-1` → `warm-boot-2` → `warm-boot-3` → `warm-boot-4` (`E-S3-STATES`).
+
+**Causa di S8 (verificata):** stallo nell'init originale (`E-S3-INIT-DEADLOCK`): il thread principale di init attende la risposta al proprio `property_set` (instradato dal socket del servizio proprietà), mentre il thread del servizio proprietà è bloccato nell'invio di una notifica al thread principale; tutti gli altri processi che impostano proprietà restano in `unix_wait_for_peer`. Lo stallo diventa raggiungibile sotto TCG per i cicli di riavvio dei servizi senza hardware modellato (`E-S3-RESTART-STORM`). Non dipende da audio, servizio audio QF, grafica o MCU.
+
+**Due decisioni dell'utente:** W-37 (client target AFBC, `Documentation/GRAPHICS_PROFILES.md`) e W-39 (mitigazione dello stallo: A modellare l'hardware mancante, B strato di prova che disattiva i sei servizi in ciclo, C shim che alza `net.core.wmem_default` prima di init, D tentativi ripetuti). Nulla è stato modificato in attesa.
+
+**Regressione:** 106/106 in laboratorio, 36/36 nel profilo pubblico (`E-S3-REG11`).
+
+**Strumenti:** `Scripts/dexinfo.py` (lettore DEX), istantanee v5 (stato per thread di init, `/proc/net/unix`, tracce ART con `kill -3` in `/data/anr`, raccolte post-mortem).
+
 ## Checkpoint 3j · avvio a caldo W-38 (18 dicembre 2026)
 
 Stato nel commit successivo a `c3031e8` (vedere `git log`). Stati salvati in `Local/k706-qemu/states/`: `first-boot-scan` (dopo la scansione del primo avvio, sha256 `12683f7e…f1be`) e `warm-boot-1` (fine del primo avvio a caldo, `e3a5ae99…bac9`); `emmc.py states` li elenca. Regressione 102 test, 1 saltato con motivo; profilo pubblico 35/35 (`E-S3-REG10`).
