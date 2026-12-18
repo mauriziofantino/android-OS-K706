@@ -52,10 +52,35 @@ RO_SPARSE_SUPER, RO_LARGE_FILE, RO_DIR_NLINK, RO_EXTRA_ISIZE = 0x0001, 0x0002, 0
 # system plus one legacy persistent property file, /data/property/persist.logd.logpersistd = "logcatd", which
 # Android 10 init loads (and converts) when no persistent_properties file exists; it starts the stock logcatd
 # service, writing logcat to /data/misc/logd for the post-mortem reader. Nothing else differs.
+# 'ext4-gfxtest' is 'ext4-logcat' plus the isolated graphics test binary (Emulation/graphics/gfxtest.py) as
+# /data/k706/gfxtest (root, 0755, directory 0755), started from the console shell.
+# 'ext4-silent' is 'ext4-logcat' plus /data/property/persist.sys.bootanim.play_sound = "0": the original
+# property that the original bootanimation reads (playSoundsAllowed). DIAGNOSTIC: the bench has no audio model,
+# media.audio_policy never starts, the OpenSL ES player fails to realize and the original Android 10
+# audioplay::playClip then dereferences a NULL buffer queue (bootanimation SIGSEGV, E-S3-BOOTANIM-AUDIO).
+
+
+def gfxtest_fixture():
+    from Emulation.graphics import gfxtest
+    data, _ = gfxtest.binary_bytes()
+    return {'/property/persist.logd.logpersistd': b'logcatd', '/k706/gfxtest': (data, 0o100755)}
+
+
 FIXTURES = {
     'ext4': {},
     'ext4-logcat': {'/property/persist.logd.logpersistd': b'logcatd'},
+    'ext4-gfxtest': gfxtest_fixture,
+    'ext4-silent': {'/property/persist.logd.logpersistd': b'logcatd',
+                    '/property/persist.sys.bootanim.play_sound': b'0'},
 }
+DIRECTORY_MODES = {'k706': 0o040755}                # fixture directories default to root 0700
+MAX_FIXTURE_BYTES = 1 << 20
+EXTENTS_FL = 0x80000
+
+
+def fixture_files(kind):
+    value = FIXTURES[kind]
+    return value() if callable(value) else value
 
 
 def layer_path(kind='ext4'):
@@ -99,13 +124,19 @@ def make_ext4(size, files=None):
     """Return ({block number: 4096-byte block}, summary) for an ext4 file system of `size` bytes.
 
     Without `files` the file system is empty (root and lost+found). `files` maps '/<dir>/<name>' to bytes
-    (at most one block each); every <dir> becomes a root-owned 0700 directory and every file a root-owned
-    0600 regular file, all placed in group 0 right after lost+found.
+    or (bytes, mode); every <dir> becomes a root-owned directory (0700 unless DIRECTORY_MODES says otherwise)
+    and every file a root-owned regular file (0600 by default), all placed in group 0 right after lost+found.
+    One-block files use the classic block map (as before, so earlier images stay byte-identical); larger
+    files (up to 1 MiB) use one contiguous extent.
     """
-    files = dict(sorted((files or {}).items()))
+    normalized = {}
+    for path, value in (files or {}).items():
+        data, mode = value if isinstance(value, tuple) else (value, 0o100600)
+        normalized[path] = (bytes(data), mode)
+    files = dict(sorted(normalized.items()))
     directories = sorted({path.split('/')[1] for path in files})
-    for path, data in files.items():
-        if path.count('/') != 2 or not path.split('/')[2] or len(data) > BLOCK:
+    for path, (data, mode) in files.items():
+        if path.count('/') != 2 or not path.split('/')[2] or len(data) > MAX_FIXTURE_BYTES:
             raise ValueError(f'unsupported fixture file {path!r}')
     blocks_count = size // BLOCK
     groups = -(-blocks_count // BLOCKS_PER_GROUP)
@@ -131,9 +162,9 @@ def make_ext4(size, files=None):
     for name in directories:
         dir_entries[name] = (next_ino, next_block)
         next_ino, next_block = next_ino + 1, next_block + 1
-    for path in files:
+    for path, (data, mode) in files.items():
         file_entries[path] = (next_ino, next_block)
-        next_ino, next_block = next_ino + 1, next_block + 1
+        next_ino, next_block = next_ino + 1, next_block + max(1, -(-len(data) // BLOCK))
     last_ino = next_ino - 1
     layout[0]['used'] += next_block - root_block
 
@@ -156,11 +187,15 @@ def make_ext4(size, files=None):
     free_inodes_total = sum(info['free_inodes'] for info in layout)
 
     # Inodes: root (2) and lost+found (11).
-    def inode(mode, links, block, size=BLOCK):
+    def inode(mode, links, block, size=BLOCK, count=1):
         data = bytearray(INODE_SIZE)
         struct.pack_into('<HHIIIIIHHII', data, 0, mode, 0, size, TIMESTAMP, TIMESTAMP, TIMESTAMP, 0, 0, links,
-                         BLOCK // 512, 0)
-        struct.pack_into('<I', data, 0x28, block)                 # i_block[0]: classic block map
+                         count * BLOCK // 512, 0)
+        if count == 1:
+            struct.pack_into('<I', data, 0x28, block)             # i_block[0]: classic block map
+        else:                                                     # one extent: header + entry
+            struct.pack_into('<I', data, 0x20, EXTENTS_FL)
+            struct.pack_into('<HHHHIIHHI', data, 0x28, 0xF30A, 1, 4, 0, 0, 0, count, 0, block)
         struct.pack_into('<H', data, 0x80, 32)                    # i_extra_isize
         struct.pack_into('<I', data, 0x90, TIMESTAMP)             # i_crtime
         return bytes(data)
@@ -175,9 +210,10 @@ def make_ext4(size, files=None):
     place(ROOT_INO, inode(0o040755, 3 + len(directories), root_block))
     place(LPF_INO, inode(0o040700, 2, lpf_block))
     for name, (number, block) in dir_entries.items():
-        place(number, inode(0o040700, 2, block))
+        place(number, inode(DIRECTORY_MODES.get(name, 0o040700), 2, block))
     for path, (number, block) in file_entries.items():
-        place(number, inode(0o100600, 1, block, size=len(files[path])))
+        data, mode = files[path]
+        place(number, inode(mode, 1, block, size=len(data), count=max(1, -(-len(data) // BLOCK))))
     out[layout[0]['inode_table']] = bytes(table)
 
     def directory(entries):
@@ -199,7 +235,9 @@ def make_ext4(size, files=None):
                    if path.split('/')[1] == name]
         out[block] = directory([(number, b'.', 2), (ROOT_INO, b'..', 2)] + members)
     for path, (number, block) in file_entries.items():
-        out[block] = files[path].ljust(BLOCK, b'\0')
+        data = files[path][0]
+        for index in range(max(1, -(-len(data) // BLOCK))):
+            out[block + index] = data[index * BLOCK:(index + 1) * BLOCK].ljust(BLOCK, b'\0')
 
     # Group descriptor table (ext2 layout, 32-byte descriptors, no checksums).
     gdt = bytearray(gdt_blocks * BLOCK)
@@ -310,7 +348,7 @@ def build(kind='ext4', force=False):
 
     An existing layer is reused only when its stamp matches the file system this code generates.
     """
-    blocks, summary = make_ext4(filesystem_bytes(), FIXTURES[kind])
+    blocks, summary = make_ext4(filesystem_bytes(), fixture_files(kind))
     layer, stamp = layer_path(kind), stamp_path(kind)
     offset, partition = userdata_region()
     if summary['bytes'] > partition:
@@ -345,7 +383,7 @@ def build(kind='ext4', force=False):
 
 
 def verify(kind='ext4', summary=None):
-    summary = summary or make_ext4(filesystem_bytes(), FIXTURES[kind])[1]
+    summary = summary or make_ext4(filesystem_bytes(), fixture_files(kind))[1]
     layer, stamp_file = layer_path(kind), stamp_path(kind)
     offset, partition = userdata_region()
     info = json.loads(emmc.qemu_img('info', '--output=json', '--backing-chain', layer))
@@ -356,7 +394,7 @@ def verify(kind='ext4', summary=None):
     stamp = json.loads(stamp_file.read_text(encoding='utf-8')) if stamp_file.is_file() else {}
     if stamp.get('content_sha256') != summary['content_sha256']:
         raise ValueError('userdata layer was built from a different file system; rebuild it')
-    return {'layer': str(layer), 'kind': kind, 'fixture_files': sorted(FIXTURES[kind]), 'backing': backing,
+    return {'layer': str(layer), 'kind': kind, 'fixture_files': summary['files'], 'backing': backing,
             'partition_offset': offset, 'partition_bytes': partition,
             'filesystem': summary, 'allocated_bytes': info[0].get('actual-size'),
             'synthetic': 'empty ext4 userdata generated by Emulation/userdata.py (not original data)'}

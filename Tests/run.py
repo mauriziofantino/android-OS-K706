@@ -978,18 +978,22 @@ class StockBaselineTests(unittest.TestCase):
         self.assertIsNone(tree.find('/soc/aon/mailbox@320a0000'))
         self.assertTrue(any('mbox_init' in e for e in edits))
         self.assertTrue(any('disabled' in e for e in edits))
-        # display profile (default dpu): original display nodes kept, fixed clocks, no boot-loader display state
+        # display profile (default dpu): original display nodes kept, fixed clocks, original DPU node (boot-loader
+        # handoff emulated by the DPU model); dpu-reset adds sprd,initial-stop-state (control)
         from Emulation.stock import K706_DISPLAY_KEEP, K706_DISPLAY_CLOCKS
         self.assertTrue(set(K706_DISPLAY_KEEP) | {'/ion'} <= enabled)
         dpu = tree.find('/soc/ap-ahb/dpu@20300000')
-        self.assertTrue(dpu.has('sprd,initial-stop-state'))
+        self.assertFalse(dpu.has('sprd,initial-stop-state'))
         phandle = {name: struct.unpack('>I', tree.find('/' + name).get('phandle'))[0] for name, _ in K706_DISPLAY_CLOCKS}
         sources = [phandle[name] for name, _ in K706_DISPLAY_CLOCKS[:7]]
         self.assertEqual(sources + [phandle['k706-clk-384m'], phandle['k706-clk-dpi'], clock], dpu.cells('clocks'))
         self.assertEqual([76800000], tree.find('/k706-clk-dpi').cells('clock-frequency'))
         self.assertEqual(['clk_parent'] + [f'clk_pwm{i}{s}' for i in range(4) for s in ('', '_eb')],
                          tree.find('/soc/aon/pwm@32260000').strings('clock-names'))
-        self.assertTrue(any('initial-stop-state' in e for e in edits))
+        self.assertTrue(any('original node kept' in e for e in edits))
+        blob_reset, edits_reset = derive_k706_dtb(load_runtime_dtb(), 2 << 30, 4, 793786, display='dpu-reset')
+        self.assertTrue(fdt.Tree.parse(blob_reset).find('/soc/ap-ahb/dpu@20300000').has('sprd,initial-stop-state'))
+        self.assertTrue(any('initial-stop-state added' in e for e in edits_reset))
         blob_none, _ = derive_k706_dtb(load_runtime_dtb(), 2 << 30, 4, 793786, display='none')
         tree_none = fdt.Tree.parse(blob_none)
         enabled_none = {p for p, n in tree_none.root.walk() if n.has('compatible') and n.text('status') != 'disabled'}
@@ -997,7 +1001,8 @@ class StockBaselineTests(unittest.TestCase):
         self.assertIn('/ion', enabled_none)
 
     def test_k706_display_binds_original_drm(self):
-        runs = [r for r in self.k706_runs('ext4') if r.get('display') == 'dpu']
+        runs = [r for r in self.k706_runs('ext4') if r.get('display') in ('dpu', 'dpu-reset')
+                and any('initial-stop-state added' in e for e in r.get('dtb_edits', []))]
         if not runs:
             self.skipTest('no k706 run with the display profile yet')
         text = self.console(runs[-1])
@@ -1017,6 +1022,7 @@ class StockBaselineTests(unittest.TestCase):
 
     def test_k706_display_hwc_then_mali(self):
         runs = [r for r in self.k706_runs('ext4') if r.get('display') == 'dpu'
+                and r.get('graphics', {}).get('profile', 'STOCK_MALI') == 'STOCK_MALI'
                 and '/local/tmp/k706-logcat.txt' in r.get('data', {}).get('files', {})]
         if not runs:
             self.skipTest('no display run with a logcat file yet')
@@ -1069,9 +1075,16 @@ class StockBaselineTests(unittest.TestCase):
             self.skipTest('no k706 run overlay')
         image, fs = datafs.open_data(overlay)
         try:
-            if image.chain()[1] != 'stock-userdata-ext4.qcow2':
+            chain = image.chain()[1:]
+            userdata_layers = [name for name in chain if name.startswith('stock-userdata-')]
+            if not userdata_layers:
                 self.skipTest('last run used blank userdata')
-            self.assertEqual(['stock-userdata-ext4.qcow2', 'stock-base.qcow2'], image.chain()[1:])
+            # run overlay -> optional graphics profile layer (W-33) -> synthetic userdata layer -> verified base
+            graphics = [name for name in chain if name.startswith('stock-gfx-')]
+            self.assertEqual(graphics + userdata_layers + ['stock-base.qcow2'], chain)
+            self.assertEqual(1, len(userdata_layers))
+            kind = userdata_layers[0][len('stock-userdata-'):-len('.qcow2')]
+            self.assertTrue(all(name.endswith(f'-{kind}.qcow2') for name in graphics))
             self.assertEqual(0xEF53, struct.unpack_from('<H', fs.read(1024, 1024), 56)[0])
             names = {path for path, _, _ in fs.paths()}
             self.assertIn('/lost+found', names)
@@ -1168,11 +1181,345 @@ class McuLinkTests(unittest.TestCase):
                                                  summary['unsupported_accesses']))
 
 
+def ppm_pixels(data):
+    """(width, height, RGB bytes) of a binary PPM (P6, maxval 255) as written by QEMU's screendump."""
+    fields, position = [], 2
+    if data[:2] != b'P6':
+        raise ValueError('not a binary PPM')
+    while len(fields) < 3:
+        while data[position:position + 1].isspace():
+            position += 1
+        if data[position:position + 1] == b'#':
+            position = data.index(b'\n', position) + 1
+            continue
+        end = position
+        while not data[end:end + 1].isspace():
+            end += 1
+        fields.append(int(data[position:end]))
+        position = end
+    width, height, maxval = fields
+    if maxval != 255:
+        raise ValueError('only 8-bit PPM is supported')
+    pixels = data[position + 1:position + 1 + width * height * 3]
+    if len(pixels) != width * height * 3:
+        raise ValueError('truncated PPM')
+    return width, height, pixels
+
+
+def synthetic_lp_metadata(partitions):
+    """Geometry + slot-0 metadata blob for a 64 MiB synthetic super with the given [(name, start, sectors)]."""
+    from Emulation.graphics import lpmeta
+    meta = {'header_size': 128, 'partitions': [], 'extents': [],
+            'groups': [{'name': 'default', 'flags': 0, 'maximum_size': 0},
+                       {'name': 'group_test', 'flags': 0, 'maximum_size': 64 << 20}],
+            'block_devices': [{'first_logical_sector': 2048, 'alignment': 512, 'alignment_offset': 0,
+                               'size': 64 << 20, 'name': 'super', 'flags': 0}]}
+    for index, (name, start, sectors) in enumerate(partitions):
+        meta['partitions'].append({'name': name, 'attributes': 1, 'first_extent': index, 'num_extents': 1,
+                                   'group': 1})
+        meta['extents'].append({'num_sectors': sectors, 'target_type': 0, 'target_data': start,
+                                'target_source': 0})
+    return meta, lpmeta.serialize(meta, 65536)
+
+
+class GraphicsToolTests(unittest.TestCase):
+    """W-33 tooling on synthetic inputs only: LP metadata, the ext4 editor, the userdata fixture format."""
+
+    def test_lp_metadata_round_trip_and_rejections(self):
+        from Emulation.graphics import lpmeta
+        meta, blob = synthetic_lp_metadata([('vendor', 2048, 4096), ('system', 6144, 8192)])
+        self.assertEqual(meta['partitions'], lpmeta.parse(blob, 0)['partitions'])
+        self.assertEqual(blob, lpmeta.serialize(lpmeta.parse(blob, 0), 65536))       # byte-exact round trip
+        self.assertEqual([(14336, 131072)], lpmeta.free_ranges(meta))
+        grown = lpmeta.with_extents(meta, {'vendor': [(2048, 4096), (14336, 1024)]})
+        self.assertEqual(5120, lpmeta.partition_sectors(grown, 'vendor'))
+        corrupt = bytearray(blob)
+        corrupt[200] ^= 1                                                             # inside the tables
+        with self.assertRaisesRegex(lpmeta.LpError, 'tables checksum'):
+            lpmeta.parse(bytes(corrupt), 0)
+        with self.assertRaisesRegex(lpmeta.LpError, 'overlap'):
+            lpmeta.with_extents(meta, {'vendor': [(2048, 4096), (8000, 64)]})
+        with self.assertRaisesRegex(lpmeta.LpError, 'outside'):
+            lpmeta.with_extents(meta, {'vendor': [(2048, 4096), (131000, 4096)]})
+
+    def synthetic_fs(self, files=None):
+        from Emulation import userdata
+        from Emulation.graphics import ext4edit
+        blocks, summary = userdata.make_ext4(40 << 20, files or {'/k706/template': b'label donor'})
+        return ext4edit.Ext4(lambda n: blocks.get(n, bytes(4096))), summary
+
+    def test_ext4_editor_grow_add_and_check(self):
+        from Emulation.graphics import ext4edit
+        fs, summary = self.synthetic_fs()
+        self.assertTrue(fs.check()['ok'])
+        self.assertEqual(10240, fs.grow(20480))
+        payload = bytes(range(256)) * 600                                             # 38 blocks
+        template = fs.lookup('/k706/template')
+        number, first, count = fs.create_file('/k706', 'payload.so', payload, template)
+        fs.create_symlink('/k706', 'alias.so', 'payload.so', template)
+        fs.rewrite_file('/k706/template', b'label donor, rewritten')
+        report = fs.check()
+        self.assertTrue(report['ok'], report)
+        self.assertEqual((20480, 38), (report['blocks'], count))
+        self.assertEqual(payload, fs.read(fs.inode(fs.lookup('/k706/payload.so'))))
+        self.assertEqual(b'payload.so', fs.read(fs.inode(fs.lookup('/k706/alias.so'))))
+        self.assertTrue(all(fs.block_in_use(first + index) for index in range(count)))
+        with self.assertRaisesRegex(ext4edit.Ext4Error, 'already exists'):
+            fs.create_symlink('/k706', 'alias.so', 'x', template)
+        with self.assertRaisesRegex(ext4edit.Ext4Error, 'new block group'):
+            fs.grow(40000)
+        with self.assertRaisesRegex(ext4edit.Ext4Error, 'does not fit'):
+            fs.rewrite_file('/k706/template', bytes(5000))
+
+    def test_ext4_check_detects_inconsistency(self):
+        fs, _ = self.synthetic_fs()
+        descriptor = fs.descriptor(0)
+        descriptor['free_blocks'] -= 1
+        fs.write_descriptor(0, descriptor)                                            # counts no longer match
+        report = fs.check()
+        self.assertFalse(report['ok'])
+        self.assertTrue(any('free blocks' in problem for problem in report['problems']))
+
+    def test_userdata_fixture_formats(self):
+        from Emulation.graphics import ext4edit
+        binary = bytes(range(251)) * 90                                               # 22,590 bytes, 6 blocks
+        fs, summary = self.synthetic_fs({'/k706/tool': (binary, 0o100755), '/k706/one': b'single block'})
+        self.assertTrue(fs.check()['ok'])
+        tool = fs.inode(fs.lookup('/k706/tool'))
+        one = fs.inode(fs.lookup('/k706/one'))
+        self.assertEqual(binary, fs.read(tool))
+        self.assertEqual(0o100755, struct.unpack_from('<H', tool, 0)[0])
+        self.assertTrue(struct.unpack_from('<I', tool, 0x20)[0] & ext4edit.EXTENTS_FL)
+        self.assertFalse(struct.unpack_from('<I', one, 0x20)[0] & ext4edit.EXTENTS_FL)   # legacy block map kept
+        self.assertEqual(0o040755, struct.unpack_from('<H', fs.inode(fs.lookup('/k706')), 0)[0])
+
+    def test_graphics_profile_contract(self):
+        from Emulation.graphics import profiles
+        lock = json.loads((DEV / 'Emulation/graphics/swiftshader.lock.json').read_text(encoding='utf-8'))
+        self.assertEqual('system-images;android-29;default;arm64-v8a', lock['package']['sdk_path'])
+        self.assertTrue(lock['archive']['url'].startswith('https://dl.google.com/android/repository/'))
+        self.assertRegex(lock['archive']['sha1'], '^[0-9a-f]{40}$')
+        self.assertEqual(['/lib64/egl/libEGL_swiftshader.so', '/lib64/egl/libGLESv1_CM_swiftshader.so',
+                          '/lib64/egl/libGLESv2_swiftshader.so'], [lib['vendor_path'] for lib in lock['libraries']])
+        self.assertTrue(all(re.fullmatch('[0-9a-f]{64}', lib['sha256']) for lib in lock['libraries']))
+        self.assertEqual({'mali': 'STOCK_MALI', 'swiftshader': 'STOCK_SWIFTSHADER'},
+                         {key: value['id'] for key, value in profiles.PROFILES.items()})
+        self.assertFalse(profiles.PROFILES['mali']['modified'])
+        self.assertIn('ro.hardware.egl=swiftshader', profiles.PROPERTY_LINES)
+        self.assertEqual(('/lib/egl', 'libGLES_swiftshader.so', 'libGLES_mali.so'), profiles.ALIAS_32)
+        source = (DEV / 'Tests/graphics/k706_gfxtest.c').read_text(encoding='utf-8')
+        for name in ('gralloc_rgba8888_cpu_round_trip', 'gralloc_rgbx8888_cpu_round_trip', 'egl_pbuffer_render',
+                     'egl_image_gralloc_render', 'egl_window_surface_bufferqueue', 'egl_native_fence_sync'):
+            self.assertIn(f'"{name}"', source)
+
+
+@unittest.skipUnless((LOCAL / 'Firmware.zip').is_file() and (LOCAL / 'gfx' / 'downloads').is_dir(),
+                     'private lab inputs and the W-33 download')
+class GraphicsLabTests(unittest.TestCase):
+    """W-33 Phase 1 and profile layer against the pinned emulator image and the original K706 partitions."""
+
+    def test_swiftshader_artifacts_match_lock(self):
+        from Emulation.graphics import swiftshader
+        fetched = swiftshader.fetch()
+        extracted = swiftshader.extract()
+        self.assertEqual(498049256, fetched['bytes'])
+        self.assertEqual([('vendor', 1048576, 56623104)], [tuple(p) for p in extracted['partitions']])
+        self.assertEqual(3, len(extracted['libraries']))
+
+    def test_swiftshader_abi_against_original_namespaces(self):
+        from Emulation.graphics import swiftshader
+        report = swiftshader.inspect()
+        self.assertTrue(report['ok'])
+        for library in report['libraries']:
+            self.assertEqual('ELF64 AArch64', library['elf'])
+            self.assertEqual(library['undefined_symbols'], library['resolved'])
+            self.assertNotIn('NOT LINKED', library['namespace'].values())
+            self.assertEqual(['sync_wait@LIBSYNC -> unversioned libsync.so'],
+                             library['resolved_by_unversioned_provider'])
+        precedent = report['original_vendor_precedent']
+        self.assertIn('sync_wait@LIBSYNC', precedent['/lib64/hw/gralloc.ums512.so'])
+        self.assertIn('sync_merge@LIBSYNC', precedent['/lib64/hw/hwcomposer.ums512.so'])
+
+    def test_swiftshader_profile_layer(self):
+        from Emulation.graphics import profiles
+        result = profiles.build('swiftshader', 'ext4')
+        verification = result['verification']
+        self.assertTrue(verification['ok'], verification['problems'])
+        self.assertEqual(['/build.prop'], verification['changed'])
+        self.assertEqual(['/lib/egl/libGLES_swiftshader.so', '/lib64/egl/libEGL_swiftshader.so',
+                          '/lib64/egl/libGLESv1_CM_swiftshader.so', '/lib64/egl/libGLESv2_swiftshader.so'],
+                         verification['added'])
+        lp = result['changes']['lp_metadata']
+        self.assertEqual([[2983328, 5299128]], lp['after']['system'])                  # = system ext4 size
+        self.assertEqual([[2372352, 610976], [8282456, 114344]], lp['after']['vendor'])
+        self.assertEqual(lp['before']['product'], lp['after']['product'])
+        self.assertEqual(1, lp['untouched'][0]['slot'])
+        self.assertEqual((75147, 90665), (result['changes']['blocks_before'], result['changes']['blocks_after']))
+
+    def test_swiftshader_profile_refuses_unpinned_binary(self):
+        from Emulation.graphics import profiles, swiftshader
+        original = swiftshader.load_lock
+        def tampered():
+            lock = original()
+            lock['libraries'][0]['sha256'] = '0' * 64
+            return lock
+        swiftshader.load_lock = tampered
+        try:
+            with self.assertRaisesRegex(RuntimeError, 'SHA-256 differs'):
+                profiles.plan()
+        finally:
+            swiftshader.load_lock = original
+
+    def test_gfxtest_links_against_original_libraries(self):
+        from Emulation.graphics import gfxtest, swiftshader
+        result = gfxtest.build()
+        data = Path(result['binary']).read_bytes()
+        self.assertIn(b'/system/bin/linker64\0', data[:0x400])
+        self.assertEqual(3, struct.unpack_from('<H', data, 16)[0])                     # ET_DYN (PIE)
+        self.assertEqual(['libc.so', 'libdl.so', 'liblog.so', 'libsync.so', 'libEGL.so', 'libGLESv2.so',
+                          'libnativewindow.so', 'libmediandk.so'], result['needed'])
+        self.assertEqual(183, swiftshader.Elf(data).machine)
+
+
+@unittest.skipUnless((LOCAL / 'S3.zip').is_file(), 'private lab receipts')
+class GraphicsReceiptTests(unittest.TestCase):
+    """W-33 run receipts (Local/S3.zip): STOCK_SWIFTSHADER boots, isolated graphics tests, display handoff."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.archive = zipfile.ZipFile(LOCAL / 'S3.zip')
+        cls.runs = []
+        for name in cls.archive.namelist():
+            if name.startswith('stock/k706-') and name.endswith('/result.json'):
+                run = json.loads(cls.archive.read(name))
+                if run.get('profile') == 'k706' and run.get('error') is None:
+                    cls.runs.append((int(re.search(r'-(\d+)/result\.json$', name).group(1)), run))
+        cls.runs = [run for _, run in sorted(cls.runs, key=lambda item: item[0])]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.archive.close()
+
+    def read(self, run, name):
+        try:
+            return self.archive.read(run['token'] + name).decode('utf-8', 'replace')
+        except KeyError:
+            return None
+
+    def swiftshader_runs(self, predicate=lambda run: True):
+        return [r for r in self.runs if r.get('graphics', {}).get('profile') == 'STOCK_SWIFTSHADER' and predicate(r)]
+
+    def test_first_swiftshader_boot_reached_display_enable(self):
+        runs = self.swiftshader_runs(lambda r: 'size 8' in (self.read(r, 'mmio.log') or ''))
+        if not runs:
+            self.skipTest('no receipt of the first STOCK_SWIFTSHADER boot')
+        run = runs[0]
+        console = self.read(run, 'console.log')
+        self.assertIn("Invalid write at addr 0x20, size 8, region 'sprd-dpu-r4p0'", self.read(run, 'mmio.log'))
+        self.assertIn('sprd_crtc_atomic_enable()', console)
+        self.assertIn('external abort', run['blocker'])                                 # fixed by E-S3-DPU-STP
+        self.assertIn("Unable to set property 'ro.hardware.egl' to 'mali'", console)    # build.prop value wins
+        self.assertNotIn('Failed creating base context', self.read(run, 'data/local/tmp/k706-logcat.txt') or '')
+
+    def test_isolated_graphics_tests_on_swiftshader(self):
+        runs = self.swiftshader_runs(lambda r: '/local/tmp/k706-gfxtest.txt' in r.get('data', {}).get('files', {}))
+        if not runs:
+            self.skipTest('no STOCK_SWIFTSHADER run with the isolated graphics test')
+        output = self.read(runs[-1], 'data/local/tmp/k706-gfxtest.txt')
+        verdicts = dict(re.findall(r'^TEST (\S+) (PASS|FAIL|INFO|SKIP)', output, re.M))
+        for name in ('gralloc_rgba8888_cpu_round_trip', 'gralloc_rgbx8888_cpu_round_trip', 'gralloc_rgba8888_720x1280',
+                     'egl_initialize', 'egl_pbuffer_render', 'egl_image_gralloc_render',
+                     'egl_window_surface_bufferqueue'):
+            self.assertEqual('PASS', verdicts.get(name), name)
+        self.assertEqual('SKIP', verdicts['egl_native_fence_sync'])            # not exposed by SwiftShader 4.1
+        self.assertIn('renderer="Google SwiftShader" version="OpenGL ES 3.0 SwiftShader 4.1.0.5"', output)
+        self.assertIn('K706-GFXTEST-DONE pass=7 fail=0 skip=1', output)
+        self.assertIn('K706-GFXTEST-EXIT 0', output)
+
+    def test_surfaceflinger_and_system_server_on_swiftshader(self):
+        runs = self.swiftshader_runs(lambda r: '/local/tmp/k706-sf-1.txt' in r.get('data', {}).get('files', {}))
+        if not runs:
+            self.skipTest('no STOCK_SWIFTSHADER snapshot yet')
+        run = runs[0]
+        processes = self.read(run, 'data/local/tmp/k706-ps-1.txt')
+        for name in ('surfaceflinger', 'system_server', 'bootanimation', 'android.hardware.graphics.composer@2.1'):
+            self.assertIn(name, processes)
+        maps = self.read(run, 'data/local/tmp/k706-sfmaps-1.txt')
+        self.assertIn('/vendor/lib64/egl/libGLESv2_swiftshader.so', maps)
+        self.assertIn('/vendor/lib64/hw/gralloc.ums512.so', maps)
+        self.assertNotIn('libGLES_mali.so', maps)
+        state = self.read(run, 'data/local/tmp/k706-sf-1.txt')
+        self.assertIn('EGL implementation : 1.4 SwiftShader 4.1.0.5', state)
+        self.assertIn('powerMode=2', state)
+        self.assertIn('transform 0x00000004 (ROT_90 )', state)                           # QF landscape rotation
+        self.assertIn('[ro.hardware.egl]: [swiftshader]', self.read(run, 'data/local/tmp/k706-props-1.txt'))
+
+    def test_stop_state_dt_stalls_vsync(self):
+        runs = self.swiftshader_runs(lambda r: any('initial-stop-state added' in e for e in r.get('dtb_edits', []))
+                                     and '/local/tmp/k706-sf-1.txt' in r.get('data', {}).get('files', {}))
+        if not runs:
+            self.skipTest('no STOCK_SWIFTSHADER run with the stop-state DT')
+        run = runs[0]
+        state = self.read(run, 'data/local/tmp/k706-sf-1.txt')
+        self.assertIn('VSyncState={displayId=0, count=0}', state)                         # no vsync ever
+        self.assertIn('flips=0', state)                                                  # nothing composed
+        self.assertIn('Event handler timeout', self.read(run, 'data/local/tmp/k706-logcat.txt'))
+        width, height, pixels = ppm_pixels(self.archive.read(run['token'] + 'screen.ppm'))
+        self.assertEqual((720, 1280), (width, height))
+        self.assertFalse(any(pixels))                                                    # black scan-out
+
+    def test_display_handoff_binds_running_dpu(self):
+        runs = [r for r in self.runs if r.get('display') == 'dpu' and 'sprd-dpu-r4p0.boot-running=on' in r['argv']]
+        if not runs:
+            self.skipTest('no run with the boot-loader display handoff')
+        console = self.read(runs[0], 'console.log')
+        self.assertIn('[drm] Initialized sprd 1.0.0', console)
+        self.assertNotIn('DPU is not initialized before entering kernel', console)       # original DT kept
+        self.assertNotIn('Synchronous External Abort', console)
+
+    def test_bootanimation_crash_is_the_audio_error_path(self):
+        """E-S3-BOOTANIM-AUDIO: the fatal-signal dump maps into audioplay::playClip of the original binary."""
+        if not (LOCAL / 'Firmware.zip').is_file():
+            self.skipTest('original firmware not available')
+        dump = None
+        for run in self.swiftshader_runs(lambda r: r.get('display') == 'dpu'):
+            console = self.read(run, 'console.log') or ''
+            if 'Comm: BootAnimation' in console:
+                dump = console[console.index('Comm: BootAnimation'):][:4000]
+                break
+        if dump is None:
+            self.skipTest('no fatal-signal dump of the bootanimation thread')
+        pc = int(re.search(r'pc : \[<([0-9a-f]+)>\]', dump).group(1), 16)
+        bss = int(re.search(r'x22: ([0-9a-f]+)', dump).group(1), 16)
+        offset = pc - (bss - 0x5000)                                    # .bss of /system/bin/bootanimation at 0x5000
+        self.assertEqual(0x307c, offset)
+        import lzma
+        from Emulation.graphics import ext4edit, swiftshader
+        start, length = swiftshader.stored_member(LOCAL / 'Firmware.zip', 'raw/system.img')
+        system = ext4edit.Ext4(ext4edit.FileBlocks([(LOCAL / 'Firmware.zip', start, length)]))
+        try:
+            binary = system.read(system.inode(system.lookup('/system/bin/bootanimation')))
+        finally:
+            system.source.close()
+        section = next(s for s in swiftshader.Elf(binary).sections if s['label'] == '.gnu_debugdata')
+        mini = lzma.decompress(binary[section['offset']:section['offset'] + section['size']])
+        elf = swiftshader.Elf(mini)
+        symtab = next(s for s in elf.sections if s['type'] == 2)
+        strings = elf.sections[symtab['link']]['offset']
+        names = []
+        for position in range(symtab['offset'], symtab['offset'] + symtab['size'], 24):
+            name_offset, info, _, _, value, size = struct.unpack_from('<IBBHQQ', mini, position)
+            if info & 0xF == 2 and value <= offset < value + size:              # STT_FUNC containing the pc
+                names.append(elf.cstr(strings + name_offset))
+        self.assertEqual(['_ZN9audioplay8playClipEPKhi'], names)
+        self.assertEqual(0xF9400008, struct.unpack_from('<I', binary, offset)[0])  # ldr x8, [x0]: NULL queue
+
+
 def public_suite():
     """Explicit allowlist: no MCU, reference archives, browser, VM or downloaded tools."""
     loader = unittest.defaultTestLoader
     suite = unittest.TestSuite()
-    for group in (ProtocolTests, ModelTests, StockToolTests):
+    for group in (ProtocolTests, ModelTests, StockToolTests, GraphicsToolTests):
         suite.addTests(loader.loadTestsFromTestCase(group))
     for name in ('test_physical_mode_unavailable', 'test_panel_packet_validation',
                  'test_static_source_filter'):

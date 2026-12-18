@@ -18,11 +18,14 @@ Configurazioni mantenute: **STOCK** (Android 10 + Linux 4.14.133 originali), **A
 4. **W-29 · Quattro configurazioni:** selettore nel pannello, overlay indipendenti e classificazione differenziale dei guasti.
 5. **W-30 · Kernel 4.14 ricostruito:** solo come ripiego dichiarato, se il binario originale non può proseguire.
 6. **W-32 · Sottosistema display:** DPU, DSI, D-PHY, pannello e IOMMU del display agli indirizzi originali, perché il driver DRM originale crei `/dev/dri/card0` e l’HWC UNISOC si inizializzi.
-7. **W-33 · EGL/GLES senza GPU:** la Mali-G52 non ha un modello di emulazione; un renderer software è una modifica di Strategia C, selezionabile e con lo stack originale come controllo negativo.
+7. **W-33 · EGL/GLES senza GPU:** la Mali-G52 non ha un modello di emulazione; un renderer software è una modifica di Strategia C, selezionabile e con lo stack originale come controllo negativo. Profili `STOCK_MALI` (originale) e `STOCK_SWIFTSHADER` (SwiftShader 4.1.0.5 a 64 bit in una copia usa e getta della vendor, ogni modifica elencata e verificata), vedi [profili grafici](Documentation/GRAPHICS_PROFILES.md).
+8. **W-34 · Consegna del display dal bootloader:** il DPU esce dal reset già in esecuzione, come lo lascia U-Boot originale; il nodo DPU originale resta invariato (`--display dpu`), `--display dpu-reset` resta il controllo che riproduce lo stallo del vsync.
+9. **W-35 · SwiftShader a 32 bit:** compilazione da sorgente (AOSP android10) solo se i client GL a 32 bit servono per S9–S12; richiede un host Linux.
+10. **W-36 · Percorso audio minimo:** `media.audio_policy` pubblicato senza il codec fisico, così che il bootanimation originale non cada nel suo percorso di errore audio (oggi aggirato con la fixture diagnostica `ext4-silent`).
 
 **Criterio di uscita:** ogni checkpoint da S0 a S13 della [milestone STOCK](Documentation/MILESTONES.md) è dimostrato da una ricevuta. Il first-stage init da solo **non** completa la baseline.
 
-**Stato al 17 dicembre (3f):** sulla macchina `k706` il kernel originale arriva a Zygote e surfaceflinger; con i modelli DPU/DSI il driver DRM originale crea `/dev/dri/card0` e l'HWC UNISOC si inizializza (W-32 parziale). S8 è ora bloccato dalla GPU: SurfaceFlinger muore nel driver EGL Mali, che non trova la GPU. Prossimo: W-33 (renderer software dichiarato, da autorizzare), poi S8–S10. Istruzioni nel [passaggio di consegne](CHATGPT_HANDOFF.md).
+**Stato al 18 dicembre (3g):** W-33 in corso. Analisi statica completa (provenienza, ABI, namespace, gralloc1), strato STOCK_SWIFTSHADER verificato, test grafici isolati 7/0/1 sullo stack di buffer originale. Con SwiftShader SurfaceFlinger originale resta attivo, il display si accende con la rotazione QF e system_server parte (prima volta in STOCK). Corretti due limiti del modello DPU (scritture a 64 bit, consegna dal bootloader). Il bootanimation originale cade nel percorso di errore audio per l'assenza di un modello audio. Prossimo: primo fotogramma con `ext4-silent`, controllo negativo Mali dei test isolati, poi `sys.boot_completed`, servizi QF e S10. Istruzioni nel [passaggio di consegne](CHATGPT_HANDOFF.md).
 
 ### A · Portare Android 16 sul banco — W-09, W-23, W-10
 
@@ -52,7 +55,7 @@ Configurazioni mantenute: **STOCK** (Android 10 + Linux 4.14.133 originali), **A
 
 | ID | Stato | Evidenza disponibile o condizione mancante |
 |---|---|---|
-| MS · Baseline STOCK | Parziale | S0–S6 verificati; S7 parziale (Zygote, surfaceflinger, DRM e HWC originali); S8 bloccato dalla GPU Mali (renderer software W-33); S9–S13 aperti |
+| MS · Baseline STOCK | Parziale | S0–S6 verificati; S7 parziale; S8 e S11 parziali solo nel profilo dichiarato STOCK_SWIFTSHADER (SurfaceFlinger con SwiftShader, system_server avviato, nessun fotogramma ancora presentato); STOCK_MALI bloccato dalla GPU; S9–S13 aperti |
 | M0 · Inventario | **Verificato** | 47 immagini controllate e 10.710 file iniziali invariati |
 | M1 · Contratto hardware | Parziale | Estrazione eseguita; restano dipendenze dei servizi, permessi e compatibilità ABI |
 | M2 · Linux virtuale | **Verificato** | Avvio ARM64, Binder e UART dedicata; I/O completo per Android ancora aperto |

@@ -91,12 +91,14 @@ def verify():
             'synthetic': ['userdata (zero)', 'RPMB absent']}
 
 
-def overlay(target, userdata='blank'):
+def overlay(target, userdata='blank', graphics='mali'):
     """Fresh copy-on-write overlay for one run; the base stays unchanged.
 
     userdata='blank' stacks the overlay directly on the base (userdata all zero, the negative control);
     userdata='ext4' (or the diagnostic 'ext4-logcat') stacks it on a synthetic userdata layer built by
     Emulation/userdata.py.
+    graphics='mali' keeps the original graphics stack; graphics='swiftshader' inserts the STOCK_SWIFTSHADER
+    layer of Emulation/graphics/profiles.py (built on demand above the userdata layer) under the run overlay.
     """
     target = Path(target)
     if target.exists():
@@ -109,6 +111,9 @@ def overlay(target, userdata='blank'):
         backing = synthetic.layer_path(userdata)
     else:
         raise ValueError(userdata)
+    if graphics != 'mali':
+        from Emulation.graphics import profiles
+        backing = Path(profiles.build(graphics, userdata)['layer'])
     qemu_img('create', '-f', 'qcow2', '-F', 'qcow2', '-b', backing, target)
     return target
 

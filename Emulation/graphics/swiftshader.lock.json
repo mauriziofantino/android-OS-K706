@@ -1,0 +1,63 @@
+{
+ "comment": "Pinned inputs of the STOCK_SWIFTSHADER testbench graphics profile (K706 NEXT, W-33). Binaries are downloaded and extracted into Local/gfx/ and never committed.",
+ "package": {
+  "sdk_path": "system-images;android-29;default;arm64-v8a",
+  "revision": 8,
+  "manifest_url": "https://dl.google.com/android/repository/sys-img/android/sys-img2-3.xml",
+  "manifest_sha256_observed": "7b119fdc282a65432aab52e8bbc64546f7fb6ec74e79e235633c60d06564b111",
+  "manifest_note": "the manifest is re-published by Google; only the archive checksums below are pinned",
+  "build_fingerprint": "Android/sdk_phone64_arm64/emulator64_arm64:10/QSR1.211112.002/7910984:userdebug/test-keys",
+  "build": "sdk_phone64_arm64 QSR1.211112.002 7910984 userdebug test-keys (Android 10, API 29)",
+  "abi": "arm64-v8a only (ro.vendor.product.cpu.abilist32 empty, no /lib/egl in vendor)",
+  "license": "SwiftShader: Apache License 2.0 (see arm64-v8a/NOTICE.txt in the archive)"
+ },
+ "archive": {
+  "file": "arm64-v8a-29_r08.zip",
+  "url": "https://dl.google.com/android/repository/sys-img/android/arm64-v8a-29_r08.zip",
+  "bytes": 498049256,
+  "sha1": "fa0d67d7430fcc84b2fe2508ea81e92ac644e264",
+  "sha256": "7fd1610e16a69ac2e202278e82077de134ce404fe099d872019f69f3a340acdd"
+ },
+ "vendor_image": {
+  "member": "arm64-v8a/vendor.img",
+  "bytes": 58720256,
+  "sha256": "d154829c11544a9c6b1ea8e490a9b7ae2babd3e852ed5f1e02aaf5d1e44a1cee",
+  "layout": "GPT disk",
+  "partition": "vendor",
+  "partition_offset": 1048576,
+  "partition_bytes": 56623104,
+  "ext4_ro_compat": "0x407b (includes shared_blocks: read-only for ext4edit)",
+  "build_prop_sha256": "c58418b76a738384b750de93dc101822208e280dc4b4a6f0df7abda52f44651e"
+ },
+ "swiftshader": {
+  "version": "4.1.0.5",
+  "gl_version_string": "OpenGL ES 3.0 SwiftShader 4.1.0.5",
+  "build_configuration": "AOSP android10 external/swiftshader Android.bp: -DHAVE_GRALLOC1 (gralloc1 LOCK/UNLOCK used when the gralloc module API major version is 1); EGL window surfaces request GRALLOC_USAGE_SW_READ_OFTEN|SW_WRITE_OFTEN"
+ },
+ "libraries": [
+  {
+   "vendor_path": "/lib64/egl/libEGL_swiftshader.so",
+   "bytes": 2723168,
+   "sha256": "bff96edc9965e7889db7cd770fc2305e6f8f2d3b46f9c527825e04be4c9d8760",
+   "build_id": "51dcc2fcab44560e5b2882ff672e34ef",
+   "mode": "0o100644",
+   "selinux": "u:object_r:same_process_hal_file:s0"
+  },
+  {
+   "vendor_path": "/lib64/egl/libGLESv1_CM_swiftshader.so",
+   "bytes": 13412832,
+   "sha256": "fc4e2ced2010f4fb7b5125e701ed11fadaaa85e275f34438cac2b0d1f8e6c2b3",
+   "build_id": "521bf97f3e84fec66903613e25403896",
+   "mode": "0o100644",
+   "selinux": "u:object_r:same_process_hal_file:s0"
+  },
+  {
+   "vendor_path": "/lib64/egl/libGLESv2_swiftshader.so",
+   "bytes": 14037264,
+   "sha256": "e415dd4b2c5a9a3075078645c243c6eafe3dee59998e30060a503bef62768e8d",
+   "build_id": "417574eba2983aaa6979aa5ea70a7ca2",
+   "mode": "0o100644",
+   "selinux": "u:object_r:same_process_hal_file:s0"
+  }
+ ]
+}

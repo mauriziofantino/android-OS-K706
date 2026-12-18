@@ -4,6 +4,28 @@
 
 Diario in ordine cronologico inverso. Le date delle prove seguono i registri UTC del laboratorio. I riferimenti `E-…` rimandano al [registro delle evidenze](Documentation/EVIDENCE_REGISTER.csv). I dati grezzi restano locali: un riferimento a una traccia non indica che l’archivio sia distribuito da GitHub.
 
+## 2026-12-18 · Sessione 3g — W-33: profili grafici STOCK_MALI e STOCK_SWIFTSHADER
+
+**Base:** `e87b9ac` · **Attività:** W-33, W-32, nuove W-34, W-35, W-36 · **Milestone:** MS (S8 e S11 parziali solo nel profilo dichiarato).
+
+**Obiettivo:** un renderer EGL/GLES software selezionabile, solo per il banco, che lasci invariati kernel, SurfaceFlinger QF, gralloc Mali, HWC UNISOC, driver display, applicazioni e servizi.
+
+| Passo | Osservazione | Decisione / correzione |
+|---|---|---|
+| Provenienza | Immagine ufficiale `system-images;android-29;default;arm64-v8a` r8, SHA-1 uguale al manifest Google; SwiftShader 4.1.0.5, "OpenGL ES 3.0"; **solo 64 bit**, nessuna immagine API 29 armeabi-v7a (`E-S3-SWS-PROVENANCE`, `E-S3-SWS-ABI32`) | Tutto fissato in `swiftshader.lock.json`; i binari restano in `Local/gfx/` |
+| ABI | NEEDED tutti LL-NDK o VNDK-SP; 736/736 simboli risolti nel namespace sphal originale; `sync_wait@LIBSYNC` si lega alla libsync originale non versionata, come già fanno gralloc e HWC originali (`E-S3-SWS-ABI`) | Analisi riproducibile in `swiftshader.py inspect` |
+| Gralloc | SwiftShader usa `hw_get_module` e gralloc1 LOCK/UNLOCK (nessun mapper HIDL né ION); il modulo originale è gralloc1 1.0 con LOCK/UNLOCK; uso CPU ⇒ buffer lineari, niente AFBC (`E-S3-SWS-GRALLOC1`) | Nessun adattatore necessario |
+| Selezione | `ro.hardware.egl` non è in `build.prop`: lo imposta `init.common.rc` con `setprop … mali` in early-init (`E-S3-EGL-SELECT`) | La riga in `build.prop` vince (proprietà ro già impostata); `init.common.rc` resta identico |
+| Spazio | vendor pieno (230 blocchi liberi), super con 14,3 MiB liberi; le code delle partizioni logiche sono hashtree/FEC/footer AVB, mai letti perché il fstab originale non usa `avb` (`E-S3-VENDOR-SPACE`, `E-S3-AVB-LOGICAL`, spiegato il punto 27) | Strato COW: slot 0 LP (system ridotto al suo ext4, vendor con seconda estensione), vendor ext4 ingrandito, 3 librerie + alias 32 bit, 2 righe in `build.prop`; slot 1 (layout precedente) invariato (`E-S3-LP-SLOTS`, `E-S3-GFX-LAYER`) |
+| Test isolati | `k706_gfxtest` (clang di Visual Studio, link contro le librerie originali, fixture `ext4-gfxtest`): gralloc RGBA/RGBX e 720×1280, EGL pbuffer, EGLImage su buffer Mali, window surface su BufferQueue: 7 superati, 0 falliti, 1 saltato (native fence) (`E-S3-GFXTEST-SWS`) | Rendering in memoria verificato; la presentazione resta da vedere |
+| Prima corsa | SurfaceFlinger parte e non cade; all'accensione del display il kernel va in panic: STP a 64 bit su `panel_size`, rifiutato dal modello DPU (`E-S3-SWS-BOOT1`) | Accessi a 64 bit divisi in due da 32 bit (`E-S3-DPU-STP`) |
+| Seconda corsa | system_server avviato (prima volta in STOCK), bootanimation vivo, SurfaceFlinger con SwiftShader, display acceso con la rotazione QF (`E-S3-SF-SWS`); ma nessun vsync, `flips=0`, schermo nero (`E-S3-VSYNC-STALL`) | Causa: `sprd,initial-stop-state` del DT derivato. Ora il DPU parte in esecuzione come lo lascia U-Boot e il nodo DPU è quello originale (`E-S3-DPU-HANDOFF`, W-34) |
+| Terza e quarta corsa | system_server attivo per 1800 s; bootanimation cade con SIGSEGV; con `print-fatal-signals` il fault è `audioplay::playClip+0xa0` (coda OpenSL ES NULL): manca il modello audio, `media.audio_policy` non parte; la clip è in `/great/bootanimation.zip` (`E-S3-SWS-BOOT3`, `E-S3-BOOTANIM-AUDIO`) | Difetto del percorso di errore audio originale, non di SwiftShader. Fixture diagnostica `ext4-silent` (interruttore originale), W-36 per l'audio |
+
+**Regressione:** suite di laboratorio e profilo pubblico estesi con i test grafici (vedere `E-S3-REG7`).
+
+**Prossimo passo:** primo fotogramma presentato con `ext4-silent`, controllo negativo STOCK_MALI dei test isolati, poi `sys.boot_completed`, servizi QF e S10.
+
 ## 2026-12-17 · Sessione 3f — Percorso display: DRM e HWC originali sui modelli DPU/DSI
 
 **Base:** `c294e7c` · **Attività:** W-32 (parziale), W-33 · **Milestone:** MS (S8 bloccato dalla GPU).

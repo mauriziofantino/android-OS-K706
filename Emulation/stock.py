@@ -196,7 +196,7 @@ class StockRun:
     def __init__(self, profile='vsm', seconds=25.0, smp=1, mem=1024, cpu='cortex-a55',
                  bootargs=DEFAULT_ARGS, samples=(3.0, 10.0), firmware=FIRMWARE, vault=VAULT, icount=False,
                  mcu='none', userdata='ext4', mttcg=False, console_commands=(), console_trigger='console:/',
-                 display='dpu'):
+                 display='dpu', graphics='mali', screendumps=()):
         if profile not in ('vsm', 'no-monitor', 'k706'):
             raise ValueError(profile)
         if mttcg and icount:
@@ -207,12 +207,18 @@ class StockRun:
         self.bootargs, self.samples, self.vault, self.icount = bootargs, samples, vault, icount
         if mcu not in ('none', 'firmware'):
             raise ValueError(mcu)
-        if userdata not in ('ext4', 'ext4-logcat', 'blank'):
+        if userdata not in ('ext4', 'ext4-logcat', 'ext4-gfxtest', 'ext4-silent', 'blank'):
             raise ValueError(userdata)
         self.userdata = userdata
-        if display not in ('dpu', 'none'):
+        if display not in ('dpu', 'dpu-reset', 'none'):
             raise ValueError(display)
         self.display = display
+        if graphics not in ('mali', 'swiftshader'):
+            raise ValueError(graphics)
+        if graphics != 'mali' and (profile != 'k706' or userdata == 'blank'):
+            raise ValueError('graphics profiles need --profile k706 and a synthetic userdata layer')
+        self.graphics = graphics
+        self.screendumps = tuple(sorted({float(t) for t in screendumps if 0 < float(t) < seconds}))
         self.mcu, self.relay = mcu, None
         self.image, self.ramdisk = load_stock(firmware)
         self.symbols = Kallsyms.from_image(self.image)
@@ -261,7 +267,11 @@ class StockRun:
             return [QEMU, '-machine', PLAIN_MACHINE, *common, '-kernel', 'Image', '-initrd', 'rd.gz',
                     '-append', self.bootargs, '-serial', 'file:ns-uart.log']
         if self.profile == 'k706':
+            # dpu: the DPU model leaves reset running, as the original U-Boot hands the display over
+            # (the derived DT keeps the original DPU node without sprd,initial-stop-state).
+            handoff = ['-global', 'sprd-dpu-r4p0.boot-running=on'] if self.display == 'dpu' else []
             return [K706_QEMU, '-machine', 'k706', *common, '-bios', 'vsm.bin',
+                    *handoff,
                     '-device', f'loader,file=Image,addr={K706_KERNEL:#x},force-raw=on',
                     '-device', f'loader,file=rd.gz,addr={K706_INITRD:#x},force-raw=on',
                     '-device', f'loader,file=board.dtb,addr={K706_DTB:#x},force-raw=on',
@@ -331,12 +341,21 @@ class StockRun:
                 result['display'] = self.display
                 (folder / 'board.dtb').write_bytes(dtb)
                 K706_RUNS.mkdir(parents=True, exist_ok=True)
-                self.overlay = emmc.overlay(K706_RUNS / 'last-stock.qcow2', userdata=self.userdata)
+                self.overlay = emmc.overlay(K706_RUNS / 'last-stock.qcow2', userdata=self.userdata,
+                                            graphics=self.graphics)
                 result['emmc'] = {'base': str(emmc.BASE_IMAGE), 'overlay': str(self.overlay),
                                   'userdata': self.userdata}
                 if self.userdata != 'blank':
                     from Emulation import userdata as synthetic
                     result['emmc']['userdata_layer'] = synthetic.verify(self.userdata)
+                from Emulation.graphics import profiles as graphics_profiles
+                layer = graphics_profiles.build(self.graphics, self.userdata)
+                result['graphics'] = {'profile': graphics_profiles.PROFILES[self.graphics]['id'],
+                                      'modified': graphics_profiles.PROFILES[self.graphics]['modified'],
+                                      'layer': layer.get('layer'), 'content_sha256': layer.get('content_sha256'),
+                                      'changes_sha256': hashlib.sha256(json.dumps(
+                                          layer.get('changes'), sort_keys=True).encode()).hexdigest()
+                                      if layer.get('changes') else None}
                 from Emulation.console_tap import ConsoleTap
                 self.console_tap = ConsoleTap(self.console_commands, self.console_trigger)
                 self.console_tap.start()
@@ -366,17 +385,23 @@ class StockRun:
                 vm.request('cont')
                 start = time.monotonic()
                 info = ''
-                for boundary in sorted(set([*self.samples, self.seconds])):
+                displayed = self.profile == 'k706' and self.display in ('dpu', 'dpu-reset')
+                for boundary in sorted(set([*self.samples, *self.screendumps, self.seconds])):
                     time.sleep(max(0.0, start + boundary - time.monotonic()))
                     vm.request('stop')
                     info = vm.hmp('info registers')
                     regs = registers(info)
                     result['samples'].append({'t': round(time.monotonic() - start, 3), 'pc': hex(regs.get('PC', 0)),
                                               'symbol': self.symbol(regs.get('PC', 0)), 'el': regs.get('EL')})
+                    if displayed and boundary in self.screendumps:
+                        try:                   # DPU scan-out while the guest is stopped
+                            vm.request('screendump', filename=f'screen-{int(boundary):05d}.ppm')
+                        except Exception as exc:
+                            result.setdefault('screendump_errors', []).append([boundary, repr(exc)])
                     if boundary < self.seconds:
                         vm.request('cont')
                 result['registers'] = info
-                if self.profile == 'k706' and self.display == 'dpu':
+                if displayed:
                     try:                       # scan-out of the DPU model at the end of the run
                         vm.request('screendump', filename='screen.ppm')
                     except Exception as exc:
@@ -397,6 +422,8 @@ class StockRun:
                     ('vsm.log', 'ns-uart.log', 'console.log', 'ttyS0.log', 'mmio.log', 'ring.bin', 'board.dtb',
                      'screen.ppm')
                     if (folder / name).exists()}
+            for dump in sorted(folder.glob('screen-*.ppm')):
+                logs[dump.name] = dump.read_bytes()
             if self.console_tap is not None:
                 logs['console.log'] = bytes(self.console_tap.data)
         if self.profile == 'k706' and self.userdata != 'blank':
@@ -543,8 +570,8 @@ def derive_k706_dtb(original, ram_bytes, smp, initrd_size, display='dpu'):
             edits.append(f'{path}: node removed ({reason})')
     keep = set(K706_KEEP) | {'/k706-clk26m', '/k706-clk-mm-ahb', '/k706-clk-mm-mtx'}
     edits.append('/ion: kept enabled (software ION allocator; its carveouts are in the original reserved memory)')
-    if display == 'dpu':
-        keep |= derive_k706_display(tree, clk26m, edits)
+    if display in ('dpu', 'dpu-reset'):
+        keep |= derive_k706_display(tree, clk26m, edits, stop_state=display == 'dpu-reset')
     ancestors = {'/'.join(p.split('/')[:i]) or '/' for p in keep for i in range(1, p.count('/') + 1)}
     disabled = 0
     for path, node in root.walk():
@@ -558,8 +585,14 @@ def derive_k706_dtb(original, ram_bytes, smp, initrd_size, display='dpu'):
     return tree.serialize(), edits
 
 
-def derive_k706_display(tree, clk26m, edits):
-    """Display path for the custom k706 machine (sprd-dpu-r4p0, sprd-dsi-r3p1, sprd-glb AP AHB and PWM)."""
+def derive_k706_display(tree, clk26m, edits, stop_state=False):
+    """Display path for the custom k706 machine (sprd-dpu-r4p0, sprd-dsi-r3p1, sprd-glb AP AHB and PWM).
+
+    stop_state=False (display 'dpu'): the original DPU node is kept as it is; the DPU model leaves reset running,
+    which is the state the original U-Boot hands over. stop_state=True (display 'dpu-reset', the earlier 3f
+    configuration, kept as a control): sprd,initial-stop-state is added and the DPU model starts stopped; the
+    original driver then never starts the DPU in DPI mode, so no vsync reaches the HWC (E-S3-VSYNC-STALL).
+    """
     root = tree.root
     phandle = max(struct.unpack('>I', n.get('phandle'))[0] for _, n in root.walk() if n.has('phandle'))
     clocks = {}
@@ -576,7 +609,8 @@ def derive_k706_display(tree, clk26m, edits):
     dpu = tree.find('/soc/ap-ahb/dpu@20300000')
     # clk_src_96m ... clk_src_384m, clk_dpu_core, clk_dpu_dpi, clk_ap_ahb_disp_eb
     dpu.set('clocks', sources + [clocks['k706-clk-384m'], clocks['k706-clk-dpi'], clk26m])
-    dpu.set('sprd,initial-stop-state', b'')
+    if stop_state:
+        dpu.set('sprd,initial-stop-state', b'')
     tree.find('/soc/ap-ahb/gsp@20300000').set('clocks', [clocks['k706-clk-384m'], clocks['k706-clk-384m'], clk26m])
     tree.find('/soc/ap-ahb/dsi@20400000').set('clocks', [clk26m])
     pwm = tree.find('/soc/aon/pwm@32260000')
@@ -586,9 +620,12 @@ def derive_k706_display(tree, clk26m, edits):
                  ' for the DPU sources/core/DPI and the GSP core; AHB gates (disp_eb, dsi_eb) and the 9 PWM clocks '
                  '-> k706-clk26m (ap-clk, pll2, apahb-gate and aon gates have no model; clk_set_parent fails with a '
                  'warning, clk_set_rate(dpi) matches the fixed 76.8 MHz)')
-    edits.append('/soc/ap-ahb/dpu@20300000: sprd,initial-stop-state added (the driver\'s own binding for a kernel '
-                 'entered without boot-loader display initialisation: the bench runs no U-Boot splash, so the DPU '
-                 'starts in reset and the driver resets, initialises and runs it)')
+    if stop_state:
+        edits.append('/soc/ap-ahb/dpu@20300000: sprd,initial-stop-state added (control configuration dpu-reset: '
+                     'DPU model starts stopped; the original driver never starts it in DPI mode, no vsync)')
+    else:
+        edits.append('/soc/ap-ahb/dpu@20300000: original node kept (no sprd,initial-stop-state); the DPU model '
+                     'leaves reset running (boot-running), the state the original U-Boot hands over')
     return set(K706_DISPLAY_KEEP) | {'/' + name for name, _ in K706_DISPLAY_CLOCKS}
 
 
@@ -682,17 +719,28 @@ def main():
                         help='run the VSM profile twice under -icount and compare guest output')
     parser.add_argument('--mcu', choices=('none', 'firmware'), default='none',
                         help='k706: connect ttyS0 to the original QF05 firmware through the raw relay')
-    parser.add_argument('--userdata', choices=('ext4', 'ext4-logcat', 'blank'), default='ext4',
+    parser.add_argument('--userdata', choices=('ext4', 'ext4-logcat', 'ext4-gfxtest', 'ext4-silent', 'blank'),
+                        default='ext4',
                         help='k706: synthetic empty ext4 userdata; ext4-logcat adds the diagnostic persistent '
-                             'property that starts logcatd; blank = all-zero partition (negative control)')
+                             'property that starts logcatd; ext4-gfxtest adds the isolated graphics test '
+                             '/data/k706/gfxtest to ext4-logcat; ext4-silent adds persist.sys.bootanim.play_sound=0 '
+                             'to ext4-logcat (no audio model, E-S3-BOOTANIM-AUDIO); blank = all-zero partition '
+                             '(negative control)')
     parser.add_argument('--console-cmd', action='append', default=[],
                         help='k706: type this command into the stock console shell (ttyS1) when the trigger '
                              'text appears; repeatable')
     parser.add_argument('--console-trigger', default='console:/',
                         help='k706: text that must appear on ttyS1 before each --console-cmd is typed')
-    parser.add_argument('--display', choices=('dpu', 'none'), default='dpu',
-                        help='k706: dpu = display path (DPU/DSI models, display nodes kept); none = display nodes '
-                             'disabled as before (negative control: no DRM device)')
+    parser.add_argument('--display', choices=('dpu', 'dpu-reset', 'none'), default='dpu',
+                        help='k706: dpu = display path (DPU/DSI models, display nodes kept) with the boot-loader '
+                             'handoff (DPU running at kernel entry, original DPU node); dpu-reset = the same with '
+                             'sprd,initial-stop-state and a stopped DPU (control: no vsync); none = display nodes '
+                             'disabled (negative control: no DRM device)')
+    parser.add_argument('--graphics', choices=('mali', 'swiftshader'), default='mali',
+                        help='k706: mali = STOCK_MALI, original graphics stack (negative control); swiftshader = '
+                             'STOCK_SWIFTSHADER testbench layer (Emulation/graphics/profiles.py)')
+    parser.add_argument('--screendump-at', action='append', type=float, default=[],
+                        help='k706 display runs: also capture the DPU scan-out at this many seconds; repeatable')
     parser.add_argument('--mttcg', action='store_true',
                         help='multi-threaded TCG (one host thread per vCPU); faster, not deterministic')
     parser.add_argument('--no-vault', action='store_true', help='do not append evidence to Local/S3.zip')
@@ -705,7 +753,7 @@ def main():
     run = StockRun(options.profile, options.seconds, options.smp, options.mem, vault=vault, icount=options.icount,
                    mcu=options.mcu, userdata=options.userdata, mttcg=options.mttcg,
                    console_commands=options.console_cmd, console_trigger=options.console_trigger,
-                   display=options.display)
+                   display=options.display, graphics=options.graphics, screendumps=options.screendump_at)
     result = run.run()
     summary = {key: result.get(key) for key in ('token', 'profile', 'icount', 'stage', 'blocker', 'failure_class',
                                                  'smc_calls', 'smc_unmodelled_fids', 'userspace_reboot', 'error')}

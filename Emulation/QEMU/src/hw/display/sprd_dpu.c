@@ -34,7 +34,16 @@
  *    status registers, write-back (no WB_DONE/WB_FAIL), underflow, TE;
  *    YUV and XFBC-compressed layers, rotation, the SR scaler;
  *  - the GSP engine: a GSP run request is logged and never completes;
- *  - the global reset line from AP AHB (the model starts in reset state).
+ *  - the global reset line from AP AHB.
+ * Boot-loader handoff ("boot-running", default off): the original U-Boot brings
+ * the display up and leaves the DPU running, and the original device tree has no
+ * "sprd,initial-stop-state", so the kernel never starts the DPU itself in DPI
+ * mode (dpu_flip only issues REG_UPDATE on a running DPU, and the DSI encoder
+ * skips its first enable). With boot-running the model leaves reset in that
+ * handed-over state: timing generator running (RUN), every register else zero
+ * (black background, no layer, no interrupt enabled), 60 Hz until the kernel
+ * programs the panel timing. Without it the model starts stopped, which only
+ * matches a kernel booted with "sprd,initial-stop-state".
  * Registers without a rule are plain storage; the first access to each of
  * them is logged as unimplemented.
  *
@@ -291,7 +300,17 @@ static const MemoryRegionOps sprd_dpu_ops = {
     .read = sprd_dpu_read,
     .write = sprd_dpu_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
+    /*
+     * The original driver writes registers through a plain struct (no writel), so its compiler merges
+     * adjacent 32-bit stores into one 64-bit STP (dpu_init: panel_size and blend_size at 0x20/0x24); the
+     * SoC interconnect accepts that. 64-bit accesses are therefore valid and are split by the memory core
+     * into two 32-bit register accesses, low word first; the register file itself stays 32-bit.
+     */
     .valid = {
+        .min_access_size = 1,
+        .max_access_size = 8,
+    },
+    .impl = {
         .min_access_size = 1,
         .max_access_size = 4,
     },
@@ -516,6 +535,11 @@ static void sprd_dpu_reset(DeviceState *dev)
     s->running = false;
     s->frames = 0;
     s->updates = 0;
+    if (s->boot_running) {
+        REG(s, SPRD_DPU_CTRL) = SPRD_DPU_CTRL_RUN;
+        s->running = true;
+        sprd_dpu_arm(s);
+    }
     sprd_dpu_update_irq(s);
 }
 
@@ -563,6 +587,7 @@ static const VMStateDescription vmstate_sprd_dpu = {
 
 static const Property sprd_dpu_properties[] = {
     DEFINE_PROP_UINT32("dpi-clock-hz", SPRDDPUState, dpi_clock_hz, 0),
+    DEFINE_PROP_BOOL("boot-running", SPRDDPUState, boot_running, false),
     DEFINE_PROP_LINK("memory", SPRDDPUState, dma_mr, TYPE_MEMORY_REGION,
                      MemoryRegion *),
 };

@@ -86,6 +86,7 @@ struct SPRDDPUState {
 
     uint32_t regs[SPRD_DPU_MMIO_SIZE / 4];
     uint32_t dpi_clock_hz;      /* property: pixel clock the kernel programs */
+    bool boot_running;          /* property: leave reset as the boot loader hands over */
     bool running;
     uint64_t frames;            /* frame periods completed while running */
     uint64_t updates;           /* register updates latched */

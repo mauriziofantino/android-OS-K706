@@ -2,6 +2,30 @@
 
 [Guida pubblica](README.md) · [Roadmap](ROADMAP.md) · [Logbook](LOGBOOK.md) · [Stato](PROJECT_STATUS.md) · [Esiti](Documentation/TEST_RESULTS.md)
 
+## Checkpoint 3g · W-33 profili grafici (18 dicembre 2026)
+
+Stato nel commit successivo a `e87b9ac` (vedere `git log`). Binario QEMU `ac5c3d58…ed86` (DPU/DSI con accessi a 64 bit e proprietà `boot-running`). Download autorizzato in `Local/gfx/downloads/` (immagine ufficiale `system-images;android-29;default;arm64-v8a` r8, verificata con SHA-1 del manifest e SHA-256 in `Emulation/graphics/swiftshader.lock.json`); librerie estratte, sysroot di link e binario di test in `Local/gfx/` (mai versionati).
+
+**Verificato:** analisi statica di SwiftShader 4.1.0.5 (solo 64 bit; tutti i 736 simboli importati risolti nel namespace sphal originale; percorso gralloc1 LOCK/UNLOCK; selezione del driver) (`E-S3-SWS-*`, `E-S3-EGL-SELECT`); strato `stock-gfx-swiftshader-<userdata>.qcow2` costruito da `Emulation/graphics/profiles.py` e verificato rileggendo la catena qcow2 (`E-S3-GFX-LAYER`): slot 0 dei metadati LP (system ridotto al suo ext4, vendor con una seconda estensione), vendor ext4 ingrandito, 3 librerie + alias 32 bit, 2 righe in `build.prop`; nient'altro cambia. Test isolati `Tests/graphics/k706_gfxtest.c` (compilati con il clang di Visual Studio contro le librerie originali, consegnati con la fixture `ext4-gfxtest`): 7 superati, 0 falliti, 1 saltato (`E-S3-GFXTEST-SWS`). In STOCK_SWIFTSHADER SurfaceFlinger originale rende con SwiftShader, il display si accende con la rotazione QF e system_server parte (`E-S3-SF-SWS`, `E-S3-SWS-BOOT3`).
+
+**Corretti nel banco:** scritture a 64 bit del driver DPU (`E-S3-DPU-STP`); consegna del display dal bootloader: `--display dpu` mantiene il nodo DPU originale e il modello parte già in esecuzione (`E-S3-DPU-HANDOFF`); `--display dpu-reset` riproduce lo stallo del vsync come controllo (`E-S3-VSYNC-STALL`).
+
+**Blocco attuale:** il bootanimation originale carica `/great/bootanimation.zip` (partizione QF `great`, con `audio.wav`); senza modello audio `media.audio_policy` non parte e `audioplay::playClip` dereferenzia una coda NULL (SIGSEGV, causa ricavata con `print-fatal-signals` e le mini debug info, `E-S3-BOOTANIM-AUDIO`). Fixture diagnostica `ext4-silent` (`persist.sys.bootanim.play_sound=0`, interruttore originale). Logd perde molti messaggi sotto carico (KNOWN_ISSUES 44).
+
+**Poi:** corsa `ext4-silent` per il primo fotogramma presentato (screendump periodici), controllo negativo STOCK_MALI dei test isolati, `sys.boot_completed`, servizi QF e S10 con `--mcu firmware`; W-36 (audio minimo), W-35 (SwiftShader 32 bit) solo se servono.
+
+**Comandi:**
+
+```powershell
+py -3.11 -B Emulation/graphics/swiftshader.py all            # verifica download, estrazione, analisi ABI
+py -3.11 -B Emulation/graphics/profiles.py swiftshader ext4-silent
+py -3.11 -B Emulation/graphics/gfxtest.py
+py -3.11 -B Emulation/stock.py --profile k706 --seconds 1800 --smp 4 --mem 2048 --mttcg --userdata ext4-silent --graphics swiftshader --display dpu --screendump-at 900 --console-cmd "logcat -v threadtime -b all -f /data/local/tmp/k706-logcat.txt &"
+py -3.11 -B Emulation/stock.py --profile k706 --seconds 900 --smp 4 --mem 2048 --mttcg --userdata ext4-gfxtest --console-cmd "/data/k706/gfxtest > /data/local/tmp/k706-gfxtest.txt 2>&1"   # STOCK_MALI
+```
+
+Le corse lunghe si lanciano in background con stdin chiuso (`subprocess.Popen(..., stdin=DEVNULL)`), altrimenti il processo resta bloccato prima di avviare QEMU.
+
 ## Checkpoint 3f · ripresa con «continua» (17 dicembre 2026)
 
 Stato nel commit successivo a `c294e7c` (vedere `git log`). Nessun processo in esecuzione. Binario QEMU `100f31bb…1ade`, alberi sorgente, eMMC base, layer `userdata` e overlay delle corse restano in `Local/` (non versionati). Sorgenti GPL di riferimento del driver display (Motorola `28b19e34`) scaricati in `Local/tmp/kernel-sprd-ref/` solo per consultazione.

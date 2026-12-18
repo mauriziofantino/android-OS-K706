@@ -1,5 +1,19 @@
 # Execution receipts · K706 NEXT
 
+## Session 3g · 2026-12-18 UTC (W-33)
+
+Base `e87b9ac`. Target: custom QEMU 11.1.4 machine `k706`, binaries `8db4ea05…1ae8` (DPU/DSI accept 64-bit accesses) and `ac5c3d58…ed86` (plus the DPU `boot-running` handoff); original kernel and ramdisk unmodified; derived DT as in 3f, with `--display dpu` now keeping the original DPU node. Graphics profiles: STOCK_MALI (original, unchanged) and STOCK_SWIFTSHADER (layer content `6d8f44b8…6f77`, labelled Strategy C). MTTCG, 4 vCPU, 2 GiB, not deterministic.
+
+|Test|Result|Scope and exclusions|
+|---|---|---|
+|T-STOCK-EGL (static)|PASS|`swiftshader.py inspect`: 3 libraries, 736/736 dynamic imports resolved with their versions in the original sphal namespace (one LL-NDK unversioned binding, as in the original gralloc/HWC); gralloc1 path. Static only (E-S3-SWS-ABI).|
+|T-GFX-LAYER|PASS|Layer read back through the qcow2 chain: planned clusters only, LP slot 1 identical, 1,363 original vendor entries unchanged except `/build.prop`, 4 new entries with pinned hashes and labels, ext4 check clean; an unpinned binary is refused (E-S3-GFX-LAYER).|
+|T-GFXTEST|PASS (STOCK_SWIFTSHADER)|`stock/k706-1797588511600061000/`: 7 PASS, 0 FAIL, 1 SKIP (no `EGL_ANDROID_native_fence_sync`); in memory only (E-S3-GFXTEST-SWS). STOCK_MALI negative control: pending.|
+|T-STOCK-S8|PARTIAL (STOCK_SWIFTSHADER)|SurfaceFlinger renders with SwiftShader, system_server starts and runs 1800 s; no `sys.boot_completed` (E-S3-SF-SWS, E-S3-SWS-BOOT3). STOCK_MALI unchanged (blocked).|
+|T-STOCK-PRESENT|NOT YET|Display enabled through the original HWC/DRM; first boot aborted on a rejected 64-bit store (fixed, E-S3-SWS-BOOT1, E-S3-DPU-STP); stop-state DT stalls vsync (E-S3-VSYNC-STALL, fixed by the handoff, E-S3-DPU-HANDOFF); with the handoff the only early layer (bootanimation) crashes on the audio error path (E-S3-BOOTANIM-AUDIO). All screendumps black so far.|
+|T-QEMU-BUILD|PASS|Two incremental builds (64-bit split; `boot-running`), `test` probes all K706 devices.|
+|T-STOCK-DISPLAY-HANDOFF|PASS|`stock/k706-1797590776348704800/` (60 s): original DRM driver binds a running DPU, no "not initialized" warning, no abort.|
+
 ## Session 3f · 2026-12-17 UTC
 
 Base `c294e7c`. Target: custom QEMU 11.1.4 machine `k706`, binary `100f31bb…1ade` (adds `sprd-dpu-r4p0`, `sprd-dsi-r3p1`, AP AHB and AON PWM global registers); original kernel and ramdisk unmodified; derived DT with `--display dpu` (display nodes kept, fixed display clocks, `sprd,initial-stop-state`, `lcd_name` kept in the boot arguments, ION enabled). MTTCG, 4 vCPU, not deterministic.

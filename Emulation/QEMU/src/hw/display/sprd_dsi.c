@@ -67,7 +67,12 @@ static const MemoryRegionOps sprd_dsi_ops = {
     .read = sprd_dsi_read,
     .write = sprd_dsi_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
+    /* As for the DPU: 64-bit accesses (merged struct stores) are split into two 32-bit accesses. */
     .valid = {
+        .min_access_size = 1,
+        .max_access_size = 8,
+    },
+    .impl = {
         .min_access_size = 1,
         .max_access_size = 4,
     },

@@ -1,5 +1,13 @@
 # Change log
 
+## 0.3.5 · 2026-12-18 UTC · checkpoint 3g (W-33 graphics profiles)
+
+- `Emulation/graphics/`: selectable graphics profiles. `swiftshader.py` pins, verifies, extracts and inspects the official Android 10 arm64 emulator image (lock file `swiftshader.lock.json`; binaries stay in `Local/gfx/`); `lpmeta.py` reads and rewrites super LP metadata; `ext4edit.py` reads and edits ext4 copies (grow in the last group, contiguous files, fast symlinks, consistency check); `profiles.py` builds and independently verifies the `STOCK_SWIFTSHADER` copy-on-write layer; `gfxtest.py` builds the isolated graphics test against the original K706 libraries with the Visual Studio LLVM.
+- `stock.py`: `--graphics mali|swiftshader` (default `mali` = original stack), `--display dpu` now keeps the original DPU node and passes the boot-loader handoff to the DPU model (`--display dpu-reset` keeps the 3f stop-state configuration as a control), `--screendump-at T` for periodic DPU captures, userdata fixtures `ext4-gfxtest` (test binary as `/data/k706/gfxtest`) and `ext4-silent` (`persist.sys.bootanim.play_sound=0`, diagnostic).
+- QEMU (`sprd_dpu.c`, `sprd_dsi.c`): 8-byte accesses accepted and split into two 32-bit register accesses (the original driver's merged STP stores); DPU property `boot-running`.
+- Findings: SwiftShader 4.1.0.5 is 64-bit only, links cleanly in the original sphal namespace and locks buffers through the original gralloc1 module; isolated tests 7 PASS / 0 FAIL / 1 SKIP; with STOCK_SWIFTSHADER the original SurfaceFlinger renders with SwiftShader and system_server starts for the first time; the display is powered on with the QF rotation. The original fstab uses no `avb` for logical partitions (KNOWN_ISSUES 27 explained); LP slot 1 holds an older layout. The original bootanimation crashes on its audio error path because the bench has no audio model (no SwiftShader or gralloc fault).
+- Tests: graphics tool tests (public), lab tests for the pinned artifacts, ABI report, profile layer and test binary, receipt tests for the W-33 runs; `test_postmortem_data_reader` follows the extra layer.
+
 ## 0.3.4 · 2026-12-17 UTC · checkpoint 3f
 
 - New QEMU devices `sprd-dpu-r4p0` (DPU r4p0 with MMU and GSP window: run/stop/update, interrupts, frame timer, scan-out to a graphic console) and `sprd-dsi-r3p1` (storage), plus AP AHB and AON PWM register blocks on the `k706` machine. No new Kconfig symbol.
