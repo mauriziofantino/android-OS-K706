@@ -1679,6 +1679,35 @@ class GraphicsReceiptTests(unittest.TestCase):
         self.assertNotIn('[sys.boot_completed]: [1]', self.read(run, 'data/local/tmp/k706-props-3.txt'))
         self.assertEqual('android-boot-action', run['stage'])
 
+    def test_first_boot_scan_completes_and_state_is_kept(self):
+        """E-S3-W38-FIRSTBOOT: the package scan ends after about 45 min of TCG and packages.xml is written."""
+        runs = [r for r in self.swiftshader_runs(lambda r: r.get('seconds', 0) >= 7200 and r.get('mcu'))]
+        if not runs:
+            self.skipTest('no 7200 s STOCK_SWIFTSHADER run with the firmware relay')
+        run = runs[0]
+        logcat = self.read(run, 'data/local/tmp/k706-logcat.txt')
+        self.assertIn('I boot_progress_pms_scan_end: 2713507', logcat)
+        self.assertIn('PackageManager: Time to scan packages: 1976.781 seconds', logcat)
+        self.assertTrue(run['data']['packages_xml'])
+        tty = self.read(run, 'data/local/tmp/k706-tty-1.txt')
+        self.assertIn('0: uart:SPX mmio:0x70000000 irq:6 tx:0 rx:0', tty)                 # ttyS0 never opened
+        self.assertEqual((0, 33), (run['mcu_link']['guest_to_mcu_bytes'], run['mcu_link']['mcu_to_guest_bytes']))
+        self.assertEqual(0, run['mcu_link']['unsupported_accesses'])
+
+    def test_warm_boot_from_state_reaches_pms_ready(self):
+        """E-S3-W38-WARM1: a warm boot from the saved state passes pms_ready and starts the other services."""
+        runs = [r for r in self.runs if (r.get('emmc') or {}).get('state', {}).get('name') == 'first-boot-scan']
+        if not runs:
+            self.skipTest('no warm boot from the first-boot-scan state')
+        run = runs[0]
+        self.assertEqual('12683f7e5f8b35d219f45a90af054d3ca3a69c2f058bf3df5e6f63cdcf48f1be', run['emmc']['state']['sha256'])
+        self.assertEqual('warm-boot-1', run['saved_state']['name'])
+        logcat = self.read(run, 'data/local/tmp/k706-logcat.txt')
+        self.assertIn('I boot_progress_pms_ready: 1714404', logcat)
+        self.assertIn('I SystemServer: StartInputManagerService', logcat)
+        self.assertIn('unix_wait_for_peer audioserver', self.read(run, 'data/local/tmp/k706-ps-1.txt'))
+        self.assertEqual(0, run['mcu_link']['guest_to_mcu_bytes'])
+
     def test_isolated_graphics_negative_control_on_original_mali(self):
         """STOCK_MALI negative control: original gralloc CPU paths pass, original Mali EGL cannot open a GPU."""
         runs = [r for r in self.runs if (r.get('graphics') or {}).get('profile') == 'STOCK_MALI'

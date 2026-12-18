@@ -19,7 +19,8 @@
  * timing are not modelled. Registers are 32 bits wide; byte and halfword
  * accesses are accepted and widened to the register (sprd_putc writes TXD with
  * a byte store). Accesses to offsets the driver does not use are logged as
- * unimplemented and read as zero.
+ * unimplemented and read as zero. ICLR (write-1-to-clear) reads as zero and is logged
+ * once: the original driver reads it for a read-modify-write (E-S3-UART-ICLR).
  *
  * Copyright (c) 2026 K706 NEXT Engineering
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -176,6 +177,18 @@ static uint64_t sprd_uart_read(void *opaque, hwaddr offset, unsigned size)
         break;
     case R_IMSR:
         value = sprd_uart_raw(s) & s->ien;
+        break;
+    case R_ICLR:
+        /*
+         * The original sprd_stop_tx/sprd_stop_rx read ICLR for a read-modify-write before writing the
+         * bits they acknowledge (E-S3-UART-ICLR). What the silicon returns is not documented: the model
+         * returns 0, so the write-back acknowledges exactly the bits the driver sets. Logged once.
+         */
+        if (!s->iclr_read_logged) {
+            qemu_log_mask(LOG_UNIMP, "sprd-uart: ICLR read (driver read-modify-write) returns 0; "
+                          "silicon value unverified, logged once\n");
+            s->iclr_read_logged = true;
+        }
         break;
     default:
         qemu_log_mask(LOG_UNIMP, "sprd-uart: read of unmodelled offset 0x%" HWADDR_PRIx "\n",

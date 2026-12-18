@@ -1,5 +1,17 @@
 # Execution receipts · K706 NEXT
 
+## Session 3j · 2026-12-18 UTC (W-38 first boot and warm boot)
+
+Base `c3031e8`. Same binaries; STOCK_SWIFTSHADER, `ext4-silent`, original QF05 firmware on `ttyS0` through the relay.
+
+|Test|Result|Scope and exclusions|
+|---|---|---|
+|T-STOCK-BOOT|PARTIAL|First boot `stock/k706-1797597277473729800/` (7200 s): package scan ends at 2713 s, `packages.xml` written; main thread silent after 2887 s under heavy log loss (E-S3-W38-FIRSTBOOT). Warm boot `stock/k706-1797604679277283600/` (3600 s): `pms_ready` at 1714 s, other services up to InputManagerService (E-S3-W38-WARM1). No `sys.boot_completed` yet.|
+|T-STOCK-WARM|PASS|States `first-boot-scan` (sha256 `12683f7e…f1be`) and `warm-boot-1` (`e3a5ae99…bac9`) saved, verified and booted; the receipts record the state (E-S3-STATE-FIRSTBOOT).|
+|T-STOCK-MCU|NOT YET|No process opened `ttyS0` (tx 0 / rx 0); relay: 33 bytes from the firmware, 0 from the guest.|
+|T-STOCK-PRESENT|BLOCKED|Unchanged: W-37 decision pending; all screendumps black.|
+|T-REG|PASS|102 tests, 0 failures, 0 errors, 1 skip (live overlay) (`test/1797608632756609800/`, E-S3-REG10); T-PUBLIC 35/35.|
+
 ## Session 3i · 2026-12-18 UTC (W-38 warm boot)
 
 Base `8e40a9b`. Tooling only; the W-38 run started at checkpoint 3h continues with the same binaries.

@@ -2,6 +2,20 @@
 
 [Guida pubblica](README.md) · [Roadmap](ROADMAP.md) · [Logbook](LOGBOOK.md) · [Stato](PROJECT_STATUS.md) · [Esiti](Documentation/TEST_RESULTS.md)
 
+## Checkpoint 3j · avvio a caldo W-38 (18 dicembre 2026)
+
+Stato nel commit successivo a `c3031e8` (vedere `git log`). Stati salvati in `Local/k706-qemu/states/`: `first-boot-scan` (dopo la scansione del primo avvio, sha256 `12683f7e…f1be`) e `warm-boot-1` (fine del primo avvio a caldo, `e3a5ae99…bac9`); `emmc.py states` li elenca. Regressione 102 test, 1 saltato con motivo; profilo pubblico 35/35 (`E-S3-REG10`).
+
+**Verificato:** primo avvio di 7200 s con scansione completa (`pms_scan_end` 2713 s, `E-S3-W38-FIRSTBOOT`); avvio a caldo fino a `pms_ready` (1714 s) e InputManagerService (`E-S3-W38-WARM1`). `ttyS0` mai aperto dal guest; audioserver in `unix_wait_for_peer`.
+
+**In corso:** avvio a caldo 2 da `warm-boot-1` (3900 s, salva `warm-boot-2`), con istantanee a ~2400 s e ~3300 s che raccolgono `debuggerd -b` di system_server, audioserver, HAL audio e SurfaceFlinger e `debuggerd -j` di system_server. Comando:
+
+```powershell
+py -3.11 -B Emulation/stock.py --profile k706 --seconds 3900 --smp 4 --mem 2048 --mttcg --mcu firmware --from-state warm-boot-1 --save-state warm-boot-2 --display dpu --screendump-at 3800 --console-cmd "rm -f /data/local/tmp/k706-logcat.txt*; logcat -v threadtime -b main,system,events,crash -f /data/local/tmp/k706-logcat.txt -r 4096 -n 8 &" --console-cmd "<snap v3, LOGBOOK 3j>" --console-cmd "sleep 2100; snap 1" --console-cmd "sleep 600; snap 2"
+```
+
+**Decisione ancora aperta:** W-37 (client target AFBC), opzioni in `Documentation/GRAPHICS_PROFILES.md`.
+
 ## Checkpoint 3h · presentazione W-33 e decisione AFBC (18 dicembre 2026)
 
 Stato nel commit successivo a `726f557` (vedere `git log`). Binario QEMU invariato `ac5c3d58…ed86`. Regressione: 98/98 in laboratorio, 34/34 nel profilo pubblico (`E-S3-REG8`).

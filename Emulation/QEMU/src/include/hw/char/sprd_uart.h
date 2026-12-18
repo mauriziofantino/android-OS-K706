@@ -38,6 +38,7 @@ struct SPRDUARTState {
     uint32_t clock_hz;      /* property: functional clock, 26 MHz on UMS512 */
     uint64_t tx_bytes;
     uint64_t rx_bytes;
+    bool iclr_read_logged;  /* not migrated: diagnostic only */
 };
 
 #endif

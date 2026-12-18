@@ -6,12 +6,12 @@
 
 | Filone | Risultato | Prossimo passaggio |
 |---|---|---|
-| STOCK | Macchina `k706` (QEMU 11.1.4 personalizzato): UART SPRD (TX e RX), SDHC r11p1 + eMMC, contatori AON, registri globali, DPU r4p0 con MMU (accessi a 64 bit, consegna del display come dal bootloader), DSI, PWM; `/data` ext4 sintetica; profili grafici STOCK_MALI (originale) e STOCK_SWIFTSHADER (dichiarato): con il secondo SurfaceFlinger rende via SwiftShader, il bootanimation originale resta vivo (`ext4-silent`) e system_server parte; test grafici isolati 7/0/1 e controllo negativo Mali 3/1/4; politica AFBC del gralloc decodificata | decisione W-37 sul client target AFBC; primo avvio completo, servizi QF e `ttyS0` senza display (W-38, corsa di 2 h in corso) |
+| STOCK | Macchina `k706` (QEMU 11.1.4 personalizzato) con UART SPRD, SDHC r11p1 + eMMC, DPU/DSI e registri globali; profili grafici STOCK_MALI (originale) e STOCK_SWIFTSHADER (dichiarato); primo avvio con scansione completa dei pacchetti (2713 s) e stati del dispositivo per l'avvio a caldo: dal disco salvato system_server raggiunge `pms_ready` (1714 s) e avvia i servizi fino a InputManagerService; test grafici isolati 7/0/1, controllo negativo Mali 3/1/4 | decisione W-37 sul client target AFBC; audioserver bloccato su un socket (W-36); `sys.boot_completed`, servizi QF e `ttyS0` (W-38) |
 | Guest ARM64 | Linux 6.12.38 in QEMU TCG, Binder 8, console e seconda PL011 separata per la MCU | W-09 / W-23: modulo e immagini Cuttlefish compatibili prima dell’avvio Android |
 | MCU | Applicazione QF05 invariata, IRQ16 e IRQ27, avvio, versione, volume, mute e risposte a sleep/wake | W-22: distinguere heartbeat e ritrasmissioni, comportamento in assenza del peer e periferiche esterne |
 | Android | Java su JVM e DEX riproducibile. Il guest diagnostico e la JVM hanno parlato separatamente con il firmware | W-10 / W-12: framework API 36, servizio in ART e recupero dagli errori |
 | BSP | Verificatore ARM64 per 69 proprietà della scheda; patch preliminare e 58 dipendenze del Device Tree risolte | W-21 / W-24: controllare sorgenti Aidata, KMI e build del DTB su un albero Linux completo |
-| Banco e prove | Tre modalità del pannello. 100 test di laboratorio, 35 dei quali eseguibili con il solo codice del repository | W-13 / W-15: DSP e tuner a livello di bus, display e diagnostica Android |
+| Banco e prove | Tre modalità del pannello. 102 test di laboratorio, 35 dei quali eseguibili con il solo codice del repository | W-13 / W-15: DSP e tuner a livello di bus, display e diagnostica Android |
 
 ## Tracciabilità
 

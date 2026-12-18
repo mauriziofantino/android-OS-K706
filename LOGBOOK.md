@@ -4,6 +4,25 @@
 
 Diario in ordine cronologico inverso. Le date delle prove seguono i registri UTC del laboratorio. I riferimenti `E-…` rimandano al [registro delle evidenze](Documentation/EVIDENCE_REGISTER.csv). I dati grezzi restano locali: un riferimento a una traccia non indica che l’archivio sia distribuito da GitHub.
 
+## 2026-12-18 · Sessione 3j — W-38: primo avvio completo della scansione e avvio a caldo
+
+**Base:** `c3031e8` · **Attività:** W-38 · **Milestone:** MS (S8 parziale).
+
+| Passo | Osservazione | Decisione / correzione |
+|---|---|---|
+| Primo avvio, 7200 s | system_server da 514 s; scansione dei pacchetti 1977 s, `pms_scan_end` a 2713 s, `packages.xml` scritto; dopo SensorService (2887 s) il thread principale non registra altro per 72 minuti, ma logd perde moltissimo (8934 marcatori di perdita) (`E-S3-W38-FIRSTBOOT`) | Il disco dopo la scansione diventa lo stato `first-boot-scan` (`E-S3-STATE-FIRSTBOOT`) |
+| Istantanea | `ttyS0`: tx 0, rx 0, nessun processo lo apre; poi la console resta bloccata | Causa: il mio ciclo sui descrittori (un `readlink` per descrittore) non finisce sotto TCG (`E-S3-SNAP-LOOP`); ora `lsof` con `timeout` |
+| Avvio a caldo 1 | Da `first-boot-scan`: `pms_ready` a 1714 s (mai raggiunto nel primo avvio), poi UserManager, UsageStats, WebView, EntropyMixer, AccountManager, provider di sistema e InputManagerService verso 2400 s; AlarmManager porta l'orologio al 2025-01-01; audioserver bloccato in `unix_wait_for_peer` (`E-S3-W38-WARM1`) | Il log si interrompe al limite di 8 MiB perché `logcat -f` aveva accodato al file del primo avvio: ora file nuovo e rotazione a 4 MiB |
+| MCU | Il relè consegna 33 byte di rapporti del firmware QF05, nessun byte dal guest: nessun servizio QF ha ancora aperto `ttyS0` | S10 dipende dal completamento di S8/S9 |
+
+**In corso:** avvio a caldo 2 da `warm-boot-1` (3900 s) con stack nativi e Java di system_server, audioserver, HAL audio e SurfaceFlinger.
+
+**Funzione `snap` v3** (testo esatto, corse W-38 dal secondo avvio a caldo):
+
+```sh
+snap() { getprop > /data/local/tmp/k706-props-$1.txt; ps -A -o PID,PPID,STAT,TIME,WCHAN,NAME > /data/local/tmp/k706-ps-$1.txt; cat /proc/tty/driver/* > /data/local/tmp/k706-tty-$1.txt 2>&1; timeout -s 9 60 lsof 2>/dev/null | grep -E 'tty(S|GS)' > /data/local/tmp/k706-ttyfd-$1.txt; sync; for n in system_server audioserver android.hardware.audio@2.0-service surfaceflinger; do timeout -s 9 90 debuggerd -b $(pidof $n) > /data/local/tmp/k706-bt-$n-$1.txt 2>&1; done; timeout -s 9 120 debuggerd -j $(pidof system_server) > /data/local/tmp/k706-java-system_server-$1.txt 2>&1; timeout -s 9 30 service list > /data/local/tmp/k706-services-$1.txt 2>&1; sync; echo K706-SNAPSHOT-$1; }
+```
+
 ## 2026-12-18 · Sessione 3i — W-38: stati del dispositivo per l'avvio a caldo
 
 **Base:** `8e40a9b` · **Attività:** W-38.

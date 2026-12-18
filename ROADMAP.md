@@ -27,7 +27,7 @@ Configurazioni mantenute: **STOCK** (Android 10 + Linux 4.14.133 originali), **A
 
 **Criterio di uscita:** ogni checkpoint da S0 a S13 della [milestone STOCK](Documentation/MILESTONES.md) è dimostrato da una ricevuta. Il first-stage init da solo **non** completa la baseline.
 
-**Stato al 18 dicembre (3h):** W-33 in corso. Strato STOCK_SWIFTSHADER verificato, test grafici isolati 7/0/1 e controllo negativo STOCK_MALI 3/1/4. Con `ext4-silent` il bootanimation originale resta vivo e SurfaceFlinger compone, ma lo schermo resta nero: il client target è AFBC per scelta del gralloc originale (capacità costanti, nessuna proprietà) e SwiftShader non produce AFBC. La presentazione attende la decisione W-37; intanto S8–S10 proseguono senza display (W-38): a 1800 s system_server è ancora nella scansione del primo avvio. Istruzioni nel [passaggio di consegne](CHATGPT_HANDOFF.md).
+**Stato al 18 dicembre (3j):** W-33 in corso: strato STOCK_SWIFTSHADER verificato, test isolati 7/0/1, controllo negativo Mali 3/1/4; schermo nero per il client target AFBC, in attesa della decisione W-37. W-38: il primo avvio completa la scansione dei pacchetti a 2713 s; dal disco salvato (`first-boot-scan`) un avvio a caldo raggiunge `pms_ready` a 1714 s e avvia i servizi fino a InputManagerService; audioserver resta bloccato su un socket e nessun servizio QF ha ancora aperto `ttyS0`. Istruzioni nel [passaggio di consegne](CHATGPT_HANDOFF.md).
 
 ### A · Portare Android 16 sul banco — W-09, W-23, W-10
 
