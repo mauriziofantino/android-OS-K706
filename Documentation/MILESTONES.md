@@ -36,3 +36,15 @@ Configuration **STOCK** = original Android 10 userspace + original Linux 4.14.13
 |S11 original graphical interface|PARTIAL (STOCK_SWIFTSHADER only)|Original SurfaceFlinger renders with SwiftShader, the original HWC powers the display on through the original DRM driver (`sprd_crtc_atomic_enable`), and the QF 90° rotation is active (720×1280 panel shown as 1280×720) (E-S3-SF-SWS). The DPU model now accepts the driver's 64-bit stores (E-S3-DPU-STP) and reproduces the boot-loader handoff (E-S3-DPU-HANDOFF); without it no vsync ever arrives (E-S3-VSYNC-STALL). No frame presented yet: with bootanimation alive, SurfaceFlinger composes it (flips > 0) into a client target that the original gralloc allocates AFBC by build-constant capabilities; SwiftShader fills it linearly, the HWC commits an XFBC layer and the DPU model does not draw it (E-S3-AFBC-POLICY, E-S3-AFBC-FBTARGET). BLOCKED on the user's decision W-37 (GRAPHICS_PROFILES.md Phase 5). Software rendering is a labelled Strategy C adaptation (W-33)|
 |S12 essential automotive functions|TODO|Volume, mute, source, ACC, reverse request with evidence per function|
 |S13 reproducible STOCK regression baseline|PARTIAL|S0–S2 deterministic under `-icount` (E-S3-DET); k706 runs regression-checked from receipts (T-STOCK-ZYGOTE, negative control) but not yet compared under `-icount`; full baseline requires S7–S12|
+
+## A10_EMU · adapted Android 10 checkpoints (NOT STOCK)
+
+Original Android 10 + Linux 4.14.133 binaries with the labelled STOCK_SWIFTSHADER profile and the authorised emulation adaptations `gralloc-linear` (W-37 A) and `quiet-services` (W-39 B) in a separate layer (Documentation/A10_EMU.md). Results here never count for the STOCK rows above.
+
+|Checkpoint|Status|Evidence / missing condition|
+|---|---|---|
+|Adaptation layer|VERIFIED|7 vendor files changed exactly as planned, read back through the whole chain; STOCK baseline unchanged before/after (E-A10-LAYER, E-A10-BASELINE)|
+|S8 System Server and boot completion|PARTIAL|First A10_EMU warm boot (7200 s): init responsive at the first snapshots, bootanimation and system_server running; `sys.boot_completed` not reached: vold's trim of `/data` turned into 48.5 GB of emulated erase writes (KI 54, E-A10-FSTRIM), the framework restarted and the class_restart of all HALs re-created the init deadlock (KI 55, E-A10-CLASSRESTART). Next: W-40 (eMMC erase model), W-41|
+|S9 original QF services|TODO|Needs S8|
+|S10 Android ↔ emulated MCU|TODO|`ttyS0` not yet opened (tx 0, rx 0); relay 33 bytes from the original QF05 firmware, 0 from the guest|
+|S11 original graphical interface|PARTIAL|First frames presented: HWC output `RGBA8888`, fbc N, 122 flips; DPU scan-out shows the original boot animation advancing between 1500 s and 3900 s (E-A10-PRESENT). QF launcher not yet (needs S8)|

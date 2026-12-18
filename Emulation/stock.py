@@ -13,6 +13,10 @@ Profiles
 Evidence (serial logs, VSM SMC log, guest-error log, printk ring, DTB, result.json) is appended to
 ``Local/S3.zip`` under ``stock/<profile>-<ns>/``.  The kernel log is read from guest RAM through
 kallsyms (``Kernel/kallsyms.py``) because the stock kernel has no driver for virt's PL011.
+
+``--adapt`` (k706) adds the A10_EMU adaptation layer of ``Emulation/adaptations.py``; such a run, and every
+run from a state saved by it, is configuration A10_EMU (NOT STOCK): receipts go under ``a10emu/<profile>-<ns>/``
+and its overlay is ``last-a10emu.qcow2``.
 """
 from __future__ import annotations
 
@@ -196,7 +200,7 @@ class StockRun:
     def __init__(self, profile='vsm', seconds=25.0, smp=1, mem=1024, cpu='cortex-a55',
                  bootargs=DEFAULT_ARGS, samples=(3.0, 10.0), firmware=FIRMWARE, vault=VAULT, icount=False,
                  mcu='none', userdata='ext4', mttcg=False, console_commands=(), console_trigger='console:/',
-                 display='dpu', graphics='mali', screendumps=(), from_state=None, save_state=None):
+                 display='dpu', graphics='mali', screendumps=(), from_state=None, save_state=None, adapt=()):
         if profile not in ('vsm', 'no-monitor', 'k706'):
             raise ValueError(profile)
         if mttcg and icount:
@@ -204,10 +208,23 @@ class StockRun:
         if (from_state or save_state) and profile != 'k706':
             raise ValueError('device states need --profile k706')
         self.from_state, self.save_state, self.state = from_state, save_state, None
+        state_adaptations = ()
         if from_state:                       # warm boot: the state fixes the userdata and graphics layers below it
             from Emulation import emmc
             _, self.state = emmc.load_state(from_state)
             userdata, graphics = self.state['userdata'], self.state['graphics']
+            # an A10_EMU state carries its adaptation layer below it: the run is A10_EMU whatever is requested
+            state_adaptations = tuple(emmc.infer_adaptations(emmc.backing_chain(self.state['image'])))
+        adapt = tuple(adapt)
+        if adapt:
+            if profile != 'k706' or graphics != 'swiftshader':
+                raise ValueError('A10_EMU adaptations need --profile k706 and the STOCK_SWIFTSHADER vendor '
+                                 '(--graphics swiftshader or a state above it)')
+            if state_adaptations and set(adapt) != set(state_adaptations):
+                raise ValueError(f'state {from_state} already carries the adaptations {list(state_adaptations)}')
+        self.adapt = adapt if not state_adaptations else ()           # layer still to be built for this run
+        self.adaptations = tuple(sorted(set(adapt) | set(state_adaptations)))
+        self.configuration = 'A10_EMU' if self.adaptations else 'STOCK'
         self.mttcg = mttcg
         self.console_commands, self.console_trigger, self.console_tap = tuple(console_commands), console_trigger, None
         self.profile, self.seconds, self.smp, self.mem, self.cpu = profile, seconds, smp, mem, cpu
@@ -329,8 +346,12 @@ class StockRun:
 
     # ------------------------------------------------------------ run
     def run(self):
-        token = f'stock/{self.profile}-{time.time_ns()}/'
-        result = {'test': 'T-STOCK-A', 'configuration': 'STOCK', 'strategy': 'A (original kernel binary)',
+        # A10_EMU runs (any adaptation in the chain) are kept apart from STOCK: own receipt prefix and run overlay
+        prefix, overlay_name = ('a10emu', 'last-a10emu.qcow2') if self.adaptations else ('stock', 'last-stock.qcow2')
+        token = f'{prefix}/{self.profile}-{time.time_ns()}/'
+        result = {'test': 'T-A10EMU-BOOT' if self.adaptations else 'T-STOCK-A', 'configuration': self.configuration,
+                  'strategy': 'A (original kernel binary)' + (' with A10_EMU adaptations: not STOCK'
+                                                              if self.adaptations else ''),
                   'profile': self.profile, 'token': token, 'utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
                   'target': 'QEMU virt (generic ARMv8.2 + GICv3), not UMS512', 'smp': self.smp, 'mem_mib': self.mem,
                   'cpu': self.cpu, 'bootargs': self.bootargs, 'icount': self.icount, 'mttcg': self.mttcg,
@@ -348,11 +369,27 @@ class StockRun:
                 result['display'] = self.display
                 (folder / 'board.dtb').write_bytes(dtb)
                 K706_RUNS.mkdir(parents=True, exist_ok=True)
-                if self.from_state:
-                    self.overlay, self.state = emmc.state_overlay(K706_RUNS / 'last-stock.qcow2', self.from_state)
+                adaptation_layer = None
+                if self.adapt:
+                    from Emulation import adaptations
+                    if self.from_state:
+                        adaptation_layer = adaptations.layer_on_state(self.adapt, self.from_state)
+                    else:
+                        adaptation_layer = adaptations.layer_cold(self.adapt, self.userdata)
+                    self.overlay = emmc.overlay_on(K706_RUNS / overlay_name, adaptation_layer['layer'])
+                    result['adaptations'] = adaptations.summary(adaptation_layer)
+                elif self.from_state:
+                    self.overlay, self.state = emmc.state_overlay(K706_RUNS / overlay_name, self.from_state)
+                    if self.adaptations:
+                        result['adaptations'] = {'configuration': self.configuration,
+                                                 'adaptations': list(self.adaptations),
+                                                 'via_state': self.state['name']}
                 else:
-                    self.overlay = emmc.overlay(K706_RUNS / 'last-stock.qcow2', userdata=self.userdata,
+                    self.overlay = emmc.overlay(K706_RUNS / overlay_name, userdata=self.userdata,
                                                 graphics=self.graphics)
+                result['configuration'] = emmc.configuration_of(emmc.backing_chain(self.overlay))
+                if result['configuration'] != self.configuration:
+                    raise RuntimeError(f"run overlay chain is {result['configuration']}, expected {self.configuration}")
                 result['emmc'] = {'base': str(emmc.BASE_IMAGE), 'overlay': str(self.overlay),
                                   'userdata': self.userdata}
                 if self.state:
@@ -470,7 +507,8 @@ class StockRun:
             from Emulation import emmc            # after QEMU has exited and the evidence was read
             source = {'token': token, 'stage': result.get('stage'), 'seconds': self.seconds,
                       'graphics': result.get('graphics'), 'from_state': self.from_state,
-                      'packages_xml': result.get('data', {}).get('packages_xml')}
+                      'packages_xml': result.get('data', {}).get('packages_xml'),
+                      'configuration': self.configuration, 'adaptations': result.get('adaptations')}
             try:
                 saved = emmc.save_state(self.save_state, overlay, source)
                 result['saved_state'] = {key: saved[key] for key in ('name', 'image', 'sha256', 'bytes', 'utc')}
@@ -781,6 +819,10 @@ def main():
                              'graphics layers and is verified by SHA-256 together with every layer below it')
     parser.add_argument('--save-state', metavar='NAME',
                         help='k706: after the run, freeze its overlay as the read-only device state NAME')
+    parser.add_argument('--adapt', metavar='LIST', default='',
+                        help='k706: A10_EMU adaptations (NOT STOCK) in a layer above the STOCK_SWIFTSHADER vendor: '
+                             'gralloc-linear (W-37 A), quiet-services (W-39 B), a comma-separated list or all; '
+                             'receipts go under a10emu/ (Emulation/adaptations.py)')
     parser.add_argument('--no-vault', action='store_true', help='do not append evidence to Local/S3.zip')
     options = parser.parse_args()
     if options.from_state:
@@ -792,15 +834,19 @@ def main():
         verdict = determinism(min(options.seconds, 20.0), vault)
         print(json.dumps(verdict, indent=1))
         return 0 if verdict['passed'] else 1
+    selected = ()
+    if options.adapt:
+        from Emulation import adaptations
+        selected = adaptations.parse(options.adapt)
     run = StockRun(options.profile, options.seconds, options.smp, options.mem, vault=vault, icount=options.icount,
                    mcu=options.mcu, userdata=options.userdata, mttcg=options.mttcg,
                    console_commands=options.console_cmd, console_trigger=options.console_trigger,
                    display=options.display, graphics=options.graphics, screendumps=options.screendump_at,
-                   from_state=options.from_state, save_state=options.save_state)
+                   from_state=options.from_state, save_state=options.save_state, adapt=selected)
     result = run.run()
-    summary = {key: result.get(key) for key in ('token', 'profile', 'icount', 'stage', 'blocker', 'failure_class',
-                                                 'smc_calls', 'smc_unmodelled_fids', 'userspace_reboot', 'error',
-                                                 'saved_state')}
+    summary = {key: result.get(key) for key in ('token', 'configuration', 'profile', 'icount', 'stage', 'blocker',
+                                                 'failure_class', 'smc_calls', 'smc_unmodelled_fids',
+                                                 'userspace_reboot', 'error', 'saved_state')}
     print(json.dumps(summary, indent=1))
     for line in result.get('dmesg', [])[-6:]:
         print(line)

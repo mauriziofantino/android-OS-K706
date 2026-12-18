@@ -4,6 +4,31 @@
 
 Diario in ordine cronologico inverso. Le date delle prove seguono i registri UTC del laboratorio. I riferimenti `E-…` rimandano al [registro delle evidenze](Documentation/EVIDENCE_REGISTER.csv). I dati grezzi restano locali: un riferimento a una traccia non indica che l’archivio sia distribuito da GitHub.
 
+## 2026-12-18 · Sessione 3l — A10_EMU: W-37 opzione A e W-39 opzione B (non STOCK)
+
+**Base:** `300c7c3` · **Attività:** W-37, W-39, nuove W-40 e W-41 · **Milestone:** MS (tabella A10_EMU separata; STOCK invariato).
+
+| Passo | Osservazione | Decisione / correzione |
+|---|---|---|
+| Autorizzazione | L'utente autorizza W-37 A e W-39 B con condizioni (baseline integra, profilo separato e disattivabile, modifiche documentate, risultati separati da STOCK) | Nuova configurazione `A10_EMU`, mai classificata come STOCK |
+| Baseline STOCK | Manifesto SHA-256 di 28 ingressi STOCK prima del primo strato; dopo la corsa: 0 differenze (`E-A10-BASELINE`) | Ripetere dopo ogni corsa A10_EMU |
+| Gralloc a 32 bit | Un solo inizializzatore (0xa5c4, Thumb-2), stessa politica AFBC del 64 bit (`E-A10-GRALLOC32`) | Si modificano entrambe le copie: il mapper di ogni processo ricava di nuovo il formato |
+| Strato A10_EMU | 7 file, 11 blocchi; il gralloc a 64 bit è un file sparso (buco al blocco 19): `ext4edit.rewrite_file` ora conserva i buchi interni (`E-A10-LAYER`) | Verifica per rilettura dell'intera catena |
+| Condizione 4 (statica) | Nessun componente QF né `libmcuserialport.so` usa i sei servizi; il system_server QF non crea `VibratorService` (`E-A10-QF-STATIC`) | Parte dinamica dopo S8 |
+| Prima corsa A10_EMU | Animazione di avvio originale a schermo: HWC `RGBA8888` fbc N, 122 flip, fotogrammi diversi fino a 5700 s (`E-A10-PRESENT`); i sei servizi non partono con `class_start` | W-37 A funziona come previsto |
+| Trim di `/data` | vold avvia il trim; il modello eMMC di QEMU scrive il pattern cancellato in ogni blocco: 48,5 GB nell'overlay, I/O affamato (`E-A10-FSTRIM`) | W-40: correggere il modello eMMC (QEMU) |
+| `class_restart` | Morte di `hwservicemanager` (SIGPIPE, 4987 s); `class_restart hal` riavvia anche i servizi `disabled`; lo stallo di init ritorna (`E-A10-CLASSRESTART`) | W-41: proporre `oneshot` accanto a `disabled` |
+
+**Regressione:** `E-S3-REG12` (122/122 in laboratorio, 0 saltati; 42/42 pubblico).
+
+**Funzione `snap` v6** (testo esatto):
+
+```sh
+snap() { getprop > /data/local/tmp/k706-props-$1.txt; ps -A -o PID,PPID,STAT,TIME,WCHAN,NAME > /data/local/tmp/k706-ps-$1.txt; cat /proc/tty/driver/* > /data/local/tmp/k706-tty-$1.txt 2>&1; timeout -s 9 60 lsof 2>/dev/null | grep -E 'tty(S|GS)' > /data/local/tmp/k706-ttyfd-$1.txt; timeout -s 9 30 service list > /data/local/tmp/k706-services-$1.txt 2>&1; { for t in /proc/1/task/*; do echo "$t $(cat $t/comm) $(cat $t/wchan)"; done; } > /data/local/tmp/k706-init-$1.txt 2>&1; timeout -s 9 60 dumpsys SurfaceFlinger > /data/local/tmp/k706-sf-$1.txt 2>&1; timeout -s 9 60 dumpsys window windows > /data/local/tmp/k706-win-$1.txt 2>&1; sync; echo K706-SNAPSHOT-$1; }
+```
+
+Comandi della console: `rm -f /data/local/tmp/k706-*; logcat -v threadtime -b main,system,events,crash -f /data/local/tmp/k706-logcat.txt -r 4096 -n 8 &`, la funzione, poi `sleep 800; snap 1`, `sleep 1000; snap 2` … `sleep 600; snap 6`; screendump a 1500, 2100 … 6900 s.
+
 ## 2026-12-18 · Sessione 3k — S8: stallo nell'init originale
 
 **Base:** `74d6247` · **Attività:** W-38, nuova W-39 (decisione) · **Milestone:** MS (S8 bloccato, causa individuata).

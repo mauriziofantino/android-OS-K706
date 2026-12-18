@@ -1839,11 +1839,312 @@ class GraphicsReceiptTests(unittest.TestCase):
         self.assertIn('android.hardware.graphics.allocator@2.0-service', processes)
 
 
+class AdaptationToolTests(unittest.TestCase):
+    """A10_EMU tooling (W-37 A, W-39 B) on synthetic inputs: decoders, encoders, .rc edit, classification."""
+
+    def test_thumb2_decoder_subset(self):
+        from Emulation.graphics import afbc
+        decode = afbc.decode_thumb
+        self.assertEqual(('literal', {'rd': 0, 'address': 0xA630}), decode(0xA5DA, 0x4815, None))
+        self.assertEqual(('add_pc', {'rd': 0}), decode(0xA5E2, 0x4478, None))
+        self.assertEqual(('add_pc', {'rd': 4}), decode(0xA5D0, 0x447C, None))
+        self.assertEqual(('const', {'rd': 1, 'value': 0}), decode(0xA5DC, 0x2100, None))
+        self.assertEqual(('const', {'rd': 2, 'value': 0x188F}), decode(0xA5DE, 0xF641, 0x028F))      # movw
+        self.assertEqual(('strd', {'rn': 0, 'rt': 2, 'rt2': 1, 'offset': 0}), decode(0xA5E4, 0xE9C0, 0x2100))
+        self.assertEqual(('ldrd', {'rn': 2, 'rt': 2, 'rt2': 3, 'offset': 0}), decode(0xB056, 0xE9D2, 0x2300))
+        self.assertEqual(('call', {'target': 0xA5C4}), decode(0xB014, 0xF7FF, 0xFAD6))               # bl back
+        self.assertEqual(('lsls', {'rd': 0, 'rm': 10, 'shift': 30}), decode(0xB040, 0xEA5F, 0x708A))
+        self.assertEqual(('lsls', {'rd': 0, 'rm': 0, 'shift': 29}), decode(0xB074, 0x0740, None))
+        self.assertEqual(('bpl', {'target': 0xB090}), decode(0xB076, 0xD50B, None))
+        self.assertIsNone(decode(0, 0xBF00, None))                                                    # nop
+        self.assertIsNone(decode(0, 0x0000, None))                                                    # movs r0, r0
+
+    def test_capability_immediate_encoders(self):
+        from Emulation.graphics import afbc
+        self.assertEqual(0x528311E8, afbc.encode_movz_w(8, 0x188F))
+        self.assertEqual(0x528311A8, afbc.encode_movz_w(8, 0x188D))
+        self.assertEqual(('const', {'rd': 8, 'value': 0x188D}), afbc.decode(0x528311A8, 0))
+        self.assertEqual(bytes.fromhex('41f68f02'), afbc.encode_movw(2, 0x188F))
+        self.assertEqual(bytes.fromhex('41f68d02'), afbc.encode_movw(2, 0x188D))
+        for value in (0, 0x807, 0x1803, 0x188D, 0xFFFF):
+            first, second = struct.unpack('<HH', afbc.encode_movw(5, value))
+            self.assertEqual(('const', {'rd': 5, 'value': value}), afbc.decode_thumb(0, first, second))
+        self.assertEqual(0x300000001, afbc.predicted_internal_format({'gpu': 0x188F, 'dpu': 0x807}))
+        self.assertEqual(0x1, afbc.predicted_internal_format({'gpu': 0x188D, 'dpu': 0x807}))
+        self.assertEqual(0x188D, 0x188F & ~afbc.CAPABILITY_AFBC_BASIC)
+
+    def test_quiet_rc_edit_on_synthetic_file(self):
+        from Emulation import adaptations
+        original = (b'on property:demo.enabled=1\n    start demo.one\n\n'
+                    b'service demo.one /vendor/bin/one -x\n    class core\n    user system\n\n'
+                    b'service demo.two /vendor/bin/two\n    class main\n    disabled\n\n'
+                    b'service demo.hal /vendor/bin/hal\n    class hal\n    interface a.b@1.0::IC default\n')
+        edited, inserted = adaptations.quiet_rc(original, ['demo.one'])
+        self.assertEqual({'demo.one': True, 'demo.two': True, 'demo.hal': False},
+                         adaptations.disabled_services(edited))
+        self.assertEqual(4, inserted[0]['header_line'])
+        lines = edited.decode().split('\n')
+        self.assertEqual([adaptations.QUIET_COMMENT, adaptations.QUIET_OPTION], lines[4:6])
+        self.assertEqual(original, '\n'.join(lines[:4] + lines[6:]).encode())                 # nothing else moved
+        with self.assertRaisesRegex(RuntimeError, 'already disabled'):
+            adaptations.quiet_rc(original, ['demo.two'])
+        with self.assertRaisesRegex(RuntimeError, 'declares an interface'):
+            adaptations.quiet_rc(original, ['demo.hal'])
+        with self.assertRaisesRegex(RuntimeError, '0 definitions'):
+            adaptations.quiet_rc(original, ['demo.missing'])
+
+    def test_adaptation_selection_and_configuration(self):
+        from Emulation import adaptations, emmc
+        self.assertEqual(('gralloc-linear', 'quiet-services'), adaptations.parse('all'))
+        self.assertEqual(('gralloc-linear', 'quiet-services'), adaptations.parse('quiet-services, gralloc-linear'))
+        self.assertEqual((), adaptations.parse(''))
+        with self.assertRaisesRegex(RuntimeError, 'unknown adaptation'):
+            adaptations.parse('gralloc-linear,afbc-off')
+        self.assertEqual({'W-37', 'W-39'}, {item['task'] for item in adaptations.ADAPTATIONS.values()})
+        self.assertEqual(6, len(adaptations.QUIET_SERVICES))
+        self.assertEqual('A10_EMU', adaptations.CONFIGURATION)
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            stock_chain = [(str(folder / 'k706-state-x.qcow2'), 'qcow2'), (str(folder / 'stock-base.qcow2'), 'qcow2')]
+            self.assertEqual([], emmc.infer_adaptations(stock_chain))
+            self.assertEqual('STOCK', emmc.configuration_of(stock_chain))
+            layer = folder / 'a10emu-quiet-services-on-k706-state-x.qcow2'
+            layer.with_suffix('.json').write_text(json.dumps({'adaptations': ['quiet-services']}), encoding='utf-8')
+            self.assertEqual(['quiet-services'], emmc.infer_adaptations([(str(layer), 'qcow2')] + stock_chain))
+            self.assertEqual('A10_EMU', emmc.configuration_of([(str(layer), 'qcow2')] + stock_chain))
+            unstamped = [(str(folder / 'a10emu-lost.qcow2'), 'qcow2')]
+            self.assertEqual(['unknown'], emmc.infer_adaptations(unstamped))     # never classified as STOCK
+
+    def test_runner_refuses_adaptations_outside_swiftshader(self):
+        from Emulation.stock import StockRun
+        with self.assertRaisesRegex(ValueError, 'STOCK_SWIFTSHADER'):
+            StockRun('k706', adapt=('quiet-services',))                          # graphics mali
+        with self.assertRaisesRegex(ValueError, 'STOCK_SWIFTSHADER'):
+            StockRun('vsm', graphics='swiftshader', adapt=('gralloc-linear',))
+
+    def test_ext4_rewrite_keeps_interior_holes(self):
+        from Emulation import userdata
+        from Emulation.graphics import ext4edit
+        blocks, _ = userdata.make_ext4(40 << 20, {'/k706/template': b'label donor'})
+        fs = ext4edit.Ext4(lambda n: blocks.get(n, bytes(4096)))
+        template = fs.lookup('/k706/template')
+        number, first, count = fs.create_file('/k706', 'sparse.so', bytes([7]) * (3 * 4096), template)
+        inode = bytearray(fs.inode(number))
+        struct.pack_into('<HHHH', inode, 0x28, 0xF30A, 2, 4, 0)                      # two extents, hole at 1
+        struct.pack_into('<IHHI', inode, 0x34, 0, 1, 0, first)
+        struct.pack_into('<IHHI', inode, 0x40, 2, 1, 0, first + 2)
+        fs.write_inode(number, bytes(inode))
+        content = bytes([9]) * 4096 + bytes(4096) + bytes([8]) * 4096
+        fs.rewrite_file('/k706/sparse.so', content)
+        self.assertEqual(content, fs.read(fs.inode(number)))
+        self.assertEqual([(0, first, 1), (2, first + 2, 1)], fs.extents(fs.inode(number)))
+        with self.assertRaisesRegex(ext4edit.Ext4Error, 'does not fit'):
+            fs.rewrite_file('/k706/sparse.so', bytes([1]) * (3 * 4096))              # data in the hole
+        with self.assertRaisesRegex(ext4edit.Ext4Error, 'does not fit'):
+            fs.rewrite_file('/k706/sparse.so', content + bytes(4096))                 # beyond the last block
+
+
+@unittest.skipUnless((LOCAL / 'Firmware.zip').is_file() and (LOCAL / 'gfx' / 'downloads').is_dir(),
+                     'private lab inputs and the W-33 download')
+class AdaptationLabTests(unittest.TestCase):
+    """A10_EMU adaptations against the original vendor partition (W-37 A, W-39 B)."""
+
+    def test_original_32bit_gralloc_has_one_initialiser(self):
+        from Emulation.graphics import afbc
+        result = afbc.analyse_arm32(afbc.load_original_gralloc(path=afbc.GRALLOC32_PATH))
+        self.assertEqual('f09b1aeacde6e05cab29632c778ed45b6f8d62d486b6bf0a9833918a237ccaa9', result['sha256'])
+        self.assertEqual(40, result['machine'])                                       # EM_ARM
+        self.assertEqual('0xa5c4', result['initialiser'])
+        self.assertEqual(['0xa568', '0xa6fa', '0xa79e', '0xad1e', '0xb014'], result['initialiser_callers'])
+        self.assertEqual({'0x12868': 0x188F, '0x12870': 0x1803, '0x12878': 0x807, '0x12880': 0, '0x12888': 0},
+                         result['capability_words'])
+        self.assertEqual([], result['stores_outside_initialiser'])
+        self.assertEqual({1: ['0x12868'], 2: ['0x12878'], 3: ['0x12880'], 4: ['0x12870'], 5: ['0x12888']},
+                         result['ip_dispatch'])
+        self.assertEqual({'gpu': 0x188F, 'dpu': 0x807}, result['caps'])              # same policy as 64-bit
+        self.assertEqual(['0xa5de'], result['gpu_immediate_sites'])
+        self.assertEqual('0x300000001', result['rgba8888_gpu_to_dpu_internal_format'])
+
+    def test_gralloc_linear_changes_one_byte_per_immediate(self):
+        from Emulation.graphics import afbc
+        expected = {afbc.GRALLOC_PATH: (['0xd770', '0xd954', '0xda90', '0xdccc', '0xe508', '0xe5c0'],
+                                        'f6e54f208138e2de770d5a923da016c727acc982cccdd270a5add1ccfeb5fcbb'),
+                    afbc.GRALLOC32_PATH: (['0xa5de'],
+                                          '20c4298c327a750e9a2f55cf1fc25987100ea24370b950ef19eebdbd83b7f92c')}
+        for path, (offsets, digest_after) in expected.items():
+            original = afbc.load_original_gralloc(path=path)
+            patched, records, before = afbc.with_gpu_capability(original, 0x188D)
+            self.assertEqual(offsets, [record['file_offset'] for record in records])
+            self.assertEqual(len(offsets), sum(1 for a, b in zip(original, patched) if a != b))
+            self.assertEqual(digest_after, hashlib.sha256(patched).hexdigest())
+            after = afbc.analyse(patched) if patched[4] == 2 else afbc.analyse_arm32(patched)
+            self.assertEqual({'gpu': 0x188D, 'dpu': 0x807}, after['caps'])
+            self.assertEqual('0x1', after['rgba8888_gpu_to_dpu_internal_format'])
+
+    def test_adaptation_plan_changes_only_the_listed_files(self):
+        from Emulation import adaptations
+        runs, record, _, before, after = adaptations.plan(('gralloc-linear', 'quiet-services'))
+        self.assertEqual(['/vendor/etc/init/android.hardware.keymaster@4.0-unisoc.service.rc',
+                          '/vendor/etc/init/android.hardware.vibrator@1.0-service.rc',
+                          '/vendor/etc/init/refnotify.rc', '/vendor/etc/init/storageproxyd_androidp.rc',
+                          '/vendor/etc/init/tsupplicant.rc', '/vendor/lib/hw/gralloc.ums512.so',
+                          '/vendor/lib64/hw/gralloc.ums512.so'], record['changed_paths'])
+        self.assertEqual(set(before), set(after))                                    # no file added or removed
+        self.assertTrue(record['vendor_check']['ok'])
+        self.assertLessEqual(record['blocks_written'], 12)
+        services = {service for item in record['changes']['quiet-services'] for service in item['services']}
+        self.assertEqual(set(adaptations.QUIET_SERVICES), services)
+        only_gralloc = adaptations.plan(('gralloc-linear',))[1]
+        self.assertEqual(['/vendor/lib/hw/gralloc.ums512.so', '/vendor/lib64/hw/gralloc.ums512.so'],
+                         only_gralloc['changed_paths'])                              # each adaptation separable
+
+    def test_six_services_have_no_interface_and_only_factory_starts(self):
+        """W-39 B premise: no hwservicemanager start; explicit starts only in factory-test/calibration modes."""
+        from Emulation import adaptations
+        from Emulation.graphics import ext4edit, swiftshader
+        start, length = swiftshader.stored_member(LOCAL / 'Firmware.zip', 'raw/vendor.img')
+        vendor = ext4edit.Ext4(ext4edit.FileBlocks([(LOCAL / 'Firmware.zip', start, length)]))
+        try:
+            starts = []
+            for path, number, inode in vendor.walk():
+                if not path.endswith('.rc'):
+                    continue
+                content = vendor.read(inode).decode('utf-8', 'replace')
+                section = None
+                for line in content.split('\n'):
+                    words = line.strip().split()
+                    if words and words[0] in ('on', 'service', 'import'):
+                        section = line.strip()
+                    if len(words) == 2 and words[0] in ('start', 'restart') and words[1] in adaptations.QUIET_SERVICES:
+                        starts.append((words[1], section))
+                for service, (rc, _, _) in adaptations.QUIET_SERVICES.items():
+                    if path == rc:
+                        options = adaptations.service_block(content.split('\n'), service)[1]
+                        self.assertFalse([o for o in options if o.startswith('interface')], service)
+                        self.assertNotIn('disabled', options)
+        finally:
+            vendor.source.close()
+        self.assertEqual(sorted([('vendor.nsproxy', 'on property:vendor.sprd.storageproxyd.enabled=1'),
+                                 ('vendor.refnotify', 'on cali-start'),
+                                 ('vendor.refnotify', 'on factorytest-start'),
+                                 ('vendor.rpmbproxy', 'on property:vendor.sprd.storageproxyd.enabled=1'),
+                                 ('vendor.tsupplicant', 'on property:vendor.sprd.tsupplicant.enabled=1')]),
+                         sorted(starts))
+
+
+@unittest.skipUnless((LOCAL / 'S3.zip').is_file(), 'private lab receipts')
+class A10EmuReceiptTests(unittest.TestCase):
+    """A10_EMU run receipts (Local/S3.zip, prefix a10emu/): kept apart from STOCK, what each adaptation changed."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.archive = zipfile.ZipFile(LOCAL / 'S3.zip')
+        cls.names = cls.archive.namelist()
+        cls.runs = []
+        for name in cls.names:
+            if name.startswith('a10emu/k706-') and name.endswith('/result.json'):
+                cls.runs.append(json.loads(cls.archive.read(name)))
+        cls.runs.sort(key=lambda run: run['token'])
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.archive.close()
+
+    def read(self, run, name):
+        try:
+            return self.archive.read(run['token'] + name).decode('utf-8', 'replace')
+        except KeyError:
+            return None
+
+    def first_run(self):
+        runs = [run for run in self.runs if run['token'] == 'a10emu/k706-1797624085054422400/']
+        if not runs:
+            self.skipTest('no receipt of the first A10_EMU warm boot')
+        return runs[0]
+
+    def test_configurations_never_mix(self):
+        """No stock/ receipt claims A10_EMU or carries adaptations; every a10emu/ receipt is A10_EMU."""
+        for name in self.names:
+            if name.startswith('stock/k706-') and name.endswith('/result.json'):
+                run = json.loads(self.archive.read(name))
+                self.assertEqual('STOCK', run.get('configuration'), name)
+                self.assertNotIn('adaptations', run, name)
+        for run in self.runs:
+            self.assertEqual('A10_EMU', run['configuration'])
+            self.assertEqual('T-A10EMU-BOOT', run['test'])
+            self.assertIn('not STOCK', run['strategy'])
+
+    def test_first_run_layer_and_state(self):
+        run = self.first_run()
+        adaptations = run['adaptations']
+        self.assertEqual(['gralloc-linear', 'quiet-services'], adaptations['adaptations'])
+        self.assertEqual('4a93ee69293ecfb3c8a1c3f13777eb07d730d3b6d6873f3dfdd0156653bb234f', adaptations['layer_sha256'])
+        self.assertEqual(7, len(adaptations['changed_paths']))
+        self.assertEqual('first-boot-scan', run['emmc']['state']['name'])
+        self.assertEqual('a10emu-boot-1', run['saved_state']['name'])
+        self.assertIsNone(run['error'])
+
+    def test_gralloc_linear_presents_the_original_boot_animation(self):
+        """W-37 A: the HWC output is RGBA8888 without fbc and the DPU scan-out shows changing frames."""
+        run = self.first_run()
+        flinger = self.read(run, 'data/local/tmp/k706-sf-2.txt')
+        self.assertRegex(flinger, r'Output:GPU - RGBA8888 \|\s+N \|\s+720 \|\s+1280')     # STOCK: fbc Y
+        self.assertIn('ANativeWindow=', flinger)
+        frames = []
+        for moment in ('01500', '02100', '03900'):
+            data = self.archive.read(run['token'] + f'screen-{moment}.ppm')
+            header, pixels = data.split(b'\n255\n', 1)
+            self.assertTrue(header.startswith(b'P6\n720 1280'))
+            frames.append(pixels)
+            self.assertGreater(sum(1 for value in pixels[::97] if value > 16), 500, moment)     # not black
+        self.assertNotEqual(frames[0], frames[1])                                    # the animation advances
+        self.assertNotEqual(frames[1], frames[2])
+
+    def test_quiet_services_until_hwservicemanager_restart(self):
+        """W-39 B: none of the six starts through class_start; class_restart hal after the
+        hwservicemanager death (SIGPIPE) starts disabled HALs again (E-A10-CLASSRESTART)."""
+        run = self.first_run()
+        console = self.read(run, 'console.log')
+        death = re.search(r"\[\s*([\d.]+)\] c\d init: Service 'hwservicemanager' \(pid \d+\) received signal 13", console)
+        self.assertIsNotNone(death)
+        quiet = ('vendor.rpmbproxy', 'vendor.tsupplicant', 'vendor.vibrator-1-0', 'vendor.unisoc.keymaster-4-0',
+                 'vendor.refnotify', 'vendor.nsproxy')
+        starts = [(float(time_), name) for time_, name in
+                  re.findall(r"\[\s*([\d.]+)\] c\d init: starting service '([^']+)'", console) if name in quiet]
+        self.assertTrue(starts)
+        self.assertTrue(all(moment > float(death.group(1)) for moment, _ in starts), starts)
+        self.assertIn("Command 'class_restart hal' action=onrestart (<Service 'hwservicemanager' onrestart>", console)
+        properties = self.read(run, 'data/local/tmp/k706-props-1.txt')
+        self.assertNotIn('[init.svc.vendor.vibrator-1-0]', properties)              # never started before
+        self.assertIn('[init.svc.bootanim]: [running]', properties)
+
+    def test_emmc_trim_is_the_next_blocker(self):
+        """E-A10-FSTRIM: vold trims /data; the eMMC model writes every erased block (48.5 GB of overlay)."""
+        run = self.first_run()
+        self.assertIn('Starting trim of /data', self.read(run, 'data/local/tmp/k706-logcat.txt'))
+        self.assertIn('ext4_trim_fs', self.read(run, 'console.log'))
+        self.assertGreater(run['saved_state']['bytes'], 40 << 30)
+        init = self.read(run, 'data/local/tmp/k706-init-3.txt')
+        self.assertIn('/proc/1/task/1 init unix_stream_read_generic', init)          # deadlock signature again
+        self.assertIn('init sock_alloc_send_pskb', init)
+        self.assertEqual(0, run['mcu_link']['guest_to_mcu_bytes'])                   # ttyS0 still unopened
+        self.assertIn('0: uart:SPX mmio:0x70000000 irq:6 tx:0 rx:0', self.read(run, 'data/local/tmp/k706-tty-3.txt'))
+
+    def test_stock_baseline_unchanged_after_a10emu_runs(self):
+        receipts = [name for name in self.names if name.startswith('a10emu/baseline-') and name.endswith('.json')]
+        verdicts = [json.loads(self.archive.read(name)).get('verdict', {}) for name in sorted(receipts)]
+        compared = [verdict for verdict in verdicts if 'differences' in verdict]
+        if not compared:
+            self.skipTest('no baseline comparison receipt yet')
+        self.assertEqual([], compared[-1]['differences'])
+        self.assertGreaterEqual(compared[-1]['files'], 28)
+
+
 def public_suite():
     """Explicit allowlist: no MCU, reference archives, browser, VM or downloaded tools."""
     loader = unittest.defaultTestLoader
     suite = unittest.TestSuite()
-    for group in (ProtocolTests, ModelTests, StockToolTests, GraphicsToolTests):
+    for group in (ProtocolTests, ModelTests, StockToolTests, GraphicsToolTests, AdaptationToolTests):
         suite.addTests(loader.loadTestsFromTestCase(group))
     for name in ('test_physical_mode_unavailable', 'test_panel_packet_validation',
                  'test_static_source_filter'):

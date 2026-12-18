@@ -1,5 +1,17 @@
 # Execution receipts · K706 NEXT
 
+## Session 3l · 2026-12-18 UTC (A10_EMU: W-37 A and W-39 B, not STOCK)
+
+Base `300c7c3`. Same QEMU binary; A10_EMU adaptation layer above the STOCK state `first-boot-scan`.
+
+|Test|Result|Scope and exclusions|
+|---|---|---|
+|T-A10EMU-LAYER|PASS|7 files, 11 blocks, read back through the whole chain (E-A10-LAYER); 32-bit gralloc analysed (E-A10-GRALLOC32)|
+|T-A10EMU-BASELINE|PASS|0 differences in 28 STOCK inputs before and after the first A10_EMU run (E-A10-BASELINE)|
+|T-A10EMU-PRESENT|PARTIAL|HWC output GPU RGBA8888 with fbc N, 122 flips, boot animation frames on the DPU scan-out (E-A10-PRESENT); launcher not reached|
+|T-A10EMU-BOOT|FAIL (emulator)|`a10emu/k706-1797624085054422400/`: no boot completion in 7200 s; vold's trim of `/data` became 48.5 GB of emulated erase writes (E-A10-FSTRIM), then the framework restarted and `class_restart hal` revived disabled HALs and the init deadlock (E-A10-CLASSRESTART); `ttyS0` unopened|
+|Regression|PASS|Lab 122/122, 0 skips; public 42/42 (E-S3-REG12)|
+
 ## Session 3k · 2026-12-18 UTC (W-38 S8 root cause)
 
 Base `74d6247`. Same binaries; warm boots chained from the saved states (E-S3-STATES).

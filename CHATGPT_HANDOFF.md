@@ -2,6 +2,30 @@
 
 [Guida pubblica](README.md) · [Roadmap](ROADMAP.md) · [Logbook](LOGBOOK.md) · [Stato](PROJECT_STATUS.md) · [Esiti](Documentation/TEST_RESULTS.md)
 
+## Checkpoint 3l · A10_EMU: W-37 A e W-39 B (18 dicembre 2026, sera)
+
+Stato nel commit successivo a `300c7c3` (vedere `git log`). **Configurazione A10_EMU = Android 10 originale con adattamenti di emulazione autorizzati: NON è STOCK.** Ricevute sotto `a10emu/` in `Local/S3.zip`, overlay `Local/k706-qemu/runs/last-a10emu.qcow2`, documento `Documentation/A10_EMU.md`.
+
+**Autorizzazione dell'utente (18 dic):** W-37 opzione A e W-39 opzione B con condizioni: baseline STOCK integra e verificata con SHA-256; modifiche solo nel profilo di emulazione, reversibili e disattivabili; ogni modifica documentata con la motivazione; verificare che i sei servizi disattivati non compromettano servizi QF e MCU; risultati A10_EMU separati da STOCK; arrivare a S8, S9, S10, S11 verificati; test e clone pulito; documenti e GitHub aggiornati. Nessuna operazione sull'autoradio. W-35/W-36 solo se le evidenze lo richiedono. Obiettivo finale: Android 16.
+
+**Fatto e verificato:**
+- `Emulation/adaptations.py`: strato qcow2 separato (sopra STOCK_SWIFTSHADER o sopra uno stato STOCK) con `gralloc-linear` (capacità GPU 0x188f → 0x188d nelle due copie del gralloc originale: 6 MOVZ A64 + 1 MOVW Thumb-2, un byte ciascuna) e `quiet-services` (`disabled` per i sei servizi); verifica per rilettura dell'intera catena (`E-A10-LAYER`); `baseline` SHA-256 prima/dopo: 0 differenze (`E-A10-BASELINE`). `stock.py --adapt all|gralloc-linear|quiet-services`; gli stati salvati registrano `configuration` e `adaptations`.
+- `Emulation/graphics/afbc.py`: decodifica del gralloc a 32 bit (`E-A10-GRALLOC32`) e riscrittura verificata degli immediati.
+- Verifica statica della condizione 4 (`E-A10-QF-STATIC`): nessun componente QF né la libreria MCU usa i sei servizi; il system_server QF non crea mai `VibratorService`.
+- Prima corsa A10_EMU (`a10emu/k706-1797624085054422400/`, 7200 s da `first-boot-scan`): **primi fotogrammi presentati** (HWC `RGBA8888` fbc N, 122 flip, animazione di avvio originale sullo scan-out DPU, `E-A10-PRESENT`); nessuno dei sei servizi avviato da `class_start`.
+
+**Nuovi blocchi (limiti dell'emulatore, non del firmware):**
+1. `E-A10-FSTRIM` / KI 54 / **W-40**: vold esegue il trim di `/data`; il modello eMMC di QEMU (`hw/sd/sd.c`, `sd_erase`) scrive il pattern cancellato in ogni blocco → 48,5 GB scritti, I/O affamato per ore.
+2. `E-A10-CLASSRESTART` / KI 55 / **W-41**: alla morte di `hwservicemanager` (SIGPIPE, 4987 s) `class_restart hal` riavvia anche i servizi `disabled`; l'ondata di riavvii ricrea lo stallo di init.
+
+**Prossimi passi per "continua" (in quest'ordine):**
+1. W-40: nella serie di patch QEMU (`Emulation/QEMU/`), ERASE/TRIM/DISCARD dell'eMMC con `blk_pwrite_zeroes(..., BDRV_REQ_MAY_UNMAP)` e valore cancellato secondo `ERASED_MEM_CONT` dell'EXT_CSD; test su qcow2 di prova (nessun cluster dati allocato, rilettura corretta); ricompilare con `Emulation/QEMU/k706qemu.py build` solo senza QEMU in esecuzione (cancella e ripopola `Local/k706-qemu/bin`); includere anche la modifica ICLR del modello UART già nel sorgente (KI 48).
+2. W-41: aggiungere `oneshot` accanto a `disabled` nei sei servizi (rifinitura dell'opzione B autorizzata: un servizio rianimato da `class_restart` non viene più riavviato); rigenerare lo strato con `--force`, aggiornare `Documentation/A10_EMU.md` e la lista delle modifiche; segnalarlo all'utente.
+3. Nuova corsa A10_EMU da `first-boot-scan` (non da `a10emu-boot-1`): `py -3.11 -B Emulation/stock.py --profile k706 --from-state first-boot-scan --adapt all --mcu firmware --seconds 7200 --smp 4 --mem 2048 --mttcg --display dpu --save-state a10emu-boot-2` con le stesse istantanee v6 e screendump (testo esatto nel logbook 3l). Obiettivo: `sys.boot_completed=1` (S8), processi e servizi QF (S9), `ttyS0` aperto con traffico in entrambe le direzioni (S10), launcher QF a schermo (S11); poi la parte dinamica della condizione 4.
+4. Spazio: lo stato `Local/k706-qemu/states/k706-state-a10emu-boot-1.qcow2` (48,5 GB, A10_EMU, pieno di pattern di cancellazione) non serve come base; si può eliminare (sola lettura: togliere l'attributo prima) dopo averlo segnalato all'utente.
+
+**Regressione:** 122/122 in laboratorio, 0 saltati; 42/42 nel profilo pubblico (`E-S3-REG12`).
+
 ## Checkpoint 3k · causa del blocco S8 (18 dicembre 2026)
 
 Stato nel commit successivo a `74d6247` (vedere `git log`). Stati in `Local/k706-qemu/states/`: `first-boot-scan` → `warm-boot-1` → `warm-boot-2` → `warm-boot-3` → `warm-boot-4` (`E-S3-STATES`).

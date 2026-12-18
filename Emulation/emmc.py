@@ -126,6 +126,15 @@ def overlay(target, userdata='blank', graphics='mali'):
     return target
 
 
+def overlay_on(target, backing):
+    """Fresh copy-on-write run overlay on an explicit backing image (an A10_EMU adaptation layer)."""
+    target = Path(target)
+    if target.exists():
+        target.unlink()
+    qemu_img('create', '-f', 'qcow2', '-F', 'qcow2', '-b', backing, target)
+    return target
+
+
 # ---------------------------------------------------------------- named device states (warm boot)
 def file_sha256(path, chunk=8 << 20):
     digest = hashlib.sha256()
@@ -169,6 +178,27 @@ def infer_profiles(chain):
     return userdata, graphics
 
 
+def infer_adaptations(chain):
+    """A10_EMU adaptations recorded by the stamps of the adaptation layers in a backing chain ([] = STOCK).
+
+    A layer named like an adaptation layer without a readable stamp counts as 'unknown', so such a chain can
+    never be classified as STOCK."""
+    found = []
+    for path, _ in chain:
+        path = Path(path)
+        if path.name.startswith('a10emu-'):
+            stamp = path.with_suffix('.json')
+            try:
+                found.extend(json.loads(stamp.read_text(encoding='utf-8'))['adaptations'])
+            except (OSError, ValueError, KeyError):
+                found.append('unknown')
+    return sorted(set(found))
+
+
+def configuration_of(chain):
+    return 'A10_EMU' if infer_adaptations(chain) else 'STOCK'
+
+
 def save_state(name, overlay, source):
     """Freeze the overlay of a finished run as a named device state, read-only, for later runs.
 
@@ -185,9 +215,12 @@ def save_state(name, overlay, source):
     shutil.copyfile(overlay, image)
     os.chmod(image, stat.S_IREAD)
     userdata, graphics = infer_profiles(chain)
+    adaptations = infer_adaptations(chain)
     description = {'name': name, 'image': str(image), 'sha256': file_sha256(image), 'bytes': image.stat().st_size,
                    'backing': chain[0][0], 'layers': describe_layers(chain), 'userdata': userdata,
-                   'graphics': graphics, 'source': source, 'utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
+                   'graphics': graphics, 'configuration': 'A10_EMU' if adaptations else 'STOCK',
+                   'adaptations': adaptations, 'source': source,
+                   'utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
     meta.write_text(json.dumps(description, indent=1), encoding='utf-8')
     return description
 

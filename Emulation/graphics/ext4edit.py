@@ -447,12 +447,20 @@ class Ext4:
         return number
 
     def rewrite_file(self, path, content):
-        """Replace a file's content in place; it must still fit the blocks already allocated to it."""
+        """Replace a file's content in place; it must still fit the blocks already allocated to it.
+
+        Sparse files (holes left by e2fsdroid for all-zero blocks) are supported: a block of the new content
+        that falls in a hole between allocated blocks must be all zero and stays a hole. Content beyond the
+        last allocated block is refused."""
         number = self.lookup(path)
         inode = bytearray(self.inode(number))
-        blocks = [(logical, physical, count) for logical, physical, count in self.extents(bytes(inode))]
-        capacity = sum(count for _, _, count in blocks) * BLOCK
-        require(len(content) <= capacity, f'{path}: new content does not fit the allocated blocks')
+        blocks = list(self.extents(bytes(inode)))
+        mapped = {logical + index for logical, _, count in blocks for index in range(count)}
+        last = max(mapped, default=-1)
+        for logical in range(-(-len(content) // BLOCK)):
+            if logical not in mapped:
+                require(logical < last and not any(content[logical * BLOCK:(logical + 1) * BLOCK]),
+                        f'{path}: new content does not fit the allocated blocks (block {logical})')
         for logical, physical, count in blocks:
             for index in range(count):
                 position = (logical + index) * BLOCK

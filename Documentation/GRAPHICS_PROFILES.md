@@ -222,6 +222,8 @@ in the STOCK_SWIFTSHADER layer and therefore waits for the user's authorization:
 | C. AFBC-capable software path | Rebuild SwiftShader 4.1 for Android 10 with an AFBC encoder for AFBC-flagged destinations, and add AFBC (XFBC) decoding to the DPU model | none modified | highest: buffer layout as on the device; encoder/decoder must be validated against the public AFBC layout | 1–2 weeks plus a Linux build host |
 | D. Headless continuation | none: the display stays black | none | S11 not reachable; S8–S10 unaffected | — (in progress) |
 
+**Decision (18 Dec 2026):** the user authorised option A with conditions (STOCK baseline preserved and verified, changes only in a switchable emulation profile, every change documented, results kept apart from STOCK). It is implemented as the adaptation `gralloc-linear` of the separate configuration A10_EMU (`Emulation/adaptations.py`, `Documentation/A10_EMU.md`), in its own qcow2 layer above STOCK_SWIFTSHADER rather than inside it, so STOCK_SWIFTSHADER keeps the original gralloc. The 32-bit copy is patched too (one Thumb-2 MOVW, its initialiser is not inlined), because the mapper of every process re-derives the buffer format. Result: HWC output RGBA8888 with fbc N and the original boot animation on the DPU scan-out (E-A10-PRESENT).
+
 Rejected: treating XFBC layers as linear in the DPU model (fabricated output) and setting `ro.vendor.sf.fbc=0`
 (no reader, E-S3-AFBC-PROPS). Recommendation: A, because it is the smallest, fully reversible change confined to the
 testbench layer and it describes the bench honestly (its GPU cannot produce AFBC); C if no original binary may change.

@@ -1,5 +1,13 @@
 # Change log
 
+## 0.3.9 · 2026-12-18 UTC · checkpoint 3l (A10_EMU, not STOCK)
+
+- New configuration A10_EMU (`Emulation/adaptations.py`, `Documentation/A10_EMU.md`): the original Android 10 with emulation adaptations authorised by the user, in a separate read-only qcow2 layer above STOCK_SWIFTSHADER or a STOCK device state; never reported as STOCK (receipts `a10emu/`, own run overlay, states classified from the layer stamps). Adaptations: `gralloc-linear` (W-37 A: GPU capability 0x188f -> 0x188d in both original gralloc copies, one byte per immediate) and `quiet-services` (W-39 B: six vendor services whose hardware is not modelled marked `disabled`). `stock.py --adapt`; `adaptations.py build|describe|baseline`.
+- STOCK baseline integrity: SHA-256 manifest of every STOCK input before and after the A10_EMU work (0 differences).
+- `Emulation/graphics/afbc.py`: static decoding of the 32-bit (Thumb-2) gralloc and verified rewriting of the GPU capability immediates in both ISAs. `ext4edit.rewrite_file` keeps the interior holes of sparse files.
+- Findings: first frames presented (HWC RGBA8888 without fbc, the original boot animation on the DPU scan-out); S8 not yet reached because the QEMU eMMC model emulates trim/erase as block-by-block writes (48.5 GB during vold's fstrim, W-40) and `class_restart hal` revives disabled services after a hwservicemanager death (W-41).
+- Tests: Thumb-2 decoder, immediate encoders, .rc edit, configuration classification and sparse rewrite (public); 32-bit gralloc, patch, adaptation plan and quiet-service premises (lab); A10_EMU receipts (configuration separation, presentation, trim, class_restart, baseline).
+
 ## 0.3.8 · 2026-12-18 UTC · checkpoint 3k (S8 root cause)
 
 - `Scripts/dexinfo.py`: standard-library DEX reader (classes, methods, per-method references: invokes, fields, types, strings) for the original framework and services jars.
