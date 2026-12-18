@@ -58,10 +58,14 @@ with `sync_wait`. Window surfaces add `GRALLOC_USAGE_SW_READ_OFTEN | SW_WRITE_OF
 from native buffers are locked the same way (formats RGBA/RGBX/BGRA 8888, RGB565, YV12, YCbCr_420_888, RGBA_FP16;
 `IMPLEMENTATION_DEFINED` treated as XBGR). Memory still comes from the original allocator (Mali gralloc, ION).
 
-**AFBC.** Mali gralloc disables AFBC whenever CPU read/write usage is requested, so every buffer produced by a
-SwiftShader window surface is linear and readable by the DPU model. Risk kept open (UNK-032 b): buffers allocated
-by other producers without CPU usage could be AFBC-compressed; SwiftShader would then read compressed data through
-an EGLImage. AFBC is not disabled globally; the Phase 2 test records what a CPU lock of such a buffer does.
+**AFBC.** Mali gralloc refuses AFBC whenever CPU read/write usage is requested (`usage & 0x66`, logged as "CPU R/W
+do not support AFBC"), so buffers of SwiftShader window surfaces and of apps are linear and readable by the DPU
+model. For every other buffer the decision comes from IP capability words that are constants of the original build
+(GPU 0x188f, DPU 0x807, VPU 0x1803; no dlopen/dlsym probe, the only property read is `ro.product.device`;
+E-S3-AFBC-POLICY, decoded by `Emulation/graphics/afbc.py`). The UNISOC switches `ro.vendor.{gpu,sf,vsp}.fbc=1`
+set by `init.common.rc` have no reader anywhere in the images (E-S3-AFBC-PROPS). A GPU-to-DPU RGBA8888 buffer is
+therefore AFBC basic + split block (internal format 0x300000001) — which is what the SurfaceFlinger client target
+turned out to be at run time (Phase 4, UNK-032 b).
 
 **Driver selection (E-S3-EGL-SELECT).** The Android 10 loader tries `ro.hardware.egl`, then `ro.board.platform`
 (`ums512`), as exact names in `/vendor/lib(64)/egl` and `/system/lib(64)/egl`, then a prefix scan, which it skips
@@ -154,6 +158,13 @@ Presentation through SurfaceFlinger, the original HWC and the DPU is checked at 
 
 These results show rendering into memory through the original buffer stack; they say nothing yet about presentation.
 
+**Negative control in STOCK_MALI (E-S3-GFXTEST-MALI, run `k706-1797596527858368200`): 3 PASS, 1 FAIL, 4 SKIP.** The
+same binary on the unmodified stack: the three gralloc round trips pass with identical strides and the GPU-only
+buffer is CPU-lockable as before; the original Mali EGL cannot open its kernel driver ("Failed creating base context
+during opening of kernel driver"), so `egl_initialize` fails and the four EGL tests are skipped (exit status 1).
+SurfaceFlinger keeps restarting and system_server never starts. The difference between the two profiles is the EGL
+implementation alone.
+
 ## Phase 4 — boot progression with STOCK_SWIFTSHADER
 
 | Run | Configuration | Outcome |
@@ -171,6 +182,7 @@ the DPU in DPI mode (it expects U-Boot to have done it). The DPU model now repro
 | `k706-1797590776348704800` | QEMU `ac5c3d58…`, handoff, 60 s smoke run | original DRM driver binds a running DPU: no "DPU is not initialized" warning, no abort (E-S3-DPU-HANDOFF) |
 | `k706-1797590882326126800` | handoff, `--mcu firmware`, 1800 s | surfaceflinger and system_server stay up for the whole run; SurfaceFlinger starts bootanimation at 489 s, **bootanimation dies with SIGSEGV at 670.5 s**; no layer afterwards, `flips=0`, screendumps black; boot not completed; MCU relay: 33 bytes of spontaneous firmware reports, nothing from the guest yet (E-S3-SWS-BOOT3) |
 | `k706-1797593105448462600` | handoff, `print-fatal-signals=1` set from the console | fault in thread `BootAnimation` at offset 0x307c of the original `/system/bin/bootanimation` = `audioplay::playClip+0xa0`, `ldr x8,[x0]` on a NULL OpenSL ES buffer queue (E-S3-BOOTANIM-AUDIO) |
+| `k706-1797594344903773000` | handoff, `ext4-silent`, 1800 s, screendumps every 100 s from 500 s | bootanimation alive for the whole run (E-S3-BOOTANIM-SILENT); SurfaceFlinger composes its layer with GLES (`flips=158`), but the client target is AFBC and the DPU model does not draw the XFBC layer: every screendump black (E-S3-AFBC-FBTARGET); system_server still in the first-boot package scan at 1800 s (E-S3-PMS-FIRSTBOOT) |
 
 **Bootanimation crash, root cause.** The QF `libbootanimation.so` first loads `/great/bootanimation.zip` (QF
 `great` partition: 1280×720 at 30 fps, `part0/audio.wav` of 705,644 bytes — the clip in the crash registers).
@@ -181,7 +193,40 @@ path exposed by a missing peripheral model, not a SwiftShader or gralloc problem
 `persist.sys.bootanim.play_sound` (read by `playSoundsAllowed()`) skips `playClip`; the diagnostic userdata fixture
 `ext4-silent` sets it to 0 (user data only), and `ext4-logcat` remains the control that reproduces the crash.
 
-## Phase 5 — fallback if the prebuilt binaries are not enough
+**Presentation: why the scan-out stays black (E-S3-AFBC-FBTARGET).**
+
+1. The only layer, `BootAnimation#0` (1280×720 RGBX8888), has usage 0x933 (CPU read/write): linear.
+2. SurfaceFlinger forces client composition for it (`forceClientComposition=true`, display transform ROT_90 for the
+   QF landscape rotation; the UNISOC HWC dump says "h/w composer disabled — Disable HWC - SF"), so every frame goes
+   through the client target.
+3. Android 10 RenderEngine draws the client target through an EGLImage; the FramebufferSurface buffers (720×1280)
+   carry usage 0x1a00 = HW_FB | HW_COMPOSER | HW_RENDER and no CPU bit, so the original gralloc allocates them AFBC
+   basic + split block: `gralloc_register_buffer … internal_format=300000001 … usage=0x1a00` in SurfaceFlinger.
+4. SwiftShader cannot produce AFBC: it locks the buffer for the CPU and writes linear pixels into it.
+5. The original HWC reports `Output:GPU - RGBA8888 | fbc Y`, commits the target with compression, and the DPU sees
+   layer format 8 (XFBC-ARGB8888), which the model does not decode: "layer 0 format 8 … not drawn".
+
+On the device the Mali-G52 writes genuine AFBC into the same buffer and the DPU decodes it. Decoding XFBC in the
+model alone would not help, because the data in the buffer is linear; treating XFBC as linear would fabricate output.
+
+## Phase 5 — fallbacks and the AFBC decision (W-37)
+
+The AFBC client target is a run-time incompatibility between a CPU renderer and the original allocation policy.
+There is no configuration switch (E-S3-AFBC-PROPS); every fix changes the behaviour of the original graphics stack
+in the STOCK_SWIFTSHADER layer and therefore waits for the user's authorization:
+
+| Option | Change | Original binaries | Fidelity | Effort |
+|---|---|---|---|---|
+| A. Capability adaptation | In the profile layer's copy of the allocator's `gralloc.ums512.so`, the six inlined copies of the GPU capability immediate 0x188f become 0x188d (AFBC basic cleared): GPU-produced buffers become linear; VPU/camera paths untouched | gralloc modified in the STOCK_SWIFTSHADER layer only (6 instruction words, recorded hashes); STOCK_MALI unchanged | linear where the device uses AFBC — matches what SwiftShader can produce | ≈0.5 day incl. read-back verification and tests |
+| B. Allocation adapter | A small gralloc1 module selected with `ro.hardware.gralloc` in the layer, forwarding every call to the unmodified original and adding the private no-AFBC usage to GPU allocations | original gralloc byte-identical behind an adapter; one property | as A, with an extra layer in every allocation and import | 1–2 days |
+| C. AFBC-capable software path | Rebuild SwiftShader 4.1 for Android 10 with an AFBC encoder for AFBC-flagged destinations, and add AFBC (XFBC) decoding to the DPU model | none modified | highest: buffer layout as on the device; encoder/decoder must be validated against the public AFBC layout | 1–2 weeks plus a Linux build host |
+| D. Headless continuation | none: the display stays black | none | S11 not reachable; S8–S10 unaffected | — (in progress) |
+
+Rejected: treating XFBC layers as linear in the DPU model (fabricated output) and setting `ro.vendor.sf.fbc=0`
+(no reader, E-S3-AFBC-PROPS). Recommendation: A, because it is the smallest, fully reversible change confined to the
+testbench layer and it describes the bench honestly (its GPU cannot produce AFBC); C if no original binary may change.
+
+Other fallbacks (unchanged):
 
 * **32-bit SwiftShader:** build AOSP android10 `external/swiftshader` for `arm` (and `arm64` for parity) against
   the API 29 LL-NDK/VNDK-SP stubs. Needs a Linux AOSP checkout of the relevant projects (tens of GB) or a

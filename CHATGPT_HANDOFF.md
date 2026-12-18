@@ -2,6 +2,23 @@
 
 [Guida pubblica](README.md) · [Roadmap](ROADMAP.md) · [Logbook](LOGBOOK.md) · [Stato](PROJECT_STATUS.md) · [Esiti](Documentation/TEST_RESULTS.md)
 
+## Checkpoint 3h · presentazione W-33 e decisione AFBC (18 dicembre 2026)
+
+Stato nel commit successivo a `726f557` (vedere `git log`). Binario QEMU invariato `ac5c3d58…ed86`. Regressione: 98/98 in laboratorio, 34/34 nel profilo pubblico (`E-S3-REG8`).
+
+**Verificato:** con `ext4-silent` il bootanimation originale resta vivo per 1800 s e SurfaceFlinger compone con SwiftShader (`E-S3-BOOTANIM-SILENT`), ma lo schermo resta nero perché il client target di SurfaceFlinger (uso 0x1a00) è allocato AFBC dal gralloc originale, SwiftShader lo riempie in modo lineare, l'HWC lo invia come layer XFBC e il modello DPU non lo disegna (`E-S3-AFBC-FBTARGET`). Le capacità del gralloc sono costanti di build (GPU 0x188f, DPU 0x807, sei copie inline; `Emulation/graphics/afbc.py`, `E-S3-AFBC-POLICY`); le proprietà `ro.vendor.*.fbc` non hanno lettori (`E-S3-AFBC-PROPS`). Controllo negativo STOCK_MALI dei test isolati: 3 superati, 1 fallito, 4 saltati (`E-S3-GFXTEST-MALI`). Primo avvio lento: a 1800 s system_server è ancora nella scansione dei pacchetti (`E-S3-PMS-FIRSTBOOT`).
+
+**Decisione dell'utente (W-37):** opzioni A–D in `Documentation/GRAPHICS_PROFILES.md` (fase 5). Raccomandata A: nello strato STOCK_SWIFTSHADER, copia del gralloc con le sei immediate GPU 0x188f → 0x188d (AFBC basic disattivato), hash registrati, STOCK_MALI invariato. Nulla è stato modificato in attesa dell'autorizzazione.
+
+**In corso (W-38):** corsa di 2 h STOCK_SWIFTSHADER senza display utile, `--mcu firmware`, `ext4-silent`, istantanee `snap 1…4` ogni 1500 s (processi, servizi binder, `/proc/tty/driver`, descrittori `ttyS*`, dumpsys SurfaceFlinger), screendump a 1800/3600/5400/7000 s. Se la sessione si interrompe: la ricevuta compare in `Local/S3.zip` come `stock/k706-<token>/` al termine; un'interruzione la perde e la corsa va ripetuta con lo stesso comando:
+
+```powershell
+py -3.11 -B Emulation/stock.py --profile k706 --seconds 7200 --smp 4 --mem 2048 --mttcg --mcu firmware --userdata ext4-silent --graphics swiftshader --display dpu --screendump-at 1800 --screendump-at 3600 --screendump-at 5400 --screendump-at 7000 --console-cmd "logcat -v threadtime -b all -f /data/local/tmp/k706-logcat.txt &" --console-cmd "<definizione della funzione snap, vedere LOGBOOK 3h>" --console-cmd "sleep 1500; snap 1" --console-cmd "sleep 1500; snap 2" --console-cmd "sleep 1500; snap 3" --console-cmd "sleep 1500; snap 4"
+py -3.11 -B Emulation/graphics/afbc.py                        # politica AFBC del gralloc originale (JSON)
+```
+
+La funzione `snap` scrive `/data/local/tmp/k706-{props,ps,tty,ttyfd,services,sf}-N.txt`; la console è root (`console:/ #`).
+
 ## Checkpoint 3g · W-33 profili grafici (18 dicembre 2026)
 
 Stato nel commit successivo a `e87b9ac` (vedere `git log`). Binario QEMU `ac5c3d58…ed86` (DPU/DSI con accessi a 64 bit e proprietà `boot-running`). Download autorizzato in `Local/gfx/downloads/` (immagine ufficiale `system-images;android-29;default;arm64-v8a` r8, verificata con SHA-1 del manifest e SHA-256 in `Emulation/graphics/swiftshader.lock.json`); librerie estratte, sysroot di link e binario di test in `Local/gfx/` (mai versionati).

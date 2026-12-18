@@ -1,5 +1,18 @@
 # Execution receipts · K706 NEXT
 
+## Session 3h · 2026-12-18 UTC (W-33 presentation analysis, W-38)
+
+Base `726f557`. Target: custom QEMU 11.1.4 machine `k706`, binary `ac5c3d58…ed86` (unchanged); original kernel and ramdisk unmodified; `--display dpu` (boot-loader handoff). MTTCG, 4 vCPU, 2 GiB, not deterministic.
+
+|Test|Result|Scope and exclusions|
+|---|---|---|
+|T-GFXTEST|PASS (both profiles)|STOCK_MALI negative control `stock/k706-1797596527858368200/`: 3 PASS, 1 FAIL (`egl_initialize`: Mali base context cannot open a kernel driver), 4 SKIP, exit 1; same gralloc strides as STOCK_SWIFTSHADER (E-S3-GFXTEST-MALI).|
+|T-GFX-AFBC-POLICY|PASS|Original gralloc decoded statically: GPU caps 0x188f, DPU caps 0x807 in six inlined initialiser copies, CPU usage mask 0x66, no loader imports; FBC properties have no reader in any image (E-S3-AFBC-POLICY, E-S3-AFBC-PROPS).|
+|T-STOCK-FBTARGET|PASS (diagnosis)|`stock/k706-1797594344903773000/` (1800 s, `ext4-silent`): client target usage 0x1a00 registered as internal format 0x300000001, HWC `fbc Y`, DPU layer format 8 not drawn, 14 black screendumps (E-S3-AFBC-FBTARGET).|
+|T-STOCK-PRESENT|BLOCKED|Waiting for the W-37 decision (GRAPHICS_PROFILES.md Phase 5). Bootanimation now survives the whole run (E-S3-BOOTANIM-SILENT).|
+|T-STOCK-S8|PARTIAL|system_server alive at 1800 s but still in the first-boot package scan (51 of 210 APK names scanned in 13 min, E-S3-PMS-FIRSTBOOT); long run W-38 in progress.|
+|T-REG|PASS|98 tests, 0 failures, 0 errors, 0 skips (`test/1797598056865868400/`, E-S3-REG8); T-PUBLIC 34/34.|
+
 ## Session 3g · 2026-12-18 UTC (W-33)
 
 Base `e87b9ac`. Target: custom QEMU 11.1.4 machine `k706`, binaries `8db4ea05…1ae8` (DPU/DSI accept 64-bit accesses) and `ac5c3d58…ed86` (plus the DPU `boot-running` handoff); original kernel and ramdisk unmodified; derived DT as in 3f, with `--display dpu` now keeping the original DPU node. Graphics profiles: STOCK_MALI (original, unchanged) and STOCK_SWIFTSHADER (layer content `6d8f44b8…6f77`, labelled Strategy C). MTTCG, 4 vCPU, 2 GiB, not deterministic.

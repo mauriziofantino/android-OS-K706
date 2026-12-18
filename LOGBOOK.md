@@ -4,6 +4,30 @@
 
 Diario in ordine cronologico inverso. Le date delle prove seguono i registri UTC del laboratorio. I riferimenti `E-…` rimandano al [registro delle evidenze](Documentation/EVIDENCE_REGISTER.csv). I dati grezzi restano locali: un riferimento a una traccia non indica che l’archivio sia distribuito da GitHub.
 
+## 2026-12-18 · Sessione 3h — W-33: perché lo schermo resta nero (AFBC) e controllo negativo Mali
+
+**Base:** `726f557` · **Attività:** W-33, nuove W-37 (decisione AFBC) e W-38 (avvio completo senza display) · **Milestone:** MS (S8 parziale; S11 bloccato in attesa di una decisione).
+
+| Passo | Osservazione | Decisione / correzione |
+|---|---|---|
+| Corsa `ext4-silent`, 1800 s | bootanimation vivo per tutta la corsa (`E-S3-BOOTANIM-SILENT`); SurfaceFlinger compone (`flips=158`) ma i 14 screendump sono tutti neri | Indagine sul percorso di presentazione |
+| Client target | L'unico layer (bootanimation, uso CPU, lineare) è composto in GLES; i buffer del client target (uso 0x1a00, nessun bit CPU) sono registrati dal gralloc originale con `internal_format=300000001` (AFBC); l'HWC riporta `fbc Y` e il DPU riceve un layer XFBC (formato 8) che il modello non disegna (`E-S3-AFBC-FBTARGET`) | SwiftShader scrive pixel lineari in un buffer allocato AFBC: decodificare XFBC nel modello non basterebbe; trattarlo come lineare produrrebbe un'immagine inventata |
+| Politica AFBC del gralloc | Decodifica statica (`Emulation/graphics/afbc.py`): capacità costanti di build (GPU 0x188f, DPU 0x807) in sei copie inline dell'inizializzatore; nessun dlopen/dlsym; unica proprietà letta `ro.product.device`; AFBC escluso solo con uso CPU (maschera 0x66) (`E-S3-AFBC-POLICY`) | Corretta un'annotazione precedente che scambiava GPU e DPU |
+| Proprietà FBC | `ro.vendor.{gpu,sf,vsp}.fbc=1` sono impostate da `init.common.rc` ed etichettate per l'allocatore, ma nessun binario di vendor, system o product le legge (`E-S3-AFBC-PROPS`) | Nessun interruttore di configurazione: ogni soluzione cambia il comportamento dello stack grafico originale, quindi decide l'utente (W-37, opzioni A–D in `Documentation/GRAPHICS_PROFILES.md`) |
+| Controllo negativo STOCK_MALI | Lo stesso `k706_gfxtest` sullo stack originale: gralloc 3 superati, l'EGL Mali non apre il driver (`Failed creating base context…`): 3/1/4, uscita 1; SurfaceFlinger si riavvia e system_server non parte (`E-S3-GFXTEST-MALI`) | La differenza tra i due profili è solo l'EGL |
+| S8 | A 1800 s system_server è ancora nella scansione dei pacchetti del primo avvio (51 nomi su 210 in 13 minuti) (`E-S3-PMS-FIRSTBOOT`) | Corsa di 2 h senza display, con il firmware QF05 su `ttyS0` e istantanee periodiche (W-38) |
+| UART | Il driver originale legge ICLR (0x14) in `sprd_stop_tx`/`sprd_stop_rx`; il modello registra ogni lettura come non modellata e restituisce 0 (`E-S3-UART-ICLR`) | Innocuo; da rendere esplicito alla prossima ricompilazione di QEMU |
+
+**Regressione:** vedere `E-S3-REG8`.
+
+**Prossimo passo:** decisione dell'utente su W-37; esito della corsa lunga W-38 (S8–S10).
+
+**Funzione `snap` usata nelle corse W-38** (digitata sulla console come un solo comando, testo esatto):
+
+```sh
+snap() { getprop > /data/local/tmp/k706-props-$1.txt; ps -A -o PID,PPID,STAT,TIME,NAME > /data/local/tmp/k706-ps-$1.txt; cat /proc/tty/driver/* > /data/local/tmp/k706-tty-$1.txt 2>&1; for p in /proc/[0-9]*; do for f in $p/fd/*; do case $(readlink $f) in /dev/tty[SG]*) echo $p $(cat $p/comm) $(readlink $f);; esac; done; done > /data/local/tmp/k706-ttyfd-$1.txt 2>/dev/null; service list > /data/local/tmp/k706-services-$1.txt 2>&1; timeout 60 dumpsys SurfaceFlinger > /data/local/tmp/k706-sf-$1.txt 2>&1; sync; echo K706-SNAPSHOT-$1; }
+```
+
 ## 2026-12-18 · Sessione 3g — W-33: profili grafici STOCK_MALI e STOCK_SWIFTSHADER
 
 **Base:** `e87b9ac` · **Attività:** W-33, W-32, nuove W-34, W-35, W-36 · **Milestone:** MS (S8 e S11 parziali solo nel profilo dichiarato).

@@ -1312,6 +1312,21 @@ class GraphicsToolTests(unittest.TestCase):
                      'egl_image_gralloc_render', 'egl_window_surface_bufferqueue', 'egl_native_fence_sync'):
             self.assertIn(f'"{name}"', source)
 
+    def test_afbc_policy_decoder_a64_subset(self):
+        """E-S3-AFBC-POLICY decoder: generic A64 encodings, values as the original gralloc uses them."""
+        from Emulation.graphics import afbc
+        self.assertEqual(('const', {'rd': 11, 'value': 0x807}), afbc.decode(0x528100EB, 0xD74C))      # movz
+        self.assertEqual(('const', {'rd': 8, 'value': 0x15000}), afbc.decode(0x90000048, 0xD790))     # adrp
+        self.assertEqual(('const', {'rd': 10, 'value': 1}), afbc.decode(0x320003EA, 0))              # orr wzr
+        self.assertEqual(('const', {'rd': 9, 'value': 0xFFFFFFFFFFFFF7FF}), afbc.decode(0xB274FBE9, 0))
+        self.assertEqual(('test', {'rn': 21, 'rm': 8}), afbc.decode(0xEA0802BF, 0))                  # tst x, x
+        self.assertEqual(('tbnz', {'rt': 11, 'bit': 1, 'target': 0xE6E8}), afbc.decode(0x37080CAB, 0xE554))
+        self.assertEqual(('tbz', {'rt': 8, 'bit': 4, 'target': 0xE57C}), afbc.decode(0x362000C8, 0xE564))
+        self.assertEqual(('store', {'rt': 11, 'rn': 10, 'offset': 0x880, 'size': 8}), afbc.decode(0xF904414B, 0))
+        self.assertEqual(('load', {'rd': 8, 'rn': 8, 'offset': 0x870}), afbc.decode(0xF9443908, 0))
+        self.assertIsNone(afbc.decode(0xD503201F, 0))                                                 # nop
+        self.assertEqual(0x5555555555555555, afbc.decode_bit_masks(0, 0b111100, 0, 64))
+
 
 @unittest.skipUnless((LOCAL / 'Firmware.zip').is_file() and (LOCAL / 'gfx' / 'downloads').is_dir(),
                      'private lab inputs and the W-33 download')
@@ -1379,6 +1394,28 @@ class GraphicsLabTests(unittest.TestCase):
         self.assertEqual(['libc.so', 'libdl.so', 'liblog.so', 'libsync.so', 'libEGL.so', 'libGLESv2.so',
                           'libnativewindow.so', 'libmediandk.so'], result['needed'])
         self.assertEqual(183, swiftshader.Elf(data).machine)
+
+    def test_original_gralloc_afbc_policy_is_a_build_constant(self):
+        """E-S3-AFBC-POLICY: IP capabilities are immediates; only CPU usage (mask 0x66) forces linear."""
+        from Emulation.graphics import afbc
+        result = afbc.analyse(afbc.load_original_gralloc())
+        self.assertEqual('9d5ab7d95b67d7b4e363492b00e5988cc634f6349fe35810ce2f2b943be1f706', result['sha256'])
+        self.assertEqual('gralloc.gondul.so', result['soname'])
+        self.assertEqual([], result['loader_imports'])                          # no dlopen/dlsym probe
+        self.assertEqual(['ro.product.device'], result['property_names'])
+        self.assertEqual({'0x15870': 0x188F, '0x15878': 0x1803, '0x15880': 0x807, '0x15888': 0, '0x15890': 0},
+                         result['capability_words'])
+        self.assertEqual({'mali_gralloc_get_caps': 5, 'mali_gralloc_select_format': 10},
+                         result['initialiser_stores'])
+        self.assertEqual(6, result['initialiser_copies'])                        # inlined initialisers
+        self.assertTrue(result['inlined_copies_agree'])
+        self.assertEqual(['0x15870'], result['ip_dispatch'][1])                   # IP bit 1: GPU
+        self.assertEqual(['0x15880'], result['ip_dispatch'][2])                   # IP bit 2: DPU
+        self.assertEqual({'gpu': 0x188F, 'dpu': 0x807}, result['caps'])
+        self.assertEqual({'afbc_basic': True, 'afbc_split_block': True, 'afbc_tiled_headers': False},
+                         result['gpu_dpu_common'])
+        self.assertEqual('0x300000001', result['rgba8888_gpu_to_dpu_internal_format'])
+        self.assertEqual(0x66, result['cpu_usage_mask'])
 
 
 @unittest.skipUnless((LOCAL / 'S3.zip').is_file(), 'private lab receipts')
@@ -1513,6 +1550,85 @@ class GraphicsReceiptTests(unittest.TestCase):
                 names.append(elf.cstr(strings + name_offset))
         self.assertEqual(['_ZN9audioplay8playClipEPKhi'], names)
         self.assertEqual(0xF9400008, struct.unpack_from('<I', binary, offset)[0])  # ldr x8, [x0]: NULL queue
+
+    def silent_runs(self):
+        return self.swiftshader_runs(lambda r: r.get('emmc', {}).get('userdata') == 'ext4-silent'
+                                     and '/local/tmp/k706-sf-3.txt' in r.get('data', {}).get('files', {}))
+
+    def test_client_target_is_afbc_and_not_drawn(self):
+        """E-S3-AFBC-FBTARGET: SwiftShader fills an AFBC client target that the HWC commits as XFBC."""
+        runs = self.silent_runs()
+        if not runs:
+            self.skipTest('no STOCK_SWIFTSHADER run with the silent boot animation')
+        run = runs[0]
+        state = self.read(run, 'data/local/tmp/k706-sf-3.txt')
+        self.assertIn('EGL implementation : 1.4 SwiftShader 4.1.0.5', state)
+        self.assertIn('composition type=CLIENT (1)', state)                     # the only layer is GLES-composed
+        self.assertRegex(state, r'Output:GPU - RGBA8888 \|\s+Y \|\s+720 \|\s+1280 \|')   # HWC: target fbc = Y
+        self.assertRegex(state, r'720 \( 720\) x 1280 \|\s+1 \|\s+1 \| 0x1a00 \| FramebufferSurface')
+        self.assertRegex(state, r'1280 \(1280\) x  720 \|\s+1 \|\s+2 \| 0x933 \| BootAnimation#0')
+        self.assertRegex(state, r'flips=[1-9]\d*')                               # frames were composed
+        logcat = self.read(run, 'data/local/tmp/k706-logcat.txt')
+        self.assertRegex(logcat, r'gralloc_register_buffer .*format=1, internal_format=300000001, .*'
+                                 r'usage=0x1a00, .*width=720, height=1280')
+        self.assertIn('mali_gralloc_select_format CPU R/W do not support AFBC', logcat)
+        self.assertIn('sprd-dpu: layer 0 format 8 (YUV or XFBC) not modelled; layer not drawn',
+                      self.read(run, 'mmio.log'))
+        dumps = [name for name in self.archive.namelist() if name.startswith(run['token'] + 'screen')]
+        self.assertGreaterEqual(len(dumps), 10)
+        for name in dumps:
+            width, height, pixels = ppm_pixels(self.archive.read(name))
+            self.assertEqual((720, 1280), (width, height))
+            self.assertFalse(any(pixels), name)                                    # black: nothing drawable
+
+    def test_bootanimation_survives_without_boot_sound(self):
+        """E-S3-BOOTANIM-AUDIO workaround: play_sound=0 keeps the original bootanimation alive."""
+        runs = self.silent_runs()
+        if not runs:
+            self.skipTest('no STOCK_SWIFTSHADER run with the silent boot animation')
+        run = runs[0]
+        self.assertGreaterEqual(run['seconds'], 1800)
+        self.assertIn('[persist.sys.bootanim.play_sound]: [0]', self.read(run, 'data/local/tmp/k706-props-3.txt'))
+        processes = self.read(run, 'data/local/tmp/k706-ps-3.txt')
+        for name in ('bootanimation', 'surfaceflinger', 'system_server', 'audioserver'):
+            self.assertRegex(processes, rf' S<? +\d\d:\d\d:\d\d {re.escape(name)}\n')
+        self.assertNotIn('Comm: BootAnimation', self.read(run, 'console.log'))
+
+    def test_first_boot_package_scan_paces_boot_completion(self):
+        """S8 status: system_server alive but still in the first-boot package scan after 1800 s."""
+        runs = self.silent_runs()
+        if not runs:
+            self.skipTest('no STOCK_SWIFTSHADER run with the silent boot animation')
+        run = runs[0]
+        logcat = self.read(run, 'data/local/tmp/k706-logcat.txt')
+        self.assertIn('I boot_progress_preload_end', logcat)
+        self.assertGreaterEqual(logcat.count('SPRD : takeAndScanPackageLI'), 40)
+        self.assertIn('PackageManagerServiceExUtils: Thread main still waiting for ready...', logcat)
+        self.assertNotIn('[sys.boot_completed]: [1]', self.read(run, 'data/local/tmp/k706-props-3.txt'))
+        self.assertEqual('android-boot-action', run['stage'])
+
+    def test_isolated_graphics_negative_control_on_original_mali(self):
+        """STOCK_MALI negative control: original gralloc CPU paths pass, original Mali EGL cannot open a GPU."""
+        runs = [r for r in self.runs if (r.get('graphics') or {}).get('profile') == 'STOCK_MALI'
+                and '/local/tmp/k706-gfxtest.txt' in r.get('data', {}).get('files', {})]
+        if not runs:
+            self.skipTest('no STOCK_MALI run with the isolated graphics test')
+        run = runs[-1]
+        self.assertFalse(run['graphics']['modified'])
+        output = self.read(run, 'data/local/tmp/k706-gfxtest.txt')
+        verdicts = dict(re.findall(r'^TEST (\S+) (PASS|FAIL|INFO|SKIP)', output, re.M))
+        for name in ('gralloc_rgba8888_cpu_round_trip', 'gralloc_rgbx8888_cpu_round_trip', 'gralloc_rgba8888_720x1280'):
+            self.assertEqual('PASS', verdicts.get(name), name)
+        self.assertEqual('FAIL', verdicts['egl_initialize'])
+        for name in ('egl_pbuffer_render', 'egl_image_gralloc_render', 'egl_window_surface_bufferqueue',
+                     'egl_native_fence_sync'):
+            self.assertEqual('SKIP', verdicts.get(name), name)
+        self.assertIn('Failed creating base context during opening of kernel driver.', output)
+        self.assertIn('K706-GFXTEST-DONE pass=3 fail=1 skip=4', output)
+        self.assertIn('K706-GFXTEST-EXIT 1', output)
+        processes = self.read(run, 'data/local/tmp/k706-ps-1.txt')
+        self.assertNotIn('system_server', processes)                              # no SurfaceFlinger, no boot
+        self.assertIn('android.hardware.graphics.allocator@2.0-service', processes)
 
 
 def public_suite():

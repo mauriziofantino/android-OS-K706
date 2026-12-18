@@ -1,5 +1,11 @@
 # Change log
 
+## 0.3.6 · 2026-12-18 UTC · checkpoint 3h (W-33 presentation analysis)
+
+- `Emulation/graphics/afbc.py`: static decoder of the original Mali gralloc's AFBC policy (small A64 subset: ADRP, MOVZ, ORR immediate, MOV, ADD/LDR/STR/STRB immediate, TST, TBZ/TBNZ, BL; unknown instructions drop register knowledge). Reports the build-constant IP capability words (GPU 0x188f, DPU 0x807, VPU 0x1803; six inlined initialiser copies), their IP mapping, the CPU usage mask 0x66 that forces linear buffers, loader imports and property names, and the internal format predicted for an RGBA8888 GPU-to-DPU buffer (0x300000001).
+- Findings: STOCK_SWIFTSHADER composes frames, but SurfaceFlinger's client target (usage 0x1a00, no CPU bits) is allocated AFBC by the original gralloc and filled linearly by SwiftShader; the original HWC commits it as an XFBC layer, which the DPU model does not draw. The UNISOC `ro.vendor.*.fbc` properties have no reader in any image, so no configuration switch exists. Options for the user's decision are in `Documentation/GRAPHICS_PROFILES.md` (Phase 5, W-37). The STOCK_MALI negative control of the isolated graphics test gives 3 PASS / 1 FAIL / 4 SKIP as expected. With `ext4-silent` the original bootanimation survives a 1800 s run; system_server is still in the first-boot package scan after 1800 s. The original UART driver reads ICLR in `sprd_stop_tx`/`sprd_stop_rx` (logged as unmodelled reads; harmless).
+- Tests: public decoder test, lab test of the original gralloc policy, receipt tests for the AFBC client target, the surviving bootanimation, the first-boot scan and the STOCK_MALI negative control.
+
 ## 0.3.5 · 2026-12-18 UTC · checkpoint 3g (W-33 graphics profiles)
 
 - `Emulation/graphics/`: selectable graphics profiles. `swiftshader.py` pins, verifies, extracts and inspects the official Android 10 arm64 emulator image (lock file `swiftshader.lock.json`; binaries stay in `Local/gfx/`); `lpmeta.py` reads and rewrites super LP metadata; `ext4edit.py` reads and edits ext4 copies (grow in the last group, contiguous files, fast symlinks, consistency check); `profiles.py` builds and independently verifies the `STOCK_SWIFTSHADER` copy-on-write layer; `gfxtest.py` builds the isolated graphics test against the original K706 libraries with the Visual Studio LLVM.
