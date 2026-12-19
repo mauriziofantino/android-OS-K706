@@ -425,9 +425,36 @@ system_server keeps working, so the multiplier was raised to 20 (1,310,720 ms, h
 run, as the authorisation allows when measurements justify it. Behind both, a third of the CPU goes to the
 software-rendered boot animation (SwiftShader); the boot animation also drives the rescue counter.
 
+### Seventh A10_EMU warm boot (19 Dec 2026, `a10emu/k706-1797714514275189100/`)
+
+From STOCK state `first-boot-scan` with all five adaptations (touch-bridge added for the demo) and the Watchdog
+multiplier 20 (1,310,720 ms, half 655,360 ms); layer content `ab339d41…`, file `d55c7c57…`; QEMU `bin-next`
+`31592dd4…` (patches 0000–0006, demo devices, `-machine k706,touch-bridge=on`); `-smp 4 -m 2048 --mttcg`,
+`--keep-awake`; planned 18,000 s with the demo snapshot taken automatically after `sys.boot_completed=1`. Stopped
+by hand at about 3,040 s (22:59 local) once the new blocker had repeated; the receipt has the QMP error of that
+stop and neither a saved state nor a demo snapshot.
+
+| Checkpoint | Result | Evidence |
+|---|---|---|
+| init-sockbuf | Shim line as in run 6; `k706-sockbuf: early-init restored net.core.wmem_default 229376` (the measured default) | E-A10-BOOT7 |
+| touch-bridge | `70f00000.serial: ttyS3 at MMIO 0x70f00000 (irq = 9 …)`; `/dev/ttyS3`, `/dev/uinput` and `/vendor/bin/k706-touchd` present; the daemon starts only after boot completion, not reached | E-A10-BOOT7 |
+| watchdog-scale at 20 | **No Watchdog report at all:** no `WAITED_HALF`, no `Blocked in handler`, no kill, no `system_server_watchdog` DropBox entry; the first system_server lived 1,100 s and passed the phase where every instance of run 6 was killed | E-A10-BOOT7 |
+| S8 | **Not reached; new blocker.** system_server crashed at 1,956 s and 2,924 s with `java.lang.IllegalStateException: Error granting/upgrading runtime permissions`, thrown from `PermissionControllerManager$PendingGrantOrUpgradeDefaultRuntimePermissionsRequest.onTimeout`. `PermissionPolicyService` asks the PermissionController app to grant or upgrade the default runtime permissions and, by design, crashes system_server when that request times out ("let us crash and have rescue party suggest a wipe"). The timeout is fixed: `RemoteService.getRemoteRequestMillis()` returns 30,000 ms (dex `const-wide/16 v0, #0x7530`; AOT `movz x0, #0x7530` in `boot-framework.oat`). On the bench forking the PermissionController process alone took 28.2 s (`Slow operation: 28178ms so far, now at startProcess: returned from zygote!`) and the request expired one second after the process started. The grant is repeated by every instance, because the runtime-permission fingerprint is only stored after a success | E-A10-BOOT7, E-A10-PERMCTRL-TIMEOUT |
+| init | Responsive through four zygote restart waves (threads in `SyS_epoll_wait`, `__skb_wait_for_more_packets` or `io_schedule` at every progress line) | E-A10-BOOT7 |
+| quiet-services, MCU | None of the six started; relay 33 bytes (two valid frames) from the firmware, 0 from the guest | E-A10-BOOT7 |
+| Display | Original boot animation on the scan-out at 1,200 and 2,400 s | E-A10-BOOT7 |
+
+**Reading.** The Watchdog adaptation does what it was authorised for: at 20 the Watchdog never reports. Behind it
+is a third fixed time limit of the original firmware, calibrated for the device: the 30 s request timeout of the
+PermissionController, after the Watchdog (60 s, scaled) and the vendor rescue ("10 minutes", about two hours on
+this bench). Each one costs a run of one to two and a half hours to find, and the run does not show what comes
+after it. Continuing needs a decision (W-47): another A10_EMU timing adaptation (this timeout is a single MOVZ in
+the boot image, like the Watchdog sites), less load (boot animation off), a faster host, or moving S9–S12 to the
+Android 16 bench, where `ro.hw_timeout_multiplier` exists.
+
 ### Condition 4 (dynamic part)
 
-Still open: it needs S8. In all six runs the parts that do not depend on the QF framework behaved as in STOCK
+Still open: it needs S8. In all seven runs the parts that do not depend on the QF framework behaved as in STOCK
 (keystore waiting for keymaster, the MCU relay delivering the firmware's spontaneous reports: 33 bytes, two valid
 frames, in every run), and the six services ran only when a class_restart started them, once each. Whether the QF
 services and the MCU link work with them disabled can only be checked once `com.qf.framework` starts (S9/S10),

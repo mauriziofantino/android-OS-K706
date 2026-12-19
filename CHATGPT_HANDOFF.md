@@ -4,7 +4,7 @@
 
 ## Checkpoint 3n · W-45, W-43, W-39 C e demo interattiva (19 dicembre 2026)
 
-Commit `713de77` (3n-a) e il commit di documentazione successivo (3n-b). **A10_EMU non è STOCK.** Nessuna operazione sull'autoradio fisica.
+Commit `713de77` (3n-a), `740b477` (3n-b) e il checkpoint 3n-c (settima corsa). **A10_EMU non è STOCK.** Nessuna operazione sull'autoradio fisica.
 
 **Decisioni dell'utente (19 dic):** W-43 (Watchdog scalato solo in A10_EMU, moltiplicatore configurabile da 5× in su solo se giustificato, mai disattivato), W-39 opzione C (buffer dei socket di init prima di `/init`, misurato e verificato; test di `class_restart` e raffica da ripetere; difetto non considerato risolto), W-45 (pause dell'host nel relè MCU); priorità a una demo sul PC dell'utente; limite indicativo 24–48 ore, poi analisi dei blocchi residui prima di investire altro tempo su Android 10.
 
@@ -14,11 +14,17 @@ Commit `713de77` (3n-a) e il commit di documentazione successivo (3n-b). **A10_E
 - Infrastruttura demo W-46 (SDL, `touch-bridge`, rotazione, migrazione di tutti i dispositivi, `Emulation/demo.py`, `Scripts/k706-demo.ps1`, `Documentation/DEMO.md`): qtest `test-demo` (`E-QEMU-DEMO`) e meccanismo su ospite reale, sessione pronta in 11–15 s (`E-DEMO-MECH`). Avvio senza cambiare la execution policy: `powershell -ExecutionPolicy Bypass -File .\Scripts\k706-demo.ps1 start`.
 - Sesta corsa (`E-A10-BOOT6`): init risponde a tutte le 29 sonde in 9 ondate di riavvio; il Watchdog a 327 s uccide ancora system_server mentre il thread principale avanza nella concessione dei permessi predefiniti; il 43 % delle vCPU va alla bootanimation resa in software; a 8.541 s il servizio vendor originale `system_rescue` riavvia (KI 61) e il riavvio si ferma perché il reset del PMIC via ADI non è modellato (KI 62).
 
-**In corso alla scrittura:** settima corsa (`Local/tmp/launch_a10emu_demo.py a10emu-demo-1 bin-next 20 18000`, avviata 22:08 ora locale): cinque adattamenti, Watchdog 20× (1.310.720 ms), 18.000 s. Console in tempo reale: `Local/k706-qemu/runs/a10emu-demo-1.console.log`; schermate ogni 1.200 s nella cartella temporanea della corsa (`Local/tmp/tmp*/screen-*.ppm`, ruotare di 90° in senso antiorario). Se `sys.boot_completed=1`, i comandi della console avviano `k706-touchd`, raccolgono `getevent`/`dumpsys input`/screencap e stampano il marcatore: `stock.py` salva allora lo snapshot demo in `Local/k706-qemu/demo/a10emu-demo-1/`. Limite noto: se la bootanimation è ancora attiva verso 8.500 s, `system_rescue` riavvia e l'ospite si ferma.
+**Settima corsa (`E-A10-BOOT7`, ricevuta `a10emu/k706-1797714514275189100/`):** Watchdog a 20× (1.310.720 ms) mai intervenuto; system_server crasha a 1.956 s e 2.924 s per il timeout fisso di 30 s della richiesta al PermissionController (`IllegalStateException: Error granting/upgrading runtime permissions`, crash voluto da Android 10; valore verificato staticamente: `getRemoteRequestMillis()` = `movz x0, #0x7530` nel `boot-framework.oat` originale, `E-A10-PERMCTRL-TIMEOUT`, KI 63). Ogni istanza ripete la concessione, quindi S8 non è raggiungibile con le autorizzazioni attuali. Corsa fermata a mano a ~3.040 s: niente stato salvato né snapshot demo. init stabile in quattro ondate di riavvio.
 
-**Decisione che potrà servire (W-47):** se la settima corsa non raggiunge S8, presentare all'utente: bootanimation spenta o `system_rescue` silenziato in A10_EMU (entrambi richiedono autorizzazione), moltiplicatore maggiore, host più veloce, oppure spostare S9–S12 sul banco Android 16.
-
-**Prossimi passi per "continua":** esito della settima corsa (ricevuta in `Local/S3.zip`, analisi con `Local/tmp/analyse_run6.py TOKEN`); se esiste lo snapshot demo: sessione headless (screenshot 1280×720, `demo.py tap`, `dumpsys input`), finestra SDL, tempo di avvio, sezione «Verifiche» di `Documentation/DEMO.md`; ripetere i test W-39 C (raffica e `class_restart`); baseline STOCK (`adaptations.py baseline --compare Local/k706-qemu/a10emu/baseline-after-3m.json`); regressione, clone pulito, commit e push.
+**Punto di ripresa (20 dicembre):**
+1. **Decisione dell'utente W-47** (limite di 24–48 ore raggiunto per S8 su Android 10). Opzioni misurate:
+   - A. scalare in A10_EMU anche il timeout di 30 s del PermissionController (una MOVZ nel `boot-framework.oat`, stesso schema e stesse verifiche di `watchdog-scale`; i limiti successivi non sono noti);
+   - B. bootanimation spenta in A10_EMU (libera fino al 43 % delle vCPU e ferma il contatore di `system_rescue`; da sola probabilmente non basta per 30 s);
+   - C. host più veloce (ARM64 con KVM e GICv3, es. server Ampere/Graviton; la Pi 4/5 ha GICv2, inadatta al kernel originale);
+   - D. fermare A10_EMU a S8 parziale e portare S9–S12 sul banco Android 16 (`ro.hw_timeout_multiplier` esiste da Android 12), usando Android 10 solo per analisi statiche e prove mirate dei servizi QF.
+2. Test W-39 C autorizzati e ancora da ripetere: `py -3.11 -B Local/tmp/launch_a10emu_w39c.py` (3.600 s, nessuno stato salvato), poi analisi di `k706-probe.txt`, `k706-init-threads.txt`, `k706-q6.txt` nella ricevuta; controllo negativo già disponibile (`E-A10-W41`).
+3. Se arriva un'autorizzazione che porta a S8: corsa con snapshot demo (`Local/tmp/launch_a10emu_demo.py NOME bin-next 20 18000`), poi verifica della sessione (`Emulation/demo.py start NOME --headless`, `screenshot`, `tap`, `console "dumpsys input"`), finestra SDL, tempo di avvio, sezione «Verifiche» di `Documentation/DEMO.md`.
+4. Strumenti di analisi non versionati in `Local/tmp/`: `peek_run7*.py` (lettura di `/data` da una copia dell'overlay durante una corsa), `analyse_run6.py TOKEN`, `find_rescue.py`, `restart_symbols.py`, `permission_timeout.py`.
 
 ## Checkpoint 3m · A10_EMU: correzioni dell'emulatore e corse 2–5 (19 dicembre 2026)
 

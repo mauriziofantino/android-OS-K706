@@ -13,7 +13,9 @@ Base `b847a20`. QEMU binaries: `fec3b87a…` (`bin`, patches 0000–0005, SDL) a
 |T-DEMO-SESSION|PARTIAL|Mechanism on a real guest early in boot: verified state, session usable in 11–15 s, SDL window (E-DEMO-MECH); no state at the QF launcher yet|
 |T-A10EMU-BOOT run 6|FAIL (emulator timing)|`a10emu/k706-1797705320366404100/`, watchdog-scale 5x and init-sockbuf: no init deadlock, but nine Watchdog kills while system_server progressed; 43 % of the vCPUs in the software-rendered boot animation; the original `system_rescue` service rebooted at 8,541 s and the guest halted (E-A10-BOOT6, E-A10-RESCUE, E-A10-RESTART-HALT)|
 |T-A10EMU-BASELINE|PASS|38 entries, 0 differences in the 34 STOCK and earlier entries of `baseline-after-3m.json`; the four new entries are A10_EMU states (E-A10-BASELINE3)|
+|T-A10EMU-BOOT run 7|FAIL (emulator timing)|`a10emu/k706-1797714514275189100/`, Watchdog 20x: no Watchdog report; system_server crashed twice on the fixed 30 s PermissionController request timeout (KNOWN_ISSUES 63); init responsive; stopped by hand at about 3,040 s (E-A10-BOOT7, E-A10-PERMCTRL-TIMEOUT)|
 |Regression|PASS|Lab 147 run, 0 failures, 1 skipped (the post-mortem reader skips while the seventh run writes its overlay); public 52/52; clean clone public 52/52 (E-S3-REG14)|
+|Regression 3n-c|PASS|Lab 149/149, 0 skipped; public 52/52; clean clone public 52/52; STOCK baseline 0 differences (E-S3-REG15, E-A10-BASELINE4)|
 
 ## Session 3m · 2026-12-19 UTC (W-40, W-41, W-42, W-44 and A10_EMU runs 2–5, not STOCK)
 

@@ -1,5 +1,16 @@
 # Change log
 
+## 0.3.13 · 2026-12-19 UTC · checkpoint 3n-c (seventh A10_EMU boot, PermissionController timeout)
+
+- Seventh A10_EMU warm boot (all five adaptations, Watchdog multiplier 20, E-A10-BOOT7): no Watchdog report at all;
+  system_server crashed at 1,956 s and 2,924 s on the fixed 30 s request timeout of the PermissionController
+  (`IllegalStateException: Error granting/upgrading runtime permissions`, a deliberate crash of Android 10);
+  init stayed responsive through four restart waves. Run stopped by hand at about 3,040 s (no saved state, no demo
+  snapshot). KNOWN_ISSUES 63; static proof of the 30 s value in `framework.jar` and `boot-framework.oat`
+  (E-A10-PERMCTRL-TIMEOUT). Continuing toward S8 needs the user's decision (W-47).
+- Tests: lab test of the original timeout and receipt test of the seventh run; lab 149/149, public 52/52; STOCK
+  baseline 0 differences (E-A10-BASELINE4).
+
 ## 0.3.12 · 2026-12-19 UTC · checkpoint 3n-b (sixth A10_EMU boot, vendor rescue, registers)
 
 - Sixth A10_EMU warm boot with `watchdog-scale` (5x) and `init-sockbuf` (E-A10-BOOT6): both adaptations verified in

@@ -2491,6 +2491,44 @@ class AdaptationLabTests(unittest.TestCase):
             self.assertIn(0x528000A1, before_call)                                       # mov w1, #0x5
             self.assertIn(0x72A00101, before_call)                                       # movk w1, #0x8, lsl #16
 
+    def test_original_permission_controller_request_timeout(self):
+        """KNOWN_ISSUES 63 (E-A10-PERMCTRL-TIMEOUT): PermissionControllerManager$RemoteService.
+        getRemoteRequestMillis() of the original framework returns 30,000 ms, both in framework.jar
+        (const-wide/16 v0, #0x7530; return-wide v0) and in the AOT code of the boot image (movz x0, #0x7530; ret).
+        A PermissionPolicyService request that outlasts it crashes system_server by design."""
+        from Emulation.graphics import ext4edit, swiftshader
+        sys.path.insert(0, str(DEV / 'Scripts'))
+        import dexinfo
+        import oatinfo
+        start, length = swiftshader.stored_member(LOCAL / 'Firmware.zip', 'raw/system.img')
+        system = ext4edit.Ext4(ext4edit.FileBlocks([(LOCAL / 'Firmware.zip', start, length)]))
+        try:
+            jar = system.read(system.inode(system.lookup('/system/framework/framework.jar')))
+            boot_oat = system.read(system.inode(system.lookup('/system/framework/arm64/boot-framework.oat')))
+        finally:
+            system.source.close()
+        self.assertEqual('7a04de392596a883046e9e725b57c08b37f146b317c1900856e8153256d11e60',
+                         hashlib.sha256(jar).hexdigest())
+        self.assertEqual('37d2b03494a675eaa0e9698c2d6fbd485741655f07538f14af73ce26e7c94faa',
+                         hashlib.sha256(boot_oat).hexdigest())
+        descriptor = 'Landroid/permission/PermissionControllerManager$RemoteService;'
+        dexes = dexinfo.from_bytes(jar, 'framework.jar')
+        bytecode = {}
+        for dex in dexes:
+            for entry in dex.classes():
+                if entry['name'] != descriptor:
+                    continue
+                for index, _, code_offset in dex.methods(entry['class_data']):
+                    insns, = struct.unpack_from('<I', dex.data, code_offset + 12)
+                    bytecode[dex.method(index).split('->', 1)[1]] = \
+                        dex.data[code_offset + 16:code_offset + 16 + 2 * insns].hex()
+        self.assertEqual('160030751000', bytecode['getRemoteRequestMillis()J'])     # 30000 ms
+        self.assertEqual('160010271000', bytecode['getTimeoutIdleBindMillis()J'])   # 10000 ms
+        aot = {item['method']: item for item in oatinfo.class_methods(boot_oat, dexes, descriptor)}
+        item = aot['getRemoteRequestMillis()J']
+        self.assertEqual(8, item['code_size'])
+        self.assertEqual((0xD28EA600, 0xD65F03C0), struct.unpack_from('<II', boot_oat, item['code_offset']))
+
 
 @unittest.skipUnless((LOCAL / 'S3.zip').is_file(), 'private lab receipts')
 class A10EmuReceiptTests(unittest.TestCase):
@@ -2767,6 +2805,42 @@ class A10EmuReceiptTests(unittest.TestCase):
         self.assertIn("init: qf.Received sys.powerctl='reboot,shell' from pid: 4951 (reboot)", console)
         self.assertTrue(run['userspace_reboot'])
         self.assertIsNone(run['mcu_link']['error'])
+
+    def test_seventh_run_permission_controller_timeout(self):
+        """E-A10-BOOT7 (W-43 at 20x): no Watchdog report at all; system_server crashed twice on the 30 s
+        PermissionController request timeout (KNOWN_ISSUES 63); init survived the restart waves; the run was
+        stopped by hand once the blocker repeated (no saved state, no demo snapshot)."""
+        runs = [run for run in self.runs if run['token'] == 'a10emu/k706-1797714514275189100/']
+        if not runs:
+            self.skipTest('no receipt of the seventh A10_EMU run')
+        run = runs[0]
+        self.assertEqual(['gralloc-linear', 'quiet-services', 'watchdog-scale', 'init-sockbuf', 'touch-bridge'],
+                         run['adaptations']['adaptations'])
+        self.assertEqual({'watchdog_multiplier': 20.0}, run['adaptations']['settings'])
+        setup = self.read(run, 'data/local/tmp/k706-touch-setup.txt')
+        self.assertIn('k706-sockbuf: early-init restored net.core.wmem_default 229376', setup)
+        self.assertIn('70f00000.serial: ttyS3 at MMIO 0x70f00000 (irq = 9', setup)
+        crashes = sorted(name for name in self.names
+                         if name.startswith(run['token'] + 'data/system/dropbox/system_server_crash@'))
+        self.assertEqual(2, len(crashes))
+        for name in crashes:
+            entry = self.archive.read(name).decode('utf-8', 'replace')
+            self.assertIn('java.lang.IllegalStateException: Error granting/upgrading runtime permissions', entry)
+            self.assertIn('PendingGrantOrUpgradeDefaultRuntimePermissionsRequest.onTimeout', entry)
+        self.assertFalse([name for name in self.names
+                          if name.startswith(run['token'] + 'data/system/dropbox/system_server_watchdog')])
+        logcat = self.read(run, 'data/local/tmp/k706-logcat.txt')
+        self.assertNotIn('WATCHDOG KILLING', logcat)
+        self.assertNotIn('Blocked in handler', logcat)
+        self.assertIn('Slow operation: 28178ms so far, now at startProcess: returned from zygote!', logcat)
+        self.assertIn('E PermissionPolicyService: Error granting/upgrading runtime permissions', logcat)
+        progress = self.read(run, 'data/local/tmp/k706-progress.txt').splitlines()
+        self.assertTrue(progress and all('SyS_epoll_wait' in line or 'io_schedule' in line
+                                         for line in progress[1:]))               # init never deadlocked
+        self.assertEqual(33, run['mcu_link']['mcu_to_guest_bytes'])
+        self.assertEqual(0, run['mcu_link']['guest_to_mcu_bytes'])
+        self.assertIsNone(run.get('saved_state'))                                     # stopped by hand
+        self.assertIsNone(run.get('demo_snapshot'))
 
 
 @unittest.skipUnless((LOCAL / 'k706-qemu' / 'receipts').is_dir(), 'custom QEMU build receipts')
