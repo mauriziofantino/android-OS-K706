@@ -42,12 +42,12 @@ tree (~30 min on the lab PC); a source change rebuilds one file and relinks (~30
 
 | Item | What it is | Fidelity |
 |---|---|---|
-| `src/hw/arm/k706.c` | `k706` machine: UMS512 addresses for GICv3, SPRD UARTs, SDHC r11p1, AON counters, PMU APB, MM AHB and AP AHB global registers, AON PWM, DPU and DSI and DRAM; secure ROM/RAM, log UART and power GPIO for the authored EL3 monitor (PL061 pins pulled down, pin 0 power-off, pin 1 reset) | Only modelled devices are mapped; every other address faults. Power and reset reach QEMU only when the EL3 firmware drives a pin high (PSCI SYSTEM_OFF / SYSTEM_RESET); the original platform does this through the PMIC |
-| `src/hw/char/sprd_uart.c` | SPRD UART after the original 4.14 `sprd_serial` driver | Behavioural FIFO, IRQ and baud model; 1–4 byte accesses; LSR `TX_OVER` always set (TX drains at once); no bit timing |
+| `src/hw/arm/k706.c` | `k706` machine: UMS512 addresses for GICv3, SPRD UARTs, SDHC r11p1, AON counters, PMU APB, MM AHB and AP AHB global registers, AON PWM, DPU and DSI and DRAM; secure ROM/RAM, log UART and power GPIO for the authored EL3 monitor (PL061 pins pulled down, pin 0 power-off, pin 1 reset); with `-machine k706,touch-bridge=on` a **testbench** input UART at `0x70f00000`, GIC SPI 9 (both unused by the original device tree) | Only modelled devices are mapped; every other address faults. Power and reset reach QEMU only when the EL3 firmware drives a pin high (PSCI SYSTEM_OFF / SYSTEM_RESET); the original platform does this through the PMIC. The input UART exists only for the interactive demo (K706 NEXT W-46); the K706 reads its touchscreen through an I2C controller that has no model |
+| `src/hw/char/sprd_uart.c` | SPRD UART after the original 4.14 `sprd_serial` driver; property `input-bridge` (default off) turns the pointer and keyboard of the QEMU window into 8-byte packets on its receive side, for the guest daemon `Emulation/guest/k706_touchd.c` | Behavioural FIFO, IRQ and baud model; 1–4 byte accesses; LSR `TX_OVER` always set (TX drains at once); no bit timing. Input bridge: absolute console coordinates 0–32767, a packet per button change and per movement while the left button is held, right button = KEY_BACK, keys as Linux codes; packets wait in a 1 KiB buffer while the FIFO is full (movement dropped first, buttons kept); its state is a migration subsection |
 | `src/hw/timer/sprd_systimer.c` | AON `syst` (1 kHz, 32-bit) and `sysfrt` (32768 Hz, 64-bit) counters read by `sprd_systimer_init` | Only the offsets the original kernel reads; QEMU virtual clock |
-| `src/hw/display/sprd_dpu.c` | UNISOC DPU r4p0 at `0x20300000` (8 KiB window: DPU, DPU MMU at +0x800, GSP r8p0 at +0x1000), GIC SPI 27 (GSP 26) | RUN/STOP/REG_UPDATE, interrupt registers, frame timer from the programmed timing and the `dpi-clock-hz` property (76.8 MHz, the original panel's pixel clock), scan-out through the MMU page table to a graphic console; 8-byte accesses (merged STP stores of the original driver) split into two 32-bit register accesses; `boot-running` property: leave reset running, as the original U-Boot hands the display over (set by `stock.py --display dpu`); GSP, write-back, version and LUT read-back logged and never answered |
+| `src/hw/display/sprd_dpu.c` | UNISOC DPU r4p0 at `0x20300000` (8 KiB window: DPU, DPU MMU at +0x800, GSP r8p0 at +0x1000), GIC SPI 27 (GSP 26) | RUN/STOP/REG_UPDATE, interrupt registers, frame timer from the programmed timing and the `dpi-clock-hz` property (76.8 MHz, the original panel's pixel clock), scan-out through the MMU page table to a graphic console; 8-byte accesses (merged STP stores of the original driver) split into two 32-bit register accesses; `boot-running` property: leave reset running, as the original U-Boot hands the display over (set by `stock.py --display dpu`); GSP, write-back, version and LUT read-back logged and never answered. Viewing aids without effect on the guest (default off): `console-rotation` (0/90/180/270, counter-clockwise; 90 shows the 720x1280 panel as the 1280x720 landscape picture of `persist.sys.qf.sf.hwrotation=90`) and `lazy-redraw` (recompose only after a latched register update, at least every 15 refreshes) |
 | `src/hw/display/sprd_dsi.c` | MIPI DSI host r3p1 and D-PHY window at `0x20400000`, GIC SPI 30/31 | Storage and first-access logging only (8-byte accesses split as for the DPU); interrupts never raised (the original kernel does not program DSI on the first enable) |
-| `src/hw/misc/sprd_glb.c` | UNISOC global register block (`sprd-glb`): PMU APB `0x327e0000` with the MM power-domain rule, MM AHB `0x62200000` | 32-bit storage with SET (+0x1000) and CLR (+0x2000) aliases; a power-domain state field follows its force-shutdown bit; first access to any other register is logged (`LOG_UNIMP`, `mmio.log`) |
+| `src/hw/misc/sprd_glb.c` | UNISOC global register block (`sprd-glb`): PMU APB `0x327e0000` with the MM power-domain rule, MM AHB `0x62200000` | 32-bit storage with SET (+0x1000) and CLR (+0x2000) aliases; a power-domain state field follows its force-shutdown bit; first access to any other register is logged (`LOG_UNIMP`, `mmio.log`); the register file is migrated |
 | `tools/k706-windres.py` | Build helper for `windres` below paths with spaces | Build only |
 | `patches/0000-…` | configure: venv interpreter and meson in 8.3 mixed form | Build only |
 | `patches/0001-…` | Kconfig and meson integration (machine, UART, AON counters; `sprd_glb.c`, `sprd_dpu.c` and `sprd_dsi.c` built under `CONFIG_K706` without a new symbol) | Build only |
@@ -55,6 +55,15 @@ tree (~30 min on the lab PC); a source change rebuilds one file and relinks (~30
 | `patches/0003-…` | meson `qemu-bundle`: hard link/copy fallback without symlink privilege | Build only |
 | `patches/0004-…` | `hw/sd/sd.c`: a block-addressed eMMC erases (CMD35/36/38, also sent for trim and discard) with `blk_pwrite_zeroes(BDRV_REQ_MAY_UNMAP)` instead of writing 0xff into every block (K706 NEXT W-40, known issue 54) | Erased blocks read 0, as EXT_CSD `ERASED_MEM_CONT` of the model and of the original K706 part declare; a qcow2 image records zero clusters, no data. SD and byte-addressed cards unchanged |
 | `patches/0005-…` | `hw/sd/sd.c`: READ_MULTIPLE_BLOCK reads the blocks the transfer will still deliver (CMD23 count, or 64 KiB open-ended, at most 1 MiB) with one host request into a read-ahead window, instead of one `blk_pread` per 512-byte block (K706 NEXT W-44) | Host side only: the window is emptied by every command and by reset, ends at the end of the accessed partition, and every block it does not cover is read as before; data and status seen by the guest are identical to the unpatched card (qtest comparison). RPMB, single-block reads and all writes unchanged |
+| `patches/0006-…` | `hw/sd/sdhci.c`: the SDHC r11p1 vendor window and 32-bit block count are migrated together with QEMU's standard SDHCI state (K706 NEXT W-46) | Saved testbench states resume with the controller as the kernel left it; nothing else changes |
+
+Every device of the `k706` machine has migration state, so a running guest can be saved and resumed
+(`stock.py --demo-snapshot`, `Emulation/demo.py`). QEMU 11.1's `file:` migration URI fails on a Windows host
+("Failed to set FD nonblocking", known issue 60); the stream travels over a loopback socket into a file and back
+(`Emulation/vmstate_file.py`). The build includes the SDL display (`mingw-w64-ucrt-x86_64-SDL2`, which in MSYS2
+is `sdl2-compat` and loads `SDL3.dll` at run time; `k706qemu.py build` stages both). `k706qemu.py build --stage
+bin-next` (and `test --stage bin-next`) stage into another folder while a run is using `bin`; `stock.py
+--qemu-stage bin-next` runs that build.
 
 The eMMC itself is QEMU's `emmc` model (CID "QEMU!!", EXT_CSD HS 26/52, no HS200, no RPMB) fed with the
 verified working-copy image from `Emulation/emmc.py` and, by default, the synthetic userdata layer from
@@ -84,6 +93,13 @@ verified working-copy image from `Emulation/emmc.py` and, by default, the synthe
   exits; pin 1 gives `guest-reset` (`SHUTDOWN` with `-no-reboot`, `RESET` otherwise). Before the known-issue-56
   fix the PL061 kept QEMU's default pull-ups: the power-off line was high from reset (QEMU exited at once
   without `-no-shutdown`) and later firmware requests made no edge and were lost.
+* **Demo devices (qtest, QMP; also `k706qemu.py test-demo`):** touch bridge - hover sends nothing, press, move
+  and release give checked packets with the QMP coordinates, the right button is KEY_BACK, a key arrives as
+  its Linux code, a flood of 300 movements without a reader keeps the press and the release; console rotation -
+  a solid 10x20 layer at panel (0,0) appears at the bottom left of a 1280x720 console; migration - registers of
+  the global blocks (with the power-domain rule), UART1, the SDHC standard and vendor windows and the DPU, and
+  two queued bridge packets, programmed in one QEMU, read back the same in a second one started with
+  `-incoming` after the stream went through a file.
 
 Receipts are written to `Local/k706-qemu/receipts/<time>-test.json` (and `-test-power.json`, `-test-emmc-read.json`).
 

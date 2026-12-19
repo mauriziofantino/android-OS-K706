@@ -87,9 +87,16 @@ struct SPRDDPUState {
     uint32_t regs[SPRD_DPU_MMIO_SIZE / 4];
     uint32_t dpi_clock_hz;      /* property: pixel clock the kernel programs */
     bool boot_running;          /* property: leave reset as the boot loader hands over */
+    uint32_t console_rotation;  /* property: degrees the scan-out turns counter-clockwise on the console */
+    bool lazy_redraw;           /* property: recompose the console only after a register update */
     bool running;
     uint64_t frames;            /* frame periods completed while running */
     uint64_t updates;           /* register updates latched */
+    uint32_t *panel_fb;         /* composition buffer of a rotated console */
+    size_t panel_fb_pixels;
+    uint64_t drawn_updates;     /* 'updates' at the last composition (lazy redraw) */
+    unsigned lazy_skips;
+    bool force_redraw;
     unsigned long *reported;    /* registers whose first access was logged */
     bool warned[8];             /* one-time scan-out warnings */
 };

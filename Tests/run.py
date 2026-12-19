@@ -4,12 +4,14 @@ import hashlib
 import http.client
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import threading
 import time
 import unittest
 import zipfile
+import zlib
 
 DEV = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(DEV))
@@ -1369,6 +1371,111 @@ class McuLinkTests(unittest.TestCase):
                                                  summary['unsupported_accesses']))
 
 
+    @staticmethod
+    def stalled_clock(machine, stall_on_call):
+        """Simulated host suspension: on the given Unicorn slice the wall clock jumps 120 s, the thread CPU time
+        does not (as when Windows suspends the bench process). Returns the patcher of the module clock."""
+        from unittest import mock
+        from MCU import runtime
+        real_monotonic, offset, calls = time.monotonic, [0.0], [0]
+        real_start = machine.uc.emu_start
+
+        def emu_start(*args, **kwargs):
+            result = real_start(*args, **kwargs)
+            calls[0] += 1
+            if calls[0] == stall_on_call:
+                offset[0] += 120.0
+            return result
+
+        machine.uc.emu_start = emu_start
+        return mock.patch.object(runtime.time, 'monotonic', lambda: real_monotonic() + offset[0])
+
+    def drive_firmware(self, stall_on_call=None, slices=24, inject_at=4):
+        """Original firmware after its boot: a wake frame injected at a fixed instruction count, fixed slices;
+        returns the UART transmissions with their instruction counts, the end states and the final state."""
+        from MCU import runtime
+        machine = runtime.Machine(runtime.FIXTURE, 31)
+        machine.advance(3600000)
+        self.assertEqual('budget', machine.end)
+        uart, log, ends = machine.uarts[0], [], []
+        cursor = len(uart.tx)
+        patcher = self.stalled_clock(machine, stall_on_call) if stall_on_call else None
+        if patcher:
+            patcher.start()
+        try:
+            for index in range(slices):
+                if index == inject_at:
+                    uart.inject(bytearray(command('wake').encode()), machine.instructions)
+                machine.advance(60000)
+                ends.append(machine.end)
+                if len(uart.tx) > cursor:
+                    log.append((machine.instructions, bytes(uart.tx[cursor:]).hex()))
+                    cursor = len(uart.tx)
+        finally:
+            if patcher:
+                patcher.stop()
+        registers = [machine.uc.reg_read(getattr(runtime.arm, 'UC_ARM_REG_' + name))
+                     for name in ('R0', 'R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7', 'R12', 'SP', 'LR', 'PC', 'XPSR')]
+        sram = hashlib.sha256(bytes(machine.uc.mem_read(runtime.SRAM, 8192))).hexdigest()
+        return {'log': log, 'ends': ends, 'instructions': machine.instructions, 'registers': registers,
+                'sram': sram, 'stalls': list(getattr(machine, 'host_stalls', []))}
+
+    def test_host_stall_pauses_firmware_without_loss(self):
+        """W-45, KI 59: a suspended host only pauses the original firmware: the same bytes at the same instruction
+        counts, in the same order, and the same final CPU and SRAM state as without the stall."""
+        reference = self.drive_firmware()
+        stalled = self.drive_firmware(stall_on_call=60)
+        self.assertEqual(['budget'] * len(reference['ends']), stalled['ends'])
+        self.assertTrue(reference['log'])                                             # the firmware answered
+        self.assertEqual(reference['log'], stalled['log'])
+        self.assertEqual((reference['instructions'], reference['registers'], reference['sram']),
+                         (stalled['instructions'], stalled['registers'], stalled['sram']))
+        # the simulated 120 s stall is recorded; a busy host can add real stalls of its own (> 5 s), which
+        # change nothing in the firmware's output either
+        simulated = [stall for stall in stalled['stalls'] if stall['stall_s'] >= 100]
+        self.assertEqual(1, len(simulated))
+        self.assertTrue(all(stall['stall_s'] < 100 for stall in reference['stalls']))
+
+    def test_relay_survives_host_stall(self):
+        """W-45: the raw relay keeps the link after a host stall; the wake frame is still acknowledged."""
+        import socket
+        from Emulation.mcu_link import McuRelay
+        relay = McuRelay()
+        clock = time.monotonic                                   # the test's own deadlines use the real clock
+        patcher = self.stalled_clock(relay.vm, 5)
+        patcher.start()
+        try:
+            relay.start()
+            host, port = relay.endpoint.split(':')[1:]
+            received, wake = bytearray(), command('wake')
+            ack = bytes([0x02]) + wake.body[1:]
+
+            def frames():
+                return [f.body for f in Decoder('rx').push(bytes(received))]
+
+            def pump(client, until, condition):
+                while clock() < until and not condition():
+                    try:
+                        chunk = client.recv(4096)
+                    except socket.timeout:
+                        continue
+                    if not chunk:
+                        break
+                    received.extend(chunk)
+
+            with socket.create_connection((host, int(port)), timeout=30) as client:
+                client.settimeout(0.5)
+                pump(client, clock() + 30, lambda: any(b[:2] == b'\x01\xb1' for b in frames()))
+                client.sendall(wake.encode())
+                pump(client, clock() + 60, lambda: ack in frames())
+            summary = relay.stop()
+        finally:
+            patcher.stop()
+        self.assertIn(ack, frames())
+        self.assertEqual((None, 'budget'), (summary['error'], summary['firmware_end']))
+        self.assertGreaterEqual(summary['host_stalls'], 1)
+
+
 def k706_qemu_running():
     """True while a custom k706 QEMU process exists (its run overlay is then live and must not be read)."""
     import subprocess
@@ -1934,14 +2041,19 @@ class AdaptationToolTests(unittest.TestCase):
 
     def test_adaptation_selection_and_configuration(self):
         from Emulation import adaptations, emmc
-        self.assertEqual(('gralloc-linear', 'quiet-services'), adaptations.parse('all'))
+        self.assertEqual(('gralloc-linear', 'quiet-services', 'watchdog-scale', 'init-sockbuf', 'touch-bridge'),
+                         adaptations.parse('all'))
         self.assertEqual(('gralloc-linear', 'quiet-services'), adaptations.parse('quiet-services, gralloc-linear'))
         self.assertEqual((), adaptations.parse(''))
         with self.assertRaisesRegex(RuntimeError, 'unknown adaptation'):
             adaptations.parse('gralloc-linear,afbc-off')
-        self.assertEqual({'W-37', 'W-39'}, {item['task'] for item in adaptations.ADAPTATIONS.values()})
+        self.assertEqual({'W-37', 'W-39', 'W-43', 'W-46'}, {item['task'] for item in adaptations.ADAPTATIONS.values()})
         self.assertEqual(6, len(adaptations.QUIET_SERVICES))
         self.assertEqual('A10_EMU', adaptations.CONFIGURATION)
+        self.assertEqual({}, adaptations.settings_for(('gralloc-linear', 'quiet-services'), {'watchdog_multiplier': 7}))
+        self.assertEqual({'watchdog_multiplier': 5.0}, adaptations.settings_for(('watchdog-scale',), {}))
+        self.assertEqual({'watchdog_multiplier': 7.0},
+                         adaptations.settings_for(('watchdog-scale',), {'watchdog_multiplier': 7}))
         with tempfile.TemporaryDirectory() as folder:
             folder = Path(folder)
             stock_chain = [(str(folder / 'k706-state-x.qcow2'), 'qcow2'), (str(folder / 'stock-base.qcow2'), 'qcow2')]
@@ -1953,6 +2065,153 @@ class AdaptationToolTests(unittest.TestCase):
             self.assertEqual('A10_EMU', emmc.configuration_of([(str(layer), 'qcow2')] + stock_chain))
             unstamped = [(str(folder / 'a10emu-lost.qcow2'), 'qcow2')]
             self.assertEqual(['unknown'], emmc.infer_adaptations(unstamped))     # never classified as STOCK
+
+    def test_watchdog_timeout_encoding(self):
+        """W-43: the scaled timeout is the smallest value >= 60 s x multiplier that one A64 MOVZ can load."""
+        from Emulation import adaptations
+        self.assertEqual((1, 5, 327680), adaptations.watchdog_timeout(5))          # 5.46 x 60 s
+        self.assertEqual((0, 60000, 60000), adaptations.watchdog_timeout(1))
+        self.assertEqual((0, 65400, 65400), adaptations.watchdog_timeout(1.09))
+        self.assertEqual((1, 2, 131072), adaptations.watchdog_timeout(2))
+        self.assertEqual((1, 10, 655360), adaptations.watchdog_timeout(10))
+        for bad in (0.5, 61):
+            with self.assertRaisesRegex(RuntimeError, 'outside'):
+                adaptations.watchdog_timeout(bad)
+        self.assertEqual(0xD2A000B5, adaptations.movz_with(0xD29D4C15, 1, 5))          # movz x21, #5, lsl #16
+        self.assertEqual(0xD2A000A3, adaptations.movz_with(0xD29D4C03, 1, 5))          # movz x3, #5, lsl #16
+        self.assertEqual((1, 1, 5, 21), adaptations.movz_fields(0xD2A000B5))
+        self.assertTrue(adaptations.movz_text(0xD29D4C15).startswith('movz x21, #0xea60'))
+        with self.assertRaisesRegex(RuntimeError, 'not a MOVZ'):
+            adaptations.movz_fields(0xF9001435)
+        code = struct.pack('<I', 0xD29D4C15) + struct.pack('<I', 0xF9001435) * 7 + struct.pack('<I', 0xF9001436)
+        self.assertEqual(7, adaptations.wait_max_stores(code, 0, len(code), 21))       # str x21, [x1, #40]
+        sys.path.insert(0, str(DEV / 'Scripts'))
+        import oatinfo
+        words = [0xD29D4C15, 0x529D4C02, 0xD2A000B5, 0xD28EA600, 0x52800000]
+        sites = oatinfo.movz_sites(b''.join(struct.pack('<I', w) for w in words), 0, 20, 0xEA60)
+        self.assertEqual([(0, 0xD29D4C15), (4, 0x529D4C02)], sites)                    # 64- and 32-bit, lsl 0
+
+    def test_sockbuf_and_touch_vendor_files(self):
+        """W-39 C / W-46: the vendor rc files and the newc entries appended to the ramdisk."""
+        from Emulation import adaptations
+        rc = adaptations.SOCKBUF_RC
+        self.assertIn('\non early-init\n    write /proc/sys/net/core/wmem_default 229376\n', rc)
+        self.assertEqual(229376, adaptations.SOCKBUF_KERNEL_DEFAULT)                     # measured, E-A10-SOCKBUF
+        self.assertEqual('rdinit=/k706-sockbuf', adaptations.SOCKBUF_BOOTARG)
+        touch = adaptations.TOUCH_RC
+        self.assertIn('service vendor.k706-touchd /vendor/bin/k706-touchd /dev/ttyS3 1280 720 0\n', touch)
+        for line in ('    user root\n', '    seclabel u:r:shell:s0\n', '    disabled\n',
+                     'on property:sys.boot_completed=1\n    start vendor.k706-touchd\n'):
+            self.assertIn(line, touch)
+        self.assertTrue(rc.isascii() and touch.isascii())
+        entry = adaptations.newc('k706-sockbuf', b'\x7fELF' + bytes(5), 0o100755, 1)
+        self.assertEqual(b'070701', entry[:6])
+        fields = [int(entry[6 + 8 * i:14 + 8 * i], 16) for i in range(13)]
+        self.assertEqual([1, 0o100755, 0, 0, 1, 0, 9, 0, 0, 0, 0, 13, 0], fields)
+        self.assertEqual(b'k706-sockbuf\0', entry[110:123])
+        self.assertEqual(0, len(entry) % 4)
+        self.assertEqual(b'\x7fELF' + bytes(5), entry[124:133])                         # header + name padded to 4
+        trailer = adaptations.newc('TRAILER!!!', b'', 0, 0)
+        self.assertEqual(b'TRAILER!!!\0', trailer[110:121])
+
+    def test_touch_bridge_protocol_matches_on_both_sides(self):
+        """W-46: the QEMU input bridge and the guest daemon agree on the 8-byte packet format."""
+        uart = (DEV / 'Emulation/QEMU/src/hw/char/sprd_uart.c').read_text(encoding='utf-8')
+        header = (DEV / 'Emulation/QEMU/src/include/hw/char/sprd_uart.h').read_text(encoding='utf-8')
+        daemon = (DEV / 'Emulation/guest/k706_touchd.c').read_text(encoding='utf-8')
+        machine = (DEV / 'Emulation/QEMU/src/hw/arm/k706.c').read_text(encoding='utf-8')
+        for fragment in ('#define BRIDGE_SYNC     0xa5', '#define BRIDGE_POINTER  1', '#define BRIDGE_KEY      2',
+                         '#define BRIDGE_KEY_BACK 158', 'DEFINE_PROP_BOOL("input-bridge"'):
+            self.assertIn(fragment, uart)
+        self.assertIn('#define SPRD_UART_BRIDGE_PACKET 8', header)
+        for fragment in ('byte != 0xa5', 'if (have == 8)', 'p[1] == 1', 'p[1] == 2', '#define KEY_BACK 158',
+                         'INPUT_PROP_DIRECT', '"/dev/ttyS3"'):
+            self.assertIn(fragment, daemon)
+        self.assertIn('#define K706_UART_BRIDGE        0x70f00000', machine)
+        self.assertIn('#define K706_SPI_UART_BRIDGE    9', machine)
+        from Emulation import stock
+        self.assertEqual('/soc/ap-apb/serial@70f00000', stock.K706_TOUCH_UART)
+        sockbuf = (DEV / 'Emulation/guest/k706_sockbuf.c').read_text(encoding='utf-8')
+        from Emulation import adaptations
+        self.assertIn(f'#define K706_WMEM {adaptations.SOCKBUF_WMEM}', sockbuf)
+        self.assertEqual('K706-DEMO-READY-42', stock.DEMO_MARKER)
+        self.assertEqual('console=ttyS1 init=/init loglevel=8 rdinit=/k706-sockbuf',
+                         stock.k706_bootargs('console=ttyS1 init=/init foo=bar', ('rdinit=/k706-sockbuf',)))
+
+    def test_qemu_demo_patches_contract(self):
+        """W-46: patch 0006 migrates the SDHC r11p1 vendor state; the k706 devices all have migration state."""
+        patch = (DEV / 'Emulation/QEMU/patches/0006-hw-sd-sdhci-r11p1-migration-state.patch').read_text(
+            encoding='utf-8')
+        added = [line[1:] for line in patch.splitlines() if line.startswith('+') and not line.startswith('+++')]
+        self.assertFalse([line for line in patch.splitlines() if line.startswith('-') and not line.startswith('---')])
+        self.assertIn('        VMSTATE_STRUCT(parent_obj, SPRDSDHCState, 1, sdhci_vmstate, SDHCIState),', added)
+        self.assertIn('    dc->vmsd = &sprd_sdhc_vmstate;', added)
+        for name in ('sprd_uart.c', 'sprd_dpu.c', 'sprd_dsi.c', 'sprd_glb.c', 'sprd_systimer.c'):
+            source = next((DEV / 'Emulation/QEMU/src').rglob(name)).read_text(encoding='utf-8')
+            self.assertIn('dc->vmsd = &vmstate_', source, name)
+        dpu = (DEV / 'Emulation/QEMU/src/hw/display/sprd_dpu.c').read_text(encoding='utf-8')
+        self.assertIn('DEFINE_PROP_UINT32("console-rotation", SPRDDPUState, console_rotation, 0)', dpu)
+        self.assertIn('DEFINE_PROP_BOOL("lazy-redraw", SPRDDPUState, lazy_redraw, false)', dpu)
+
+    def test_vmstate_file_round_trip(self):
+        """Migration streams travel over loopback TCP into a file and back unchanged (known issue 60)."""
+        import socket
+        from Emulation import vmstate_file
+        payload = os.urandom(3 << 20)
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / 'ram.vmstate'
+            saver = vmstate_file.Saver(target, timeout=30)
+            saver.start()
+            port = int(saver.uri.rsplit(':', 1)[1])
+            sender = socket.create_connection(('127.0.0.1', port))        # like QEMU: data, then stays open
+            sender.sendall(payload)
+            time.sleep(0.3)
+            result = saver.finish(timeout=30)
+            sender.close()
+            self.assertIsNone(result['error'])
+            self.assertEqual(len(payload), result['bytes'])
+            self.assertEqual(hashlib.sha256(payload).hexdigest(), result['sha256'])
+            self.assertEqual(payload, target.read_bytes())
+            server = socket.socket()
+            server.bind(('127.0.0.1', 0))
+            server.listen(1)
+            received = bytearray()
+
+            def accept():
+                link, _ = server.accept()
+                with link:
+                    while True:
+                        chunk = link.recv(1 << 20)
+                        if not chunk:
+                            break
+                        received.extend(chunk)
+
+            import threading
+            worker = threading.Thread(target=accept)
+            worker.start()
+            report = vmstate_file.load(target, server.getsockname()[1], expected_sha256=result['sha256'])
+            worker.join(timeout=30)
+            server.close()
+            self.assertEqual(payload, bytes(received))
+            self.assertEqual(result['sha256'], report['sha256'])
+            with self.assertRaisesRegex(RuntimeError, 'changed since it was saved'):
+                vmstate_file.load(target, 1, expected_sha256='0' * 64)                 # refused before connecting
+
+    def test_demo_helpers(self):
+        from Emulation import demo
+        self.assertTrue(demo.alive(os.getpid()))
+        self.assertFalse(demo.alive(0))
+        self.assertNotIn(',', demo.WINDOW_TITLE)                                          # QEMU option syntax
+        rgb = bytes((index * 7) % 256 for index in range(32 * 24 * 3))                     # 32 x 24 pixels
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'shot.png'
+            demo.write_png(path, 32, 24, rgb)
+            data = path.read_bytes()
+        self.assertEqual(b'\x89PNG\r\n\x1a\n', data[:8])
+        self.assertEqual((32, 24, 8, 2), struct.unpack('>IIBB', data[16:26]))
+        length = struct.unpack('>I', data[33:37])[0]
+        rows = zlib.decompress(data[41:41 + length])
+        self.assertEqual(rgb, b''.join(rows[y * 97 + 1:(y + 1) * 97] for y in range(24)))
 
     def test_runner_refuses_adaptations_outside_swiftshader(self):
         from Emulation.stock import StockRun
@@ -2108,6 +2367,129 @@ class AdaptationLabTests(unittest.TestCase):
                                  ('vendor.rpmbproxy', 'on property:vendor.sprd.storageproxyd.enabled=1'),
                                  ('vendor.tsupplicant', 'on property:vendor.sprd.tsupplicant.enabled=1')]),
                          sorted(starts))
+
+    def test_watchdog_scale_patches_two_aot_sites(self):
+        """W-43: exactly the two MOVZ #60000 of Watchdog.<init>() and addThread(Handler) change (6 bytes)."""
+        from Emulation import adaptations
+        runs, record, _, before, after = adaptations.plan(('watchdog-scale',), {'watchdog_multiplier': 5})
+        self.assertEqual(['/system/framework/oat/arm64/services.odex'], record['changed_paths'])
+        self.assertEqual([], record['created_paths'])
+        self.assertEqual(before, after)                                               # vendor untouched
+        item = record['changes']['watchdog-scale'][0]
+        self.assertEqual('8866690209c93cec62e064ed088f5ebe7be7a58039feb8e4561fcb1a8f6d4300', item['sha256_before'])
+        self.assertEqual('1f057e8329328aa15d64da18d8eea957443a00cec84cb0824180df3c4f8722c0', item['sha256_after'])
+        self.assertEqual({'version': '170', 'stored_checksum': item['oat']['stored_checksum'],
+                          'compiler_filter': 'speed'}, item['oat'])
+        self.assertEqual([60000, 327680], item['timeout_ms'])
+        self.assertEqual([30000, 163840], item['waited_half_ms'])
+        self.assertEqual(5, item['check_interval_sites_in_run'])                       # CHECK_INTERVAL untouched
+        self.assertEqual(6, item['bytes_changed'])
+        self.assertEqual([('com.android.server.Watchdog.<init>()V', 0x156E580, '0xd29d4c15', '0xd2a000b5'),
+                          ('com.android.server.Watchdog.addThread(Landroid/os/Handler;)V', 0x156F0E4, '0xd29d4c03',
+                           '0xd2a000a3')],
+                         [(s['method'], s['file_offset'], s['word_before'], s['word_after']) for s in item['sites']])
+        self.assertEqual([209596, 209597], record['system']['blocks_written'])
+        self.assertTrue(record['system']['check_before']['ok'] and record['system']['check_after']['ok'])
+        self.assertEqual([8192], [len(data) for _, data in runs])
+
+    def test_sockbuf_and_touch_files_are_new_vendor_files(self):
+        """W-39 C, W-46: two new files each, with the owner, mode and label of their vendor templates."""
+        from Emulation import adaptations
+        from Emulation.guest import build as guest
+        try:
+            guest.find_llvm()
+        except guest.BuildError as exc:
+            self.skipTest(str(exc))
+        runs, record, _, before, after = adaptations.plan(('init-sockbuf', 'touch-bridge'))
+        created = ['/vendor/bin/k706-sockbuf', '/vendor/bin/k706-touchd', '/vendor/etc/init/k706-a10emu-sockbuf.rc',
+                   '/vendor/etc/init/k706-a10emu-touch.rc']
+        self.assertEqual(created, record['created_paths'])
+        self.assertFalse(set(before) - set(after))                                      # nothing removed
+        for path in created:
+            mode, uid, gid, _, digest, label = after[path[len('/vendor'):]]
+            binary = '/bin/' in path
+            self.assertEqual(('0o100755', 0, 2000, 'u:object_r:vendor_file:s0') if binary else
+                             ('0o100644', 0, 0, 'u:object_r:vendor_configs_file:s0'), (mode, uid, gid, label))
+        changed_existing = [path for path in record['changed_paths'] if path not in created]
+        self.assertTrue(all(path in ('/vendor/bin', '/vendor/etc/init') for path in changed_existing),
+                        changed_existing)                                              # only their directories
+
+    def test_ramdisk_with_sockbuf_unpacks_like_the_kernel(self):
+        """W-39 C: the original gzip cpio stays first and byte-identical; the shim arrives in a second archive."""
+        import gzip
+        from Emulation import adaptations, stock
+        from Emulation.guest import build as guest
+        try:
+            binary, _ = guest.program(adaptations.SOCKBUF_PROGRAM)
+        except guest.BuildError as exc:
+            self.skipTest(str(exc))
+        _, ramdisk = stock.load_stock()
+        extended, record = adaptations.ramdisk_with_sockbuf(ramdisk)
+        self.assertEqual(ramdisk, extended[:len(ramdisk)])
+        stream = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        first = stream.decompress(extended)
+        self.assertIn(b'TRAILER!!!', first[-1024:])
+        second = gzip.decompress(stream.unused_data.lstrip(b'\0'))
+        self.assertEqual(adaptations.newc('k706-sockbuf', binary, 0o100755, 1), second[:len(second) - 124])
+        self.assertEqual(len(extended), record['bytes'])
+        dtb, edits = stock.derive_k706_dtb(stock.load_runtime_dtb(), 2 << 30, 4, len(extended),
+                                           extra_args=(adaptations.SOCKBUF_BOOTARG,), touch_bridge=True)
+        tree = fdt.Tree.parse(dtb)
+        self.assertTrue(tree.find('/chosen').text('bootargs').endswith(' loglevel=8 rdinit=/k706-sockbuf'))
+        end = struct.unpack('>Q', tree.find('/chosen').get('linux,initrd-end'))[0]
+        self.assertEqual(stock.K706_INITRD + len(extended), end)
+        bridge = tree.find(stock.K706_TOUCH_UART)
+        self.assertEqual([0, 0x70F00000, 0, 0x100], bridge.cells('reg'))
+        self.assertEqual([0, 9, 4], bridge.cells('interrupts'))
+        self.assertEqual('okay', bridge.text('status'))
+        self.assertEqual(stock.K706_TOUCH_UART, tree.find('/aliases').text('serial3'))
+        plain = fdt.Tree.parse(stock.derive_k706_dtb(stock.load_runtime_dtb(), 2 << 30, 4, len(ramdisk))[0])
+        self.assertIsNone(plain.find(stock.K706_TOUCH_UART))                             # STOCK runs unchanged
+
+    def test_original_init_never_sets_the_send_buffer(self):
+        """W-39 C premise (E-A10-SOCKBUF-STATIC): the original /system/bin/init calls setsockopt once, with
+        SOL_SOCKET/SO_PASSCRED, and creates both of its socket pairs as AF_UNIX SOCK_SEQPACKET|SOCK_CLOEXEC, so a
+        socket pair's send buffer is net.core.wmem_default at its creation."""
+        from Emulation.graphics import ext4edit, swiftshader
+        start, length = swiftshader.stored_member(LOCAL / 'Firmware.zip', 'raw/system.img')
+        system = ext4edit.Ext4(ext4edit.FileBlocks([(LOCAL / 'Firmware.zip', start, length)]))
+        try:
+            elf = system.read(system.inode(system.lookup('/system/bin/init')))
+        finally:
+            system.source.close()
+        self.assertEqual('4b6ab848d280f07f26a1f4582bd747de9ae1f96ba9dcb46704862a298f90a559',
+                         hashlib.sha256(elf).hexdigest())
+        shoff, = struct.unpack_from('<Q', elf, 0x28)
+        shentsize, shnum, shstrndx = struct.unpack_from('<HHH', elf, 0x3A)
+        sections = [struct.unpack_from('<IIQQQQIIQQ', elf, shoff + i * shentsize) for i in range(shnum)]
+        names = sections[shstrndx]
+        by_name = {elf[names[4] + s[0]:elf.index(b'\0', names[4] + s[0])].decode(): s for s in sections}
+        dynsym, dynstr, rela, plt, text = (by_name[n] for n in ('.dynsym', '.dynstr', '.rela.plt', '.plt', '.text'))
+        stubs = {}
+        for index in range(rela[5] // 24):
+            info, = struct.unpack_from('<Q', elf, rela[4] + index * 24 + 8)
+            name_offset, = struct.unpack_from('<I', elf, dynsym[4] + (info >> 32) * 24)
+            name = elf[dynstr[4] + name_offset:elf.index(b'\0', dynstr[4] + name_offset)].decode()
+            stubs[name] = plt[3] + 32 + 16 * index                                       # lld: 32-byte PLT0
+        calls = {'setsockopt': [], 'socketpair': []}
+        for offset in range(0, text[5], 4):
+            word, = struct.unpack_from('<I', elf, text[4] + offset)
+            if word & 0xFC000000 != 0x94000000:
+                continue
+            imm = word & 0x03FFFFFF
+            target = text[3] + offset + ((imm - (1 << 26) if imm & (1 << 25) else imm) << 2)
+            for name in calls:
+                if target == stubs[name]:
+                    calls[name].append([struct.unpack_from('<I', elf, text[4] + offset - 4 * k)[0]
+                                        for k in range(1, 9)])
+        self.assertEqual(1, len(calls['setsockopt']))
+        self.assertIn(0x321C03E2, calls['setsockopt'][0])                              # orr w2, wzr, #0x10
+        self.assertIn(0x320003E1, calls['setsockopt'][0])                              # orr w1, wzr, #0x1
+        self.assertEqual(2, len(calls['socketpair']))
+        for before_call in calls['socketpair']:
+            self.assertIn(0x320003E0, before_call)                                       # orr w0, wzr, #0x1
+            self.assertIn(0x528000A1, before_call)                                       # mov w1, #0x5
+            self.assertIn(0x72A00101, before_call)                                       # movk w1, #0x8, lsl #16
 
 
 @unittest.skipUnless((LOCAL / 'S3.zip').is_file(), 'private lab receipts')
@@ -2352,6 +2734,21 @@ class A10EmuReceiptTests(unittest.TestCase):
 @unittest.skipUnless((LOCAL / 'k706-qemu' / 'receipts').is_dir(), 'custom QEMU build receipts')
 class QemuReceiptTests(unittest.TestCase):
     """Receipts of Emulation/QEMU/k706qemu.py (Local/k706-qemu/receipts)."""
+
+    def test_demo_devices_qtest_check(self):
+        """T-QEMU-DEMO (W-46): touch bridge packets, console rotation and migration of every k706 device."""
+        receipts = [json.loads(path.read_text(encoding='utf-8')) for path in
+                    sorted((LOCAL / 'k706-qemu' / 'receipts').glob('*-test-demo.json'))]
+        if not receipts:
+            self.skipTest('no test-demo receipt')
+        latest = receipts[-1]
+        self.assertTrue(latest['passed'])
+        self.assertTrue(all(latest['touch_bridge']['checks'].values()))
+        self.assertEqual([1280, 720], latest['console_rotation']['size'])
+        migration = latest['migration']
+        self.assertEqual(('completed', 'completed'), (migration['source_status'], migration['destination_status']))
+        self.assertEqual(migration['before'], migration['after'])
+        self.assertEqual(migration['saved']['sha256'], migration['loaded']['sha256'])
 
     def test_emmc_erase_qtest_check(self):
         """T-QEMU-EMMC-ERASE (W-40, E-A10-EMMC-ERASE): the latest test receipt with the extended erase suite."""

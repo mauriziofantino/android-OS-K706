@@ -23,6 +23,7 @@ struct SPRDGlbState {
     MemoryRegion iomem;
     char *label;
     uint32_t size;
+    uint32_t nregs;             /* size / 4: length of regs, migrated */
     uint32_t *regs;
     unsigned long *reported;    /* registers whose first access was logged */
 

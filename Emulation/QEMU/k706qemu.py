@@ -20,6 +20,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -45,12 +46,14 @@ PACKAGES = [
     # configure's mkvenv installs the bundled qemu.qmp wheel offline only when these already exist
     'mingw-w64-ucrt-x86_64-python-pip', 'mingw-w64-ucrt-x86_64-python-setuptools',
     'mingw-w64-ucrt-x86_64-python-wheel',
+    # SDL2: the interactive demo window (-display sdl); bench runs keep -display none
+    'mingw-w64-ucrt-x86_64-SDL2',
 ]
 # --disable-plugins: TCG plugins are not needed for the K706 machine, and on Windows their
 # import library is produced by dlltool, which cannot handle the spaces that meson's resolved
 # (long-form) project path contains.
 CONFIGURE = ['--target-list=aarch64-softmmu', '--disable-docs', '--disable-werror', '--disable-download',
-             '--disable-sdl', '--disable-gtk', '--disable-vnc', '--disable-curses', '--disable-spice',
+             '--enable-sdl', '--disable-sdl-image', '--disable-gtk', '--disable-vnc', '--disable-curses', '--disable-spice',
              '--disable-opengl', '--disable-virglrenderer', '--disable-slirp', '--enable-fdt=system',
              '--disable-guest-agent', '--disable-tools', '--disable-qga-vss', '--disable-plugins']
 
@@ -299,22 +302,31 @@ def configure(fresh=False):
     print(child.stdout[-1500:])
 
 
+# DLLs that a staged DLL loads at run time with LoadLibrary, which objdump -p cannot see. MSYS2's SDL2.dll is
+# sdl2-compat: it forwards the SDL2 API to SDL3.dll and, when SDL3.dll is missing, stops the process at start-up
+# with a message box (even `--version` then never returns).
+RUNTIME_LOADED = {'sdl2.dll': ('SDL3.dll',)}
+
+
 def dll_closure(binary):
-    """DLLs imported (recursively) from the UCRT64 runtime, found with objdump -p."""
+    """DLLs imported (recursively) from the UCRT64 runtime, found with objdump -p, plus RUNTIME_LOADED."""
     runtime = MSYS / 'ucrt64' / 'bin'
     seen, pending = set(), [Path(binary)]
     while pending:
         current = pending.pop()
         dump = bash(f'objdump -p {q(current)}', check=False).stdout
-        for line in dump.splitlines():
-            line = line.strip()
-            if line.startswith('DLL Name:'):
-                name = line.split(':', 1)[1].strip()
-                candidate = runtime / name
-                if candidate.is_file() and name.lower() not in seen:
-                    seen.add(name.lower())
-                    pending.append(candidate)
+        names = [line.split(':', 1)[1].strip() for line in map(str.strip, dump.splitlines())
+                 if line.startswith('DLL Name:')]
+        names += list(RUNTIME_LOADED.get(Path(current).name.lower(), ()))
+        for name in names:
+            candidate = runtime / name
+            if candidate.is_file() and name.lower() not in seen:
+                seen.add(name.lower())
+                pending.append(candidate)
     return sorted(runtime / name for name in {p for p in seen})
+
+
+STAGE = 'bin'           # staging folder under Local/k706-qemu (--stage: e.g. bin-next while a run uses bin)
 
 
 def build(jobs=None):
@@ -328,7 +340,7 @@ def build(jobs=None):
     if child.returncode:
         receipt('build-failed', {'elapsed_s': elapsed, 'tail': (child.stdout + child.stderr)[-6000:]})
         raise SystemExit('build failed; see ' + str(log) + '\n' + (child.stdout + child.stderr)[-4000:])
-    stage = WORK / 'bin'
+    stage = WORK / STAGE
     if stage.exists():
         shutil.rmtree(stage)
     stage.mkdir(parents=True)
@@ -338,13 +350,13 @@ def build(jobs=None):
     for dll in dlls:
         shutil.copy2(dll, stage / dll.name)
     result = {'elapsed_s': elapsed, 'exe_sha256': sha256_file(exe), 'exe_bytes': exe.stat().st_size,
-              'dlls': [d.name for d in dlls], 'source': lock()['qemu']}
+              'dlls': [d.name for d in dlls], 'stage': STAGE, 'source': lock()['qemu']}
     print(json.dumps(result, indent=1))
     receipt('build', result)
 
 
 def staged():
-    return WORK / 'bin' / 'qemu-k706-system-aarch64.exe'
+    return WORK / STAGE / 'qemu-k706-system-aarch64.exe'
 
 
 def test():
@@ -367,11 +379,29 @@ def test():
     checks['emmc_erase'] = test_emmc_erase(exe)
     checks['emmc_read_ahead'] = test_emmc_read_ahead(exe)
     checks['power_gpio'] = test_power_gpio(exe)
+    checks['demo'] = test_demo_devices(exe)
     checks['passed'] = checks['machine_k706'] and checks['virt_present'] and all(checks['devices'].values()) and \
-        checks['emmc_erase']['passed'] and checks['emmc_read_ahead']['passed'] and checks['power_gpio']['passed']
+        checks['emmc_erase']['passed'] and checks['emmc_read_ahead']['passed'] and checks['power_gpio']['passed'] \
+        and checks['demo']['passed']
     print(json.dumps(checks, indent=1))
     receipt('test', checks)
     return checks
+
+
+def test_demo_devices(exe):
+    """Touch bridge, console rotation and migration of every k706 device (K706 NEXT interactive demo)."""
+    result = {'touch_bridge': test_touch_bridge(exe), 'console_rotation': test_console_rotation(exe),
+              'migration': test_migration(exe)}
+    result['passed'] = all(item['passed'] for item in result.values())
+    return result
+
+
+def test_demo():
+    """Only the demo device checks, with their own receipt."""
+    result = test_demo_devices(staged())
+    print(json.dumps(result, indent=1))
+    receipt('test-demo', result)
+    return result
 
 
 # ---------------------------------------------------------------- eMMC erase (patch 0004, K706 NEXT W-40)
@@ -988,6 +1018,260 @@ def test_power_gpio(exe):
     return result
 
 
+# ---------------------------------------------------------------- demo devices (K706 NEXT interactive demo)
+BRIDGE_UART = 0x70f00000                # -machine k706,touch-bridge=on: testbench input UART
+DPU = 0x20300000
+
+
+class QmpClient:
+    """Minimal QMP client over a loopback TCP chardev; asynchronous events are skipped."""
+
+    def __init__(self, port, timeout=30):
+        import socket
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                self.link = socket.create_connection(('127.0.0.1', port), timeout=timeout)
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.2)
+        self.stream = self.link.makefile('rw', encoding='utf-8', newline='\n')
+        self.stream.readline()                                             # greeting
+        self.execute('qmp_capabilities')
+
+    def execute(self, command, **arguments):
+        message = {'execute': command}
+        if arguments:
+            message['arguments'] = arguments
+        self.stream.write(json.dumps(message) + '\n')
+        self.stream.flush()
+        while True:
+            line = self.stream.readline()
+            if not line:
+                raise RuntimeError(f'QMP closed after {command}')
+            reply = json.loads(line)
+            if 'return' in reply:
+                return reply['return']
+            if 'error' in reply:
+                raise RuntimeError(f"QMP {command}: {reply['error']}")
+
+    def close(self):
+        self.stream.close()
+        self.link.close()
+
+
+def demo_machine(exe, folder, extra=(), machine='k706,touch-bridge=on'):
+    """(qtest, qmp) of a qtest k706 machine with the demo devices (no guest code runs)."""
+    qmp_port, qtest_port = free_ports(2)
+    argv = [str(exe), '-machine', machine, '-m', '256M', '-accel', 'qtest', '-qtest',
+            f'tcp:127.0.0.1:{qtest_port},server=on,wait=on', '-qtest-log', 'none', '-display', 'none',
+            '-nodefaults', '-bios', 'bios.bin', '-qmp', f'tcp:127.0.0.1:{qmp_port},server=on,wait=off', *extra]
+    qtest = Qtest(argv, folder, qtest_port)
+    return qtest, QmpClient(qmp_port)
+
+
+def bridge_read(q, limit=4096):
+    """Bytes waiting in the bridge UART receive FIFO, read through STS1 and RXD as a driver does."""
+    data = bytearray()
+    while len(data) < limit and int(q(f'readl {BRIDGE_UART + 0x0C:#x}'), 16) & 0xFF:
+        data.append(int(q(f'readl {BRIDGE_UART + 0x04:#x}'), 16) & 0xFF)
+    return bytes(data)
+
+
+def bridge_decode(data):
+    """[(type, flags, a, b)] of 8-byte bridge packets; raises on a bad sync byte or checksum."""
+    packets = []
+    for start in range(0, len(data) - len(data) % 8, 8):
+        p = data[start:start + 8]
+        if p[0] != 0xA5 or sum(p[1:7]) & 0xFF != p[7]:
+            raise ValueError(f'bad bridge packet {p.hex()}')
+        packets.append((p[1], p[2], p[3] << 8 | p[4], p[5] << 8 | p[6]))
+    return packets
+
+
+def send_input(qmp, *events):
+    qmp.execute('input-send-event', events=list(events))
+
+
+def abs_event(axis, value):
+    return {'type': 'abs', 'data': {'axis': axis, 'value': value}}
+
+
+def btn_event(button, down):
+    return {'type': 'btn', 'data': {'button': button, 'down': down}}
+
+
+def test_touch_bridge(exe):
+    """Input bridge of the testbench UART: QMP input events become checked packets in the receive FIFO."""
+    import tempfile
+    result = {'checks': {}}
+    checks = result['checks']
+    with tempfile.TemporaryDirectory(dir=LOCAL / 'tmp') as folder:
+        folder = Path(folder)
+        (folder / 'bios.bin').write_bytes(bytes(4096))
+        q, qmp = demo_machine(exe, folder)
+        try:
+            checks['empty_at_start'] = bridge_read(q) == b''
+            send_input(qmp, abs_event('x', 16384), abs_event('y', 8192))
+            checks['hover_sends_nothing'] = bridge_read(q) == b''
+            send_input(qmp, btn_event('left', True))
+            send_input(qmp, abs_event('x', 20000), abs_event('y', 9000))
+            send_input(qmp, btn_event('left', False))
+            send_input(qmp, btn_event('right', True))
+            send_input(qmp, btn_event('right', False))
+            send_input(qmp, {'type': 'key', 'data': {'down': True, 'key': {'type': 'qcode', 'data': 'esc'}}})
+            packets = bridge_decode(bridge_read(q))
+            result['packets'] = packets
+            checks['press_move_release'] = packets[:3] == [(1, 1, 16384, 8192), (1, 0x81, 20000, 9000),
+                                                           (1, 0, 20000, 9000)]
+            checks['right_button_is_back'] = packets[3:5] == [(2, 1, 158, 0), (2, 0, 158, 0)]
+            checks['key_is_linux_code'] = packets[5:] == [(2, 1, 1, 0)]
+            # nobody reads: 16 packets fit the FIFO, 128 wait; movement beyond that is dropped, the release is kept
+            send_input(qmp, btn_event('left', True))
+            for step in range(300):
+                send_input(qmp, abs_event('x', step * 100), abs_event('y', step * 50))
+            send_input(qmp, btn_event('left', False))
+            flood = bridge_decode(bridge_read(q))
+            result['flood'] = {'packets': len(flood), 'first': flood[:1], 'last': flood[-1:]}
+            checks['flood_keeps_press_and_release'] = flood[0][:2] == (1, 1) and flood[-1][:2] == (1, 0) and \
+                len(flood) <= 16 + 128
+        finally:
+            qmp.close()
+            q.close()
+            q.child.kill()
+    result['passed'] = all(checks.values())
+    return result
+
+
+def read_ppm(path):
+    data = Path(path).read_bytes()
+    parts = data.split(b'\n', 3)
+    width, height = (int(v) for v in parts[1].split())
+    return width, height, parts[3]
+
+
+def test_console_rotation(exe):
+    """sprd-dpu console-rotation=90: the 720x1280 panel image appears as 1280x720, turned counter-clockwise."""
+    import tempfile
+    result = {'checks': {}}
+    with tempfile.TemporaryDirectory(dir=LOCAL / 'tmp') as folder:
+        folder = Path(folder)
+        (folder / 'bios.bin').write_bytes(bytes(4096))
+        q, qmp = demo_machine(exe, folder, ['-global', 'sprd-dpu-r4p0.console-rotation=90'], machine='k706')
+        try:
+            q(f'writel {DPU + 0x20:#x} {1280 << 16 | 720:#x}')                # PANEL_SIZE 720 x 1280
+            q(f'writel {DPU + 0x2C:#x} 0x0')                                   # black background
+            layer = DPU + 0x30
+            q(f'writel {layer + 0x1C:#x} 0x0')                                 # position 0,0
+            q(f'writel {layer + 0x14:#x} {20 << 16 | 10:#x}')                  # 10 wide, 20 high
+            q(f'writel {layer + 0x20:#x} 0xff')                                # opaque
+            q(f'writel {layer + 0x28:#x} 0xff0000')                            # solid red
+            q(f'writel {layer + 0x10:#x} {1 | 1 << 13:#x}')                    # enabled solid layer
+            q(f'writel {DPU + 0x04:#x} 0x1')                                   # RUN
+            qmp.execute('screendump', filename='shot.ppm')
+            width, height, pixels = read_ppm(folder / 'shot.ppm')
+
+            def pixel(x, y):
+                offset = (y * width + x) * 3
+                return tuple(pixels[offset:offset + 3])
+
+            result['size'] = [width, height]
+            # panel (0..9, 0..19) turned counter-clockwise: console x 0..19, y 710..719
+            result['checks'] = {'size_1280x720': (width, height) == (1280, 720),
+                                'block_bottom_left': pixel(5, 715) == (255, 0, 0) and pixel(19, 710) == (255, 0, 0),
+                                'outside_black': pixel(5, 5) == (0, 0, 0) and pixel(25, 715) == (0, 0, 0)}
+        finally:
+            qmp.close()
+            q.close()
+            q.child.kill()
+    result['passed'] = all(result['checks'].values())
+    return result
+
+
+MIGRATION_REGISTERS = [                   # (access, address, value): state the guest would have programmed
+    ('writel', 0x327E0100, 0x12345678),   # PMU APB global register (storage)
+    ('writel', 0x327E1104, 0x000000F0),   # ... its set alias
+    ('writel', 0x327E2024, 0x02000000),   # MM power domain: force-shutdown cleared through the clear alias
+    ('writel', 0x20100010, 0x0000CAFE),   # AP AHB global register
+    ('writel', 0x70100010, 0x00002001),   # UART1 IEN
+    ('writel', 0x70100018, 0x0000001C),   # UART1 LCR
+    ('writel', 0x70100020, 0x00000040),   # UART1 CTL2
+    ('writel', 0x71400204, 0x00ABCDEF),   # SDHC r11p1 vendor DLL_DLY
+    ('writel', 0x7140028C, 0x00000005),   # SDHC r11p1 vendor DEBOUNCE
+    ('writew', 0x71400004, 0x00000200),   # SDHC block size
+    ('writel', 0x20300020, 0x050002D0),   # DPU PANEL_SIZE
+    ('writel', 0x2030002C, 0x00123456),   # DPU BG_COLOR
+]
+MIGRATION_READS = [('readl', 0x327E0100), ('readl', 0x327E0104), ('readl', 0x327E0024), ('readl', 0x327E010C),
+                   ('readl', 0x20100010), ('readl', 0x70100010), ('readl', 0x70100018), ('readl', 0x70100020),
+                   ('readl', 0x71400204), ('readl', 0x7140028C), ('readw', 0x71400004), ('readl', 0x20300020),
+                   ('readl', 0x2030002C)]
+
+
+def wait_migration(qmp, timeout=120):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        status = qmp.execute('query-migrate').get('status')
+        if status in ('completed', 'failed', 'cancelled'):
+            return status
+        time.sleep(0.2)
+    return 'timeout'
+
+
+def test_migration(exe):
+    """Device state of the k706 machine (demo devices included) survives migration to a file: registers
+    programmed in one QEMU read back the same in a second one started with -incoming. The stream travels
+    over loopback TCP into a file and back (Emulation/vmstate_file.py): QEMU's own file: URI fails on Windows
+    (known issue 60)."""
+    import tempfile
+    sys.path.insert(0, str(BASE))
+    from Emulation import vmstate_file
+    result = {'checks': {}}
+    checks = result['checks']
+    source_bridge = None
+    with tempfile.TemporaryDirectory(dir=LOCAL / 'tmp') as folder:
+        folder = Path(folder)
+        (folder / 'bios.bin').write_bytes(bytes(4096))
+        q, qmp = demo_machine(exe, folder)
+        try:
+            for access, address, value in MIGRATION_REGISTERS:
+                q(f'{access} {address:#x} {value:#x}')
+            send_input(qmp, abs_event('x', 1000), abs_event('y', 2000), btn_event('left', True))
+            send_input(qmp, btn_event('left', False))
+            before = {f'{a} {addr:#x}': q(f'{a} {addr:#x}') for a, addr in MIGRATION_READS}
+            qmp.execute('stop')
+            saver = vmstate_file.Saver(folder / 'state.bin', timeout=120)
+            saver.start()
+            qmp.execute('migrate', uri=saver.uri)
+            result['source_status'] = wait_migration(qmp)
+            result['saved'] = saver.finish(timeout=120)
+        finally:
+            qmp.close()
+            q.close()
+            q.child.kill()
+        port = vmstate_file.free_port()
+        q, qmp = demo_machine(exe, folder, ['-incoming', f'tcp:127.0.0.1:{port}'])
+        try:
+            result['loaded'] = vmstate_file.load(folder / 'state.bin', port,
+                                                 expected_sha256=result['saved']['sha256'])
+            result['destination_status'] = wait_migration(qmp)
+            after = {f'{a} {addr:#x}': q(f'{a} {addr:#x}') for a, addr in MIGRATION_READS}
+            source_bridge = bridge_decode(bridge_read(q))
+        finally:
+            qmp.close()
+            q.close()
+            q.child.kill()
+    result['before'], result['after'], result['bridge_after'] = before, after, source_bridge
+    checks['migrated'] = result['source_status'] == 'completed' and result['destination_status'] == 'completed'
+    checks['registers_restored'] = before == after
+    checks['power_domain_on'] = int(after['readl 0x327e010c'], 16) & 0x00FF0000 == 0
+    checks['bridge_queue_restored'] = source_bridge == [(1, 1, 1000, 2000), (1, 0, 1000, 2000)]
+    result['passed'] = all(checks.values())
+    return result
+
+
 def test_power():
     """Only the power GPIO check (known issue 56), with its own receipt."""
     result = test_power_gpio(staged())
@@ -1019,7 +1303,7 @@ def run_stock(seconds=60.0, smp=4, mem=2048, icount=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('step', choices=('setup', 'fetch', 'prepare', 'configure', 'build', 'test', 'test-power',
-                                         'test-emmc-read', 'status', 'run-stock'))
+                                         'test-emmc-read', 'test-demo', 'status', 'run-stock'))
     parser.add_argument('--exe', help='test-emmc-read: binary to test (default: the staged one)')
     parser.add_argument('--reference', help='test-emmc-read: binary without patch 0005 to compare with')
     parser.add_argument('--seconds', type=float, default=60.0)
@@ -1027,10 +1311,17 @@ def main():
     parser.add_argument('--mem', type=int, default=2048)
     parser.add_argument('--icount', action='store_true')
     parser.add_argument('--jobs', type=int)
+    parser.add_argument('--stage', default='bin',
+                        help='build/test: staging folder under Local/k706-qemu (default bin; use another one, e.g. '
+                             'bin-next, while a run is using bin)')
     parser.add_argument('--fresh', action='store_true',
                         help='prepare: re-extract the pristine tree; configure: start from an empty build directory')
     parser.add_argument('--update', action='store_true', help='setup: also run a full MSYS2 system update')
     options = parser.parse_args()
+    global STAGE
+    if not re.fullmatch(r'bin[-\w]*', options.stage):
+        parser.error('--stage must be bin or start with bin-')
+    STAGE = options.stage
     if options.step == 'build':
         build(options.jobs)
     elif options.step == 'run-stock':

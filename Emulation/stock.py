@@ -200,13 +200,24 @@ class StockRun:
     def __init__(self, profile='vsm', seconds=25.0, smp=1, mem=1024, cpu='cortex-a55',
                  bootargs=DEFAULT_ARGS, samples=(3.0, 10.0), firmware=FIRMWARE, vault=VAULT, icount=False,
                  mcu='none', userdata='ext4', mttcg=False, console_commands=(), console_trigger='console:/',
-                 display='dpu', graphics='mali', screendumps=(), from_state=None, save_state=None, adapt=()):
+                 display='dpu', graphics='mali', screendumps=(), from_state=None, save_state=None, adapt=(),
+                 adapt_settings=None, demo_snapshot=None, demo_snapshot_at=None, run_overlay=None):
         if profile not in ('vsm', 'no-monitor', 'k706'):
             raise ValueError(profile)
         if mttcg and icount:
             raise ValueError('multi-threaded TCG cannot be combined with -icount (deterministic runs are single-thread)')
         if (from_state or save_state) and profile != 'k706':
             raise ValueError('device states need --profile k706')
+        if demo_snapshot and not save_state:
+            raise ValueError('--demo-snapshot needs --save-state (the disk of the snapshot is that state)')
+        if demo_snapshot and (DEMO / demo_snapshot).exists():
+            raise ValueError(f'demo snapshot {demo_snapshot} already exists in {DEMO}')
+        self.demo_snapshot = demo_snapshot
+        self.demo_snapshot_at = demo_snapshot_at        # seconds: time trigger instead of the console marker
+        self.run_started = None
+        if run_overlay is not None and not re.fullmatch(r'[a-z0-9][a-z0-9-]*\.qcow2', run_overlay):
+            raise ValueError('--run-overlay must be a file name like run-name.qcow2')
+        self.run_overlay = run_overlay                  # another overlay name, e.g. while a run uses the default
         self.from_state, self.save_state, self.state = from_state, save_state, None
         state_adaptations = ()
         if from_state:                       # warm boot: the state fixes the userdata and graphics layers below it
@@ -245,6 +256,16 @@ class StockRun:
         self.screendumps = tuple(sorted({float(t) for t in screendumps if 0 < float(t) < seconds}))
         self.mcu, self.relay = mcu, None
         self.image, self.ramdisk = load_stock(firmware)
+        # A10_EMU init-sockbuf (W-39 C) also changes the boot files: a second ramdisk archive with the rdinit
+        # shim and its boot argument (Emulation/adaptations.py); the original ramdisk bytes stay first, unchanged.
+        self.adapt_settings = dict(adapt_settings or {})
+        self.extra_bootargs, self.ramdisk_record = (), None
+        if 'init-sockbuf' in self.adaptations:
+            from Emulation import adaptations
+            self.ramdisk, self.ramdisk_record = adaptations.ramdisk_with_sockbuf(self.ramdisk)
+            self.extra_bootargs = (adaptations.SOCKBUF_BOOTARG,)
+        # W-46 touch-bridge: the testbench input UART of the machine and its device-tree node come with it
+        self.touch_bridge = 'touch-bridge' in self.adaptations
         self.symbols = Kallsyms.from_image(self.image)
         self.phys_text = {'vsm': KERNEL_ADDR, 'no-monitor': 0x40080000, 'k706': K706_KERNEL}[profile]
         self.firmware = firmware
@@ -294,7 +315,8 @@ class StockRun:
             # dpu: the DPU model leaves reset running, as the original U-Boot hands the display over
             # (the derived DT keeps the original DPU node without sprd,initial-stop-state).
             handoff = ['-global', 'sprd-dpu-r4p0.boot-running=on'] if self.display == 'dpu' else []
-            return [K706_QEMU, '-machine', 'k706', *common, '-bios', 'vsm.bin',
+            machine = 'k706,touch-bridge=on' if self.touch_bridge else 'k706'
+            return [K706_QEMU, '-machine', machine, *common, '-bios', 'vsm.bin',
                     *handoff,
                     '-device', f'loader,file=Image,addr={K706_KERNEL:#x},force-raw=on',
                     '-device', f'loader,file=rd.gz,addr={K706_INITRD:#x},force-raw=on',
@@ -344,10 +366,73 @@ class StockRun:
             records = []
         return state, records
 
+    # ------------------------------------------------------------ demo snapshot (W-46)
+    def demo_ready(self):
+        """True once the console shell printed DEMO_MARKER (after the commands that prepare the demo), or, with
+        demo_snapshot_at, once that many seconds of the run have passed (mechanism checks)."""
+        if self.demo_snapshot_at is not None and self.run_started is not None:
+            return time.monotonic() - self.run_started >= self.demo_snapshot_at
+        tap = self.console_tap
+        if tap is None or tap.input_offset is None:
+            return False
+        return DEMO_MARKER.encode() in bytes(tap.data[tap.input_offset:])
+
+    def take_demo_snapshot(self, vm, folder, started):
+        """Stop the guest and keep its RAM and device state in DEMO/<name>/ram.vmstate (QEMU migration stream,
+        Emulation/vmstate_file.py) with the boot files it was started from; the disk becomes --save-state."""
+        import shutil
+        from Emulation import vmstate_file
+        target = DEMO / self.demo_snapshot
+        target.mkdir(parents=True, exist_ok=False)
+        marker_at = round(time.monotonic() - started, 1)
+        vm.request('stop')
+        saver = vmstate_file.Saver(target / 'ram.vmstate', timeout=1800)
+        saver.start()
+        began = time.monotonic()
+        vm.request('migrate', uri=saver.uri)
+        info = {}
+        while time.monotonic() < began + 1800:
+            info = vm.request('query-migrate')
+            if info.get('status') in ('completed', 'failed', 'cancelled'):
+                break
+            time.sleep(1.0)
+        saved = saver.finish(timeout=300)
+        boot = {}
+        for name in ('Image', 'rd.gz', 'board.dtb', 'vsm.bin'):
+            shutil.copyfile(Path(folder) / name, target / name)
+            boot[name] = sha256((target / name).read_bytes())
+        return {'name': self.demo_snapshot, 'folder': str(target), 'marker_seconds': marker_at,
+                'status': info.get('status'), 'error': info.get('error-desc'),
+                'migration_seconds': round(time.monotonic() - began, 1), 'total_time_ms': info.get('total-time'),
+                'ram': info.get('ram'), 'ram_state': saved, 'boot_files': boot}
+
+    def write_demo_descriptor(self, result):
+        """DEMO/<name>/demo.json: everything a demo session needs to resume this snapshot exactly."""
+        snapshot, saved = result.get('demo_snapshot') or {}, result.get('saved_state') or {}
+        ok = snapshot.get('status') == 'completed' and not snapshot['ram_state'].get('error') and \
+            'sha256' in saved
+        descriptor = {
+            'name': self.demo_snapshot, 'valid': ok, 'configuration': self.configuration,
+            'adaptations': list(self.adaptations), 'adaptation_settings': self.adapt_settings,
+            'disk_state': saved.get('name'), 'disk_state_sha256': saved.get('sha256'),
+            'ram_state': snapshot.get('ram_state'), 'boot_files': snapshot.get('boot_files'),
+            'qemu': result.get('qemu'),
+            'machine': {'profile': self.profile, 'smp': self.smp, 'mem_mib': self.mem, 'cpu': self.cpu,
+                        'mttcg': self.mttcg, 'display': self.display, 'touch_bridge': self.touch_bridge,
+                        'mcu': self.mcu},
+            'source': {'token': result.get('token'), 'from_state': self.from_state,
+                       'marker_seconds': snapshot.get('marker_seconds'),
+                       'migration_seconds': snapshot.get('migration_seconds')},
+            'utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
+        path = DEMO / self.demo_snapshot / 'demo.json'
+        path.write_text(json.dumps(descriptor, indent=1) + '\n', encoding='utf-8')
+        return {'path': str(path), 'valid': ok}
+
     # ------------------------------------------------------------ run
     def run(self):
         # A10_EMU runs (any adaptation in the chain) are kept apart from STOCK: own receipt prefix and run overlay
         prefix, overlay_name = ('a10emu', 'last-a10emu.qcow2') if self.adaptations else ('stock', 'last-stock.qcow2')
+        overlay_name = self.run_overlay or overlay_name
         token = f'{prefix}/{self.profile}-{time.time_ns()}/'
         result = {'test': 'T-A10EMU-BOOT' if self.adaptations else 'T-STOCK-A', 'configuration': self.configuration,
                   'strategy': 'A (original kernel binary)' + (' with A10_EMU adaptations: not STOCK'
@@ -366,17 +451,23 @@ class StockRun:
                 binary, result['vsm_build'] = build_vsm(folder)
                 (folder / 'vsm.bin').write_bytes(patch_vsm(binary, K706_KERNEL, K706_DTB, **K706_PLATFORM))
                 dtb, result['dtb_edits'] = derive_k706_dtb(load_runtime_dtb(self.firmware), self.mem << 20,
-                                                           self.smp, len(self.ramdisk), self.display)
+                                                           self.smp, len(self.ramdisk), self.display,
+                                                           extra_args=self.extra_bootargs,
+                                                           touch_bridge=self.touch_bridge)
                 result['display'] = self.display
+                if self.ramdisk_record:
+                    result['ramdisk'] = self.ramdisk_record
                 (folder / 'board.dtb').write_bytes(dtb)
                 K706_RUNS.mkdir(parents=True, exist_ok=True)
                 adaptation_layer = None
                 if self.adapt:
                     from Emulation import adaptations
                     if self.from_state:
-                        adaptation_layer = adaptations.layer_on_state(self.adapt, self.from_state)
+                        adaptation_layer = adaptations.layer_on_state(self.adapt, self.from_state,
+                                                                      settings=self.adapt_settings)
                     else:
-                        adaptation_layer = adaptations.layer_cold(self.adapt, self.userdata)
+                        adaptation_layer = adaptations.layer_cold(self.adapt, self.userdata,
+                                                                  settings=self.adapt_settings)
                     self.overlay = emmc.overlay_on(K706_RUNS / overlay_name, adaptation_layer['layer'])
                     result['adaptations'] = adaptations.summary(adaptation_layer)
                 elif self.from_state:
@@ -417,8 +508,11 @@ class StockRun:
                                               layer.get('changes'), sort_keys=True).encode()).hexdigest()
                                           if layer.get('changes') else None}
                 from Emulation.console_tap import ConsoleTap
-                self.console_tap = ConsoleTap(self.console_commands, self.console_trigger)
+                mirror = K706_RUNS / (Path(self.overlay).stem + '.console.log')       # followed while the run goes
+                mirror.write_bytes(b'')
+                self.console_tap = ConsoleTap(self.console_commands, self.console_trigger, mirror=mirror)
                 self.console_tap.start()
+                result['console_mirror'] = str(mirror)
                 if self.mcu == 'firmware':
                     from Emulation.mcu_link import McuRelay
                     self.relay = McuRelay()
@@ -444,10 +538,18 @@ class StockRun:
                 vm.request('qmp_capabilities')
                 vm.request('cont')
                 start = time.monotonic()
+                self.run_started = start
                 info = ''
                 displayed = self.profile == 'k706' and self.display in ('dpu', 'dpu-reset')
                 for boundary in sorted(set([*self.samples, *self.screendumps, self.seconds])):
-                    time.sleep(max(0.0, start + boundary - time.monotonic()))
+                    watching = self.demo_snapshot is not None
+                    while time.monotonic() < start + boundary and not (watching and self.demo_ready()):
+                        remaining = start + boundary - time.monotonic()
+                        time.sleep(max(0.0, min(1.0, remaining) if watching else remaining))
+                    if watching and self.demo_ready():
+                        result['demo_snapshot'] = self.take_demo_snapshot(vm, folder, start)
+                        info = vm.hmp('info registers')            # the guest stays stopped from here on
+                        break
                     vm.request('stop')
                     info = vm.hmp('info registers')
                     regs = registers(info)
@@ -515,6 +617,8 @@ class StockRun:
                 result['saved_state'] = {key: saved[key] for key in ('name', 'image', 'sha256', 'bytes', 'utc')}
             except Exception as exc:              # a failed save must not hide the run result
                 result['saved_state'] = {'error': repr(exc)}
+        if self.demo_snapshot and result.get('demo_snapshot'):
+            result['demo_descriptor'] = self.write_demo_descriptor(result)
         if self.vault:
             entries, result['long_logs'] = vault_logs(logs)
             with zipfile.ZipFile(self.vault, 'a', zipfile.ZIP_DEFLATED) as out:
@@ -531,6 +635,9 @@ K706_RUNS = LOCAL / 'k706-qemu' / 'runs'
 K706_KERNEL = 0x80080000          # original DRAM base + text_offset
 K706_DTB = 0x83000000             # below the first reserved region (audio-mem 0x87400000)
 K706_INITRD = 0x84000000
+K706_TOUCH_UART = '/soc/ap-apb/serial@70f00000'   # testbench input UART (W-46 touch-bridge), not in the original DT
+DEMO = LOCAL / 'k706-qemu' / 'demo'
+DEMO_MARKER = 'K706-DEMO-READY-42'               # the shell prints it for "echo K706-DEMO-READY-$((40+2))"
 K706_PLATFORM = {'uart': 0x0F000000, 'gpio': 0x0F010000, 'gicd': 0x12000000, 'gicr': 0x12040000, 'cpu_shift': 8}
 K706_KEEP = ('/soc/ap-apb/serial@70000000', '/soc/ap-apb/serial@70100000', '/soc/ap-apb/sdio@71400000',
              '/interrupt-controller@12000000', '/timer', '/psci', '/firmware/android', '/firmware/android/vbmeta',
@@ -565,12 +672,12 @@ K706_BOOTARGS = ('earlycon', 'console', 'init', 'root', 'rw', 'androidboot.hardw
                  'lcd_name')
 
 
-def k706_bootargs(original):
+def k706_bootargs(original, extra=()):
     kept = [arg for arg in original.split() if arg.split('=', 1)[0] in K706_BOOTARGS]
-    return ' '.join(kept + ['loglevel=8'])
+    return ' '.join(kept + ['loglevel=8'] + list(extra))
 
 
-def derive_k706_dtb(original, ram_bytes, smp, initrd_size, display='dpu'):
+def derive_k706_dtb(original, ram_bytes, smp, initrd_size, display='dpu', extra_args=(), touch_bridge=False):
     """Original runtime DT adapted to the k706 machine; returns (blob, edits). Private: stays under Local/."""
     tree = fdt.Tree.parse(original)
     edits = []
@@ -581,10 +688,12 @@ def derive_k706_dtb(original, ram_bytes, smp, initrd_size, display='dpu'):
     original_args = chosen.text('bootargs') or ''
     for prop in [k for k, _ in chosen.props]:
         chosen.delete(prop)
-    chosen.set('bootargs', k706_bootargs(original_args))
+    chosen.set('bootargs', k706_bootargs(original_args, extra_args))
     chosen.set('linux,initrd-start', struct.pack('>Q', K706_INITRD))
     chosen.set('linux,initrd-end', struct.pack('>Q', K706_INITRD + initrd_size))
     edits.append('/chosen: rebuilt; bootargs = allowlisted original keys + loglevel=8; initrd at %#x' % K706_INITRD)
+    if extra_args:
+        edits.append('/chosen: A10_EMU boot arguments appended: ' + ' '.join(extra_args))
     tree.find('/memory').set('reg', [0, 0x80000000, ram_bytes >> 32, ram_bytes & 0xFFFFFFFF])
     edits.append('/memory: reg = 0x80000000 + %#x (guest RAM; original 0x17ffff000)' % ram_bytes)
     cpus = tree.find('/cpus')
@@ -606,6 +715,17 @@ def derive_k706_dtb(original, ram_bytes, smp, initrd_size, display='dpu'):
     for path in ('/soc/ap-apb/serial@70000000', '/soc/ap-apb/serial@70100000'):
         tree.find(path).set('clocks', [max(phandles) + 1] * 3)
         edits.append(f'{path}: clocks enable/uart/source -> k706-clk26m')
+    if touch_bridge:
+        source = tree.find('/soc/ap-apb/serial@70100000')
+        node = tree.find('/soc/ap-apb').child(K706_TOUCH_UART.rsplit('/', 1)[1], create=True)
+        for key, value in source.props:
+            node.set(key, value)
+        node.set('reg', [0, 0x70F00000, 0, 0x100])
+        node.set('interrupts', [0, 9, 4])
+        node.set('status', 'okay')
+        tree.find('/aliases').set('serial3', K706_TOUCH_UART)
+        edits.append(f'{K706_TOUCH_UART}: TESTBENCH node added (A10_EMU touch-bridge, W-46): a copy of serial@70100000 '
+                     'at 0x70f00000, GIC SPI 9, alias serial3 (ttyS3); the original DT has no such UART')
     sdio = tree.find('/soc/ap-apb/sdio@71400000')
     sdio.set('clocks', [max(phandles) + 1] * 3)
     edits.append('/soc/ap-apb/sdio@71400000: clocks sdio_clk/sdio_clk_source/sdio_ahb_enable -> k706-clk26m '
@@ -642,6 +762,8 @@ def derive_k706_dtb(original, ram_bytes, smp, initrd_size, display='dpu'):
         if len(parent.children) != before:
             edits.append(f'{path}: node removed ({reason})')
     keep = set(K706_KEEP) | {'/k706-clk26m', '/k706-clk-mm-ahb', '/k706-clk-mm-mtx'}
+    if touch_bridge:
+        keep.add(K706_TOUCH_UART)
     edits.append('/ion: kept enabled (software ION allocator; its carveouts are in the original reserved memory)')
     if display in ('dpu', 'dpu-reset'):
         keep |= derive_k706_display(tree, clk26m, edits, stop_state=display == 'dpu-reset')
@@ -874,13 +996,34 @@ def main():
                         help='k706: after the run, freeze its overlay as the read-only device state NAME')
     parser.add_argument('--adapt', metavar='LIST', default='',
                         help='k706: A10_EMU adaptations (NOT STOCK) in a layer above the STOCK_SWIFTSHADER vendor: '
-                             'gralloc-linear (W-37 A), quiet-services (W-39 B), a comma-separated list or all; '
-                             'receipts go under a10emu/ (Emulation/adaptations.py)')
+                             'gralloc-linear (W-37 A), quiet-services (W-39 B), watchdog-scale (W-43), '
+                             'init-sockbuf (W-39 C), a comma-separated list or all; receipts go under a10emu/ '
+                             '(Emulation/adaptations.py)')
+    parser.add_argument('--watchdog-multiplier', type=float, default=None,
+                        help='watchdog-scale: Android Watchdog timeout = 60 s x this, rounded up to one MOVZ '
+                             '(default 5: 327.68 s)')
     parser.add_argument('--keep-awake', action='store_true',
                         help='Windows: ask the host not to enter idle standby during the run (a power '
                              'request released at exit; no setting is changed)')
+    parser.add_argument('--demo-snapshot-at', metavar='SECONDS', type=float,
+                        help='with --demo-snapshot: take it after this many seconds instead of at the console '
+                             'marker (checks of the snapshot mechanism)')
+    parser.add_argument('--run-overlay', metavar='FILE',
+                        help='k706: name of the run overlay under Local/k706-qemu/runs (default last-stock.qcow2 or '
+                             'last-a10emu.qcow2); use another one while a run is using the default')
+    parser.add_argument('--qemu-stage', metavar='FOLDER', default='bin',
+                        help='k706: staging folder of the custom QEMU under Local/k706-qemu (default bin; e.g. '
+                             'bin-next, built with k706qemu.py build --stage bin-next while bin is in use)')
+    parser.add_argument('--demo-snapshot', metavar='NAME',
+                        help='k706: when the console prints ' + DEMO_MARKER + ', stop the guest, keep its RAM and '
+                             'device state in Local/k706-qemu/demo/NAME and end the run; needs --save-state (the '
+                             'disk of the snapshot); Emulation/demo.py resumes it')
     parser.add_argument('--no-vault', action='store_true', help='do not append evidence to Local/S3.zip')
     options = parser.parse_args()
+    global K706_QEMU
+    if not re.fullmatch(r'bin[-\w]*', options.qemu_stage):
+        parser.error('--qemu-stage must be bin or start with bin-')
+    K706_QEMU = LOCAL / 'k706-qemu' / options.qemu_stage / K706_QEMU.name
     if options.from_state:
         explicit = [flag for flag in ('--userdata', '--graphics') if any(a.startswith(flag) for a in sys.argv[1:])]
         if explicit:
@@ -898,13 +1041,17 @@ def main():
                    mcu=options.mcu, userdata=options.userdata, mttcg=options.mttcg,
                    console_commands=options.console_cmd, console_trigger=options.console_trigger,
                    display=options.display, graphics=options.graphics, screendumps=options.screendump_at,
-                   from_state=options.from_state, save_state=options.save_state, adapt=selected)
+                   from_state=options.from_state, save_state=options.save_state, adapt=selected,
+                   adapt_settings={'watchdog_multiplier': options.watchdog_multiplier},
+                   demo_snapshot=options.demo_snapshot, demo_snapshot_at=options.demo_snapshot_at,
+                   run_overlay=options.run_overlay)
     with KeepAwake(options.keep_awake) as awake:
         run.keep_awake = awake.active
         result = run.run()
     summary = {key: result.get(key) for key in ('token', 'configuration', 'profile', 'icount', 'stage', 'blocker',
                                                  'failure_class', 'smc_calls', 'smc_unmodelled_fids',
-                                                 'userspace_reboot', 'error', 'saved_state')}
+                                                 'userspace_reboot', 'error', 'saved_state', 'demo_snapshot',
+                                                 'demo_descriptor')}
     print(json.dumps(summary, indent=1))
     for line in result.get('dmesg', [])[-6:]:
         print(line)

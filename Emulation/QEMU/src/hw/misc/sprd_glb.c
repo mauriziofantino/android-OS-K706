@@ -19,6 +19,9 @@
  * them is logged as unimplemented, so a driver that relies on a hardware side
  * effect of such a register is visible in the log instead of silently
  * reading back its own write.
+ * The register file is migrated (savevm / migrate), so a saved testbench state
+ * resumes with the clock, reset and power-domain bits the kernel programmed;
+ * the log of first accesses is host-side bookkeeping and is not.
  *
  * Copyright (c) 2026 K706 NEXT Engineering
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -28,6 +31,7 @@
 #include "qapi/error.h"
 #include "hw/misc/sprd_glb.h"
 #include "hw/core/qdev-properties.h"
+#include "migration/vmstate.h"
 #include "qemu/bitmap.h"
 #include "qemu/host-utils.h"
 #include "qemu/log.h"
@@ -141,7 +145,8 @@ static void sprd_glb_realize(DeviceState *dev, Error **errp)
         error_setg(errp, "sprd-glb %s: invalid power-domain rule", s->label);
         return;
     }
-    s->regs = g_new0(uint32_t, s->size / 4);
+    s->nregs = s->size / 4;
+    s->regs = g_new0(uint32_t, s->nregs);
     s->reported = bitmap_new(s->size / 4);
     memory_region_init_io(&s->iomem, OBJECT(dev), &sprd_glb_ops, s,
                           TYPE_SPRD_GLB, s->size);
@@ -155,6 +160,17 @@ static void sprd_glb_finalize(Object *obj)
     g_free(s->regs);
     g_free(s->reported);
 }
+
+static const VMStateDescription vmstate_sprd_glb = {
+    .name = TYPE_SPRD_GLB,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_EQUAL(nregs, SPRDGlbState),
+        VMSTATE_VARRAY_UINT32(regs, SPRDGlbState, nregs, 0, vmstate_info_uint32, uint32_t),
+        VMSTATE_END_OF_LIST()
+    },
+};
 
 static const Property sprd_glb_properties[] = {
     DEFINE_PROP_STRING("label", SPRDGlbState, label),
@@ -171,6 +187,7 @@ static void sprd_glb_class_init(ObjectClass *oc, const void *data)
     DeviceClass *dc = DEVICE_CLASS(oc);
 
     dc->realize = sprd_glb_realize;
+    dc->vmsd = &vmstate_sprd_glb;
     device_class_set_legacy_reset(dc, sprd_glb_reset);
     device_class_set_props(dc, sprd_glb_properties);
 }

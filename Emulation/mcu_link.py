@@ -8,7 +8,8 @@ acknowledged on the firmware's behalf. Every byte is logged with the firmware in
 This differs from MCU.runtime.FirmwareLink, the packet-scoped and allow-listed adapter of the control panel:
 the original Android service decides what to send. Fidelity limits: the firmware runs in Unicorn on its own
 time base (code visits), not synchronised with the QEMU guest clock; external MCU peripherals are the
-existing models. Diagnostic trace lists of the firmware machine are trimmed to bound memory; emulation
+existing models. A suspended or starved host only pauses the firmware (W-45): no byte is lost or reordered and
+the firmware's own timing is unchanged; the guest clock, however, jumps when QEMU resumes. Diagnostic trace lists of the firmware machine are trimmed to bound memory; emulation
 state is not touched.
 """
 from __future__ import annotations
@@ -96,4 +97,5 @@ class McuRelay(threading.Thread):
         return {'connected': self.connected, 'guest_to_mcu_bytes': sent, 'mcu_to_guest_bytes': received,
                 'firmware_instructions': self.vm.instructions, 'firmware_end': self.vm.end,
                 'unsupported_accesses': len(self.vm.unknown), 'trace_entries_trimmed': self.trimmed,
+                'host_stalls': len(self.vm.host_stalls), 'host_stall_events': self.vm.host_stalls[:100],
                 'error': self.error, 'log': self.log[:2000]}

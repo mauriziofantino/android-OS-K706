@@ -364,6 +364,7 @@ class Machine(Board):
         self.gpio_reads = Counter()
         self.mmio_histogram = Counter()
         self.boot = False
+        self.host_stalls = []                # [{'instructions', 'stall_s'}]: host suspended or starved (W-45)
 
     def mark(self, name):
         self.timeline.setdefault(name, self.instructions)
@@ -592,22 +593,36 @@ class Machine(Board):
             self.breadcrumbs.append(hex(addr))
         self.latest_pc = addr
 
+    CPU_BUDGET_S = 60.0       # CPU time of the calling thread per advance(); a suspended host uses none
+    HOST_STALL_S = 5.0        # wall time beyond thread CPU time in one slice that is recorded as a host stall
+
     def advance(self, visits):
+        """Run `visits` more instructions (W-45, KNOWN_ISSUES 59).
+
+        A call is bounded by the CPU time of the calling thread, not by wall time, so a host that is suspended
+        or starved only pauses the emulation; such a pause is recorded in host_stalls. Unicorn gets no timeout
+        either: an asynchronous stop can land after an instruction was counted by step() but before it ran,
+        which would shift the instruction count that drives the timer and UART models. The instruction budget
+        in step() bounds every slice."""
         if self.unknown or self.reason:
             return
         self.limit = self.instructions + visits
         pc = self.pc() | 1 if self.boot else self.reset
         self.boot = True
-        deadline = time.monotonic() + 60
+        budget = time.thread_time() + self.CPU_BUDGET_S
         self.end = 'running'
         while self.end == 'running':
-            if time.monotonic() > deadline:
-                self.end = 'host timeout'
+            if time.thread_time() > budget:
+                self.end = 'cpu budget'
                 return
             self.next_irq = None
             self.returning = False
+            wall, cpu = time.monotonic(), time.thread_time()
             try:
-                self.uc.emu_start(pc, 0, timeout=30000000)
+                self.uc.emu_start(pc, 0)
+                stall = (time.monotonic() - wall) - (time.thread_time() - cpu)
+                if stall > self.HOST_STALL_S:
+                    self.host_stalls.append({'instructions': self.instructions, 'stall_s': round(stall, 1)})
                 if self.unknown or self.end != 'running':
                     break
                 if self.returning:
@@ -615,7 +630,7 @@ class Machine(Board):
                 elif self.next_irq is not None:
                     pc = self.enter(self.next_irq)
                 else:
-                    self.end = 'unexpected return or timeout'
+                    self.end = 'unexpected return'
             except (Unsupported, uc.UcError) as error:
                 if not self.unknown:
                     self.end = 'unsupported'

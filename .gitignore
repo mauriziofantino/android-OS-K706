@@ -64,6 +64,9 @@
 # W-33: authored guest-side graphics test source (built into Local/gfx/build, never committed as a binary).
 !/Tests/graphics/*.c
 
+# W-39 C: authored A10_EMU guest helper sources (built into Local/k706-qemu/guest, never committed as binaries).
+!/Emulation/guest/*.c
+
 # Never include local execution evidence or acquired assets.
 **/*.img
 **/*.bin

@@ -46,6 +46,14 @@
  * matches a kernel booted with "sprd,initial-stop-state".
  * Registers without a rule are plain storage; the first access to each of
  * them is logged as unimplemented.
+ * Testbench viewing aids (properties, default off, no effect on the guest):
+ * "console-rotation" (0/90/180/270) turns the composed panel image counter-
+ * clockwise on the QEMU console: 90 shows the K706's 720x1280 portrait scan-out
+ * as the 1280x720 landscape picture the user sees (Android renders landscape
+ * and the original SurfaceFlinger turns it into the panel, QF property
+ * persist.sys.qf.sf.hwrotation=90). "lazy-redraw" recomposes the console only
+ * after a latched register update (at least every SPRD_DPU_LAZY_MAX_SKIPS
+ * refreshes), so an interactive window does not recompose idle frames.
  *
  * Copyright (c) 2026 K706 NEXT Engineering
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -80,6 +88,7 @@ enum {
 #define REG(s, off)         ((s)->regs[(off) / 4])
 #define LAYER(s, i, off)    REG(s, SPRD_DPU_LAYER0 + (i) * SPRD_DPU_LAYER_STRIDE + (off))
 #define MMU(s, off)         REG(s, SPRD_DPU_MMU + (off))
+#define SPRD_DPU_LAZY_MAX_SKIPS 15
 
 static void sprd_dpu_warn(SPRDDPUState *s, int which, const char *fmt, ...)
     G_GNUC_PRINTF(3, 4);
@@ -474,11 +483,45 @@ static void sprd_dpu_draw_layer(SPRDDPUState *s, int i, uint32_t *fb,
     }
 }
 
+/* Copy the composed panel image to the console turned counter-clockwise. */
+static void sprd_dpu_rotate(SPRDDPUState *s, const uint32_t *src, int width,
+                            int height, DisplaySurface *surface)
+{
+    uint32_t *dst = surface_data(surface);
+    int stride = surface_stride(surface) / 4;
+    int out_w = surface_width(surface), out_h = surface_height(surface);
+    int x, y, px, py;
+
+    for (y = 0; y < out_h; y++) {
+        uint32_t *line = dst + y * stride;
+
+        for (x = 0; x < out_w; x++) {
+            switch (s->console_rotation) {
+            case 90:
+                px = width - 1 - y;
+                py = x;
+                break;
+            case 180:
+                px = width - 1 - x;
+                py = height - 1 - y;
+                break;
+            default:                                /* 270 */
+                px = y;
+                py = height - 1 - x;
+                break;
+            }
+            line[x] = src[py * width + px];
+        }
+    }
+}
+
 static bool sprd_dpu_update_display(void *opaque)
 {
     SPRDDPUState *s = SPRD_DPU(opaque);
     uint32_t size = REG(s, SPRD_DPU_PANEL_SIZE);
     int width = size & 0xffff, height = size >> 16;
+    bool turned = s->console_rotation == 90 || s->console_rotation == 270;
+    int out_w = turned ? height : width, out_h = turned ? width : height;
     DisplaySurface *surface;
     uint32_t *fb;
     int stride, row, col, i;
@@ -487,17 +530,38 @@ static bool sprd_dpu_update_display(void *opaque)
         return true;
     }
     surface = qemu_console_surface(s->con);
-    if (!surface || surface_width(surface) != width ||
-        surface_height(surface) != height) {
-        qemu_console_resize(s->con, width, height);
+    if (!surface || surface_width(surface) != out_w ||
+        surface_height(surface) != out_h) {
+        qemu_console_resize(s->con, out_w, out_h);
         surface = qemu_console_surface(s->con);
+        s->force_redraw = true;
     }
     if (surface_bits_per_pixel(surface) != 32) {
         sprd_dpu_warn(s, WARN_DEPTH, "console surface is not 32 bpp; no scan-out");
         return true;
     }
-    fb = surface_data(surface);
-    stride = surface_stride(surface) / 4;
+    if (s->lazy_redraw && !s->force_redraw && s->updates == s->drawn_updates &&
+        s->lazy_skips < SPRD_DPU_LAZY_MAX_SKIPS) {
+        s->lazy_skips++;
+        return true;
+    }
+    s->force_redraw = false;
+    s->lazy_skips = 0;
+    s->drawn_updates = s->updates;
+    if (s->console_rotation) {
+        size_t pixels = (size_t)width * height;
+
+        if (s->panel_fb_pixels != pixels) {
+            g_free(s->panel_fb);
+            s->panel_fb = g_new(uint32_t, pixels);
+            s->panel_fb_pixels = pixels;
+        }
+        fb = s->panel_fb;
+        stride = width;
+    } else {
+        fb = surface_data(surface);
+        stride = surface_stride(surface) / 4;
+    }
     for (row = 0; row < height; row++) {
         for (col = 0; col < width; col++) {
             fb[row * stride + col] = 0xff000000u |
@@ -511,12 +575,16 @@ static bool sprd_dpu_update_display(void *opaque)
             }
         }
     }
-    qemu_console_update(s->con, 0, 0, width, height);
+    if (s->console_rotation) {
+        sprd_dpu_rotate(s, fb, width, height, surface);
+    }
+    qemu_console_update(s->con, 0, 0, out_w, out_h);
     return true;
 }
 
 static void sprd_dpu_invalidate_display(void *opaque)
 {
+    SPRD_DPU(opaque)->force_redraw = true;
 }
 
 static const GraphicHwOps sprd_dpu_gfx_ops = {
@@ -552,6 +620,10 @@ static void sprd_dpu_realize(DeviceState *dev, Error **errp)
         error_setg(errp, TYPE_SPRD_DPU ": the 'memory' link must be set");
         return;
     }
+    if (s->console_rotation % 90 || s->console_rotation > 270) {
+        error_setg(errp, TYPE_SPRD_DPU ": console-rotation must be 0, 90, 180 or 270");
+        return;
+    }
     address_space_init(&s->dma_as, s->dma_mr, TYPE_SPRD_DPU "-dma");
     memory_region_init_io(&s->iomem, OBJECT(dev), &sprd_dpu_ops, s,
                           TYPE_SPRD_DPU, SPRD_DPU_MMIO_SIZE);
@@ -569,12 +641,20 @@ static void sprd_dpu_unrealize(DeviceState *dev)
 
     timer_free(s->frame_timer);
     g_free(s->reported);
+    g_free(s->panel_fb);
+}
+
+static int sprd_dpu_post_load(void *opaque, int version_id)
+{
+    SPRD_DPU(opaque)->force_redraw = true;
+    return 0;
 }
 
 static const VMStateDescription vmstate_sprd_dpu = {
     .name = TYPE_SPRD_DPU,
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = sprd_dpu_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, SPRDDPUState, SPRD_DPU_MMIO_SIZE / 4),
         VMSTATE_BOOL(running, SPRDDPUState),
@@ -588,6 +668,8 @@ static const VMStateDescription vmstate_sprd_dpu = {
 static const Property sprd_dpu_properties[] = {
     DEFINE_PROP_UINT32("dpi-clock-hz", SPRDDPUState, dpi_clock_hz, 0),
     DEFINE_PROP_BOOL("boot-running", SPRDDPUState, boot_running, false),
+    DEFINE_PROP_UINT32("console-rotation", SPRDDPUState, console_rotation, 0),
+    DEFINE_PROP_BOOL("lazy-redraw", SPRDDPUState, lazy_redraw, false),
     DEFINE_PROP_LINK("memory", SPRDDPUState, dma_mr, TYPE_MEMORY_REGION,
                      MemoryRegion *),
 };

@@ -17,6 +17,10 @@
 OBJECT_DECLARE_SIMPLE_TYPE(SPRDUARTState, SPRD_UART)
 
 #define SPRD_UART_FIFO_SIZE 128
+#define SPRD_UART_BRIDGE_BUF 1024   /* input-bridge packets waiting for FIFO room */
+#define SPRD_UART_BRIDGE_PACKET 8
+
+struct QemuInputHandlerState;
 
 struct SPRDUARTState {
     SysBusDevice parent_obj;
@@ -39,6 +43,23 @@ struct SPRDUARTState {
     uint64_t tx_bytes;
     uint64_t rx_bytes;
     bool iclr_read_logged;  /* not migrated: diagnostic only */
+
+    /*
+     * Testbench input bridge (property "input-bridge", K706 NEXT demo; not a
+     * SoC feature): QEMU pointer and keyboard events become 8-byte packets on
+     * the receive side of this UART, read by a guest daemon.
+     */
+    bool input_bridge;
+    struct QemuInputHandlerState *bridge_hs;
+    int32_t bridge_x;       /* last absolute position, 0..INPUT_EVENT_ABS_MAX */
+    int32_t bridge_y;
+    bool bridge_touch;      /* left button held */
+    bool bridge_moved;      /* not migrated: within one event batch */
+    bool bridge_changed;    /* not migrated: within one event batch */
+    uint8_t bridge_buf[SPRD_UART_BRIDGE_BUF];
+    uint32_t bridge_len;
+    uint64_t bridge_packets;
+    uint64_t bridge_dropped;
 };
 
 #endif

@@ -22,6 +22,23 @@
  * unimplemented and read as zero. ICLR (write-1-to-clear) reads as zero and is logged
  * once: the original driver reads it for a read-modify-write (E-S3-UART-ICLR).
  *
+ * Testbench input bridge ("input-bridge", default off; K706 NEXT demo, not a
+ * feature of the SoC): the UART registers a QEMU input handler and queues one
+ * 8-byte packet per event batch on its own receive side, for the guest daemon
+ * Emulation/guest/k706_touchd.c:
+ *   0 0xa5
+ *   1 type: 1 = pointer, 2 = key
+ *   2 pointer: bit 0 = touching (left button held), bit 7 = movement only;
+ *     key: 1 = down, 0 = up
+ *   3-4 pointer: x, key: Linux key code (big endian)
+ *   5-6 pointer: y (big endian); key: 0
+ *   7 (sum of bytes 1..6) & 0xff
+ * x and y are absolute console coordinates, 0..0x7fff. A pointer packet is
+ * sent when the left button changes and for every movement while it is held;
+ * the right button is sent as the key KEY_BACK. Packets wait in a 1 KiB
+ * buffer while the FIFO is full; when that fills, movement packets are dropped
+ * first and counted, button and key packets are kept.
+ *
  * Copyright (c) 2026 K706 NEXT Engineering
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -36,6 +53,7 @@
 #include "migration/vmstate.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "ui/input.h"
 
 #define R_TXD   0x00
 #define R_RXD   0x04
@@ -57,6 +75,14 @@
 #define LSR_OE       (1u << 4)
 #define LSR_BI       (1u << 7)
 #define LSR_TX_OVER  (1u << 15)     /* TX FIFO empty: transmission is over */
+
+#define BRIDGE_SYNC     0xa5
+#define BRIDGE_POINTER  1
+#define BRIDGE_KEY      2
+#define BRIDGE_KEY_BACK 158         /* Linux KEY_BACK */
+
+static void sprd_uart_update(SPRDUARTState *s);
+static void sprd_uart_arm_timeout(SPRDUARTState *s);
 
 static unsigned sprd_uart_rx_threshold(SPRDUARTState *s)
 {
@@ -135,6 +161,131 @@ static void sprd_uart_timeout(void *opaque)
     }
 }
 
+/* ---------------------------------------------------------------- input bridge */
+
+/* Move whole waiting packets into the receive FIFO while they fit. */
+static void sprd_uart_bridge_flush(SPRDUARTState *s)
+{
+    uint32_t moved = 0;
+
+    while (s->bridge_len - moved >= SPRD_UART_BRIDGE_PACKET &&
+           fifo8_num_free(&s->rx_fifo) >= SPRD_UART_BRIDGE_PACKET) {
+        fifo8_push_all(&s->rx_fifo, s->bridge_buf + moved, SPRD_UART_BRIDGE_PACKET);
+        s->rx_bytes += SPRD_UART_BRIDGE_PACKET;
+        moved += SPRD_UART_BRIDGE_PACKET;
+    }
+    if (moved) {
+        s->bridge_len -= moved;
+        memmove(s->bridge_buf, s->bridge_buf + moved, s->bridge_len);
+        sprd_uart_arm_timeout(s);
+        sprd_uart_update(s);
+    }
+}
+
+/* Keep only button and key packets (movement is superseded by later packets). */
+static void sprd_uart_bridge_compact(SPRDUARTState *s)
+{
+    uint32_t in, out = 0;
+
+    for (in = 0; in + SPRD_UART_BRIDGE_PACKET <= s->bridge_len; in += SPRD_UART_BRIDGE_PACKET) {
+        uint8_t *packet = s->bridge_buf + in;
+        bool motion = packet[1] == BRIDGE_POINTER && (packet[2] & 0x80);
+
+        if (motion) {
+            s->bridge_dropped++;
+            continue;
+        }
+        memmove(s->bridge_buf + out, packet, SPRD_UART_BRIDGE_PACKET);
+        out += SPRD_UART_BRIDGE_PACKET;
+    }
+    s->bridge_len = out;
+}
+
+static void sprd_uart_bridge_send(SPRDUARTState *s, uint8_t type, uint8_t flags,
+                                  uint16_t a, uint16_t b, bool motion)
+{
+    uint8_t packet[SPRD_UART_BRIDGE_PACKET] = {
+        BRIDGE_SYNC, type, flags, a >> 8, a & 0xff, b >> 8, b & 0xff, 0
+    };
+    int i;
+
+    for (i = 1; i < 7; i++) {
+        packet[7] += packet[i];
+    }
+    if (s->bridge_len + SPRD_UART_BRIDGE_PACKET > sizeof(s->bridge_buf)) {
+        if (motion) {
+            s->bridge_dropped++;
+            return;
+        }
+        sprd_uart_bridge_compact(s);
+        if (s->bridge_len + SPRD_UART_BRIDGE_PACKET > sizeof(s->bridge_buf)) {
+            s->bridge_dropped++;
+            return;
+        }
+    }
+    /* bit 7 of the flags only marks movement inside the waiting buffer */
+    memcpy(s->bridge_buf + s->bridge_len, packet, SPRD_UART_BRIDGE_PACKET);
+    if (motion) {
+        s->bridge_buf[s->bridge_len + 2] |= 0x80;
+        s->bridge_buf[s->bridge_len + 7] += 0x80;
+    }
+    s->bridge_len += SPRD_UART_BRIDGE_PACKET;
+    s->bridge_packets++;
+    sprd_uart_bridge_flush(s);
+}
+
+static void sprd_uart_bridge_event(DeviceState *dev, QemuConsole *src,
+                                   QemuInputEvent *evt)
+{
+    SPRDUARTState *s = SPRD_UART(dev);
+
+    switch (evt->type) {
+    case INPUT_EVENT_KIND_ABS:
+        if (evt->abs.axis == INPUT_AXIS_X) {
+            s->bridge_x = evt->abs.value;
+        } else if (evt->abs.axis == INPUT_AXIS_Y) {
+            s->bridge_y = evt->abs.value;
+        }
+        s->bridge_moved = true;
+        break;
+    case INPUT_EVENT_KIND_BTN:
+        if (evt->btn.button == INPUT_BUTTON_LEFT && evt->btn.down != s->bridge_touch) {
+            s->bridge_touch = evt->btn.down;
+            s->bridge_changed = true;
+        } else if (evt->btn.button == INPUT_BUTTON_RIGHT) {
+            sprd_uart_bridge_send(s, BRIDGE_KEY, evt->btn.down, BRIDGE_KEY_BACK, 0, false);
+        }
+        break;
+    case INPUT_EVENT_KIND_KEY:
+        sprd_uart_bridge_send(s, BRIDGE_KEY, evt->key.down, evt->key.key, 0, false);
+        break;
+    default:
+        break;
+    }
+}
+
+static void sprd_uart_bridge_sync(DeviceState *dev)
+{
+    SPRDUARTState *s = SPRD_UART(dev);
+    bool changed = s->bridge_changed;
+    bool motion = s->bridge_moved && s->bridge_touch && !changed;
+
+    if (changed || motion) {
+        sprd_uart_bridge_send(s, BRIDGE_POINTER, s->bridge_touch ? 1 : 0,
+                              MIN(MAX(s->bridge_x, 0), INPUT_EVENT_ABS_MAX),
+                              MIN(MAX(s->bridge_y, 0), INPUT_EVENT_ABS_MAX), motion);
+    }
+    s->bridge_changed = false;
+    s->bridge_moved = false;
+}
+
+static const QemuInputHandler sprd_uart_bridge_handler = {
+    .name  = "K706 testbench touch bridge (sprd-uart)",
+    .mask  = INPUT_EVENT_MASK_ABS | INPUT_EVENT_MASK_BTN | INPUT_EVENT_MASK_KEY,
+    .event = sprd_uart_bridge_event,
+    .sync  = sprd_uart_bridge_sync,
+};
+
 static uint64_t sprd_uart_read(void *opaque, hwaddr offset, unsigned size)
 {
     SPRDUARTState *s = SPRD_UART(opaque);
@@ -145,6 +296,9 @@ static uint64_t sprd_uart_read(void *opaque, hwaddr offset, unsigned size)
         if (!fifo8_is_empty(&s->rx_fifo)) {
             value = fifo8_pop(&s->rx_fifo);
             qemu_chr_fe_accept_input(&s->chr);
+            if (s->input_bridge) {
+                sprd_uart_bridge_flush(s);
+            }
         } else {
             qemu_log_mask(LOG_GUEST_ERROR, "sprd-uart: RXD read with empty FIFO\n");
         }
@@ -310,6 +464,7 @@ static void sprd_uart_reset(DeviceState *dev)
     s->ctl2 = 0;
     s->clkd0 = 0;
     s->clkd1 = 0;
+    s->bridge_len = 0;
     fifo8_reset(&s->rx_fifo);
     timer_del(s->rx_timeout);
     sprd_uart_update(s);
@@ -330,6 +485,9 @@ static void sprd_uart_finalize(Object *obj)
 {
     SPRDUARTState *s = SPRD_UART(obj);
 
+    if (s->bridge_hs) {
+        qemu_input_handler_unregister(s->bridge_hs);
+    }
     timer_free(s->rx_timeout);
     fifo8_destroy(&s->rx_fifo);
 }
@@ -340,7 +498,33 @@ static void sprd_uart_realize(DeviceState *dev, Error **errp)
 
     qemu_chr_fe_set_handlers(&s->chr, sprd_uart_can_receive, sprd_uart_receive,
                              sprd_uart_event, NULL, s, NULL, true);
+    if (s->input_bridge) {
+        s->bridge_hs = qemu_input_handler_register(dev, &sprd_uart_bridge_handler);
+        qemu_input_handler_activate(s->bridge_hs);
+    }
 }
+
+static bool sprd_uart_bridge_needed(void *opaque)
+{
+    return SPRD_UART(opaque)->input_bridge;
+}
+
+static const VMStateDescription vmstate_sprd_uart_bridge = {
+    .name = TYPE_SPRD_UART "/input-bridge",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = sprd_uart_bridge_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_INT32(bridge_x, SPRDUARTState),
+        VMSTATE_INT32(bridge_y, SPRDUARTState),
+        VMSTATE_BOOL(bridge_touch, SPRDUARTState),
+        VMSTATE_UINT32(bridge_len, SPRDUARTState),
+        VMSTATE_UINT8_ARRAY(bridge_buf, SPRDUARTState, SPRD_UART_BRIDGE_BUF),
+        VMSTATE_UINT64(bridge_packets, SPRDUARTState),
+        VMSTATE_UINT64(bridge_dropped, SPRDUARTState),
+        VMSTATE_END_OF_LIST()
+    },
+};
 
 static const VMStateDescription vmstate_sprd_uart = {
     .name = TYPE_SPRD_UART,
@@ -361,11 +545,16 @@ static const VMStateDescription vmstate_sprd_uart = {
         VMSTATE_UINT64(rx_bytes, SPRDUARTState),
         VMSTATE_END_OF_LIST()
     },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_sprd_uart_bridge,
+        NULL
+    },
 };
 
 static const Property sprd_uart_properties[] = {
     DEFINE_PROP_CHR("chardev", SPRDUARTState, chr),
     DEFINE_PROP_UINT32("clock-frequency", SPRDUARTState, clock_hz, 26000000),
+    DEFINE_PROP_BOOL("input-bridge", SPRDUARTState, input_bridge, false),
 };
 
 static void sprd_uart_class_init(ObjectClass *oc, const void *data)

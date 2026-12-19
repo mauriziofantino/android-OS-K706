@@ -21,6 +21,10 @@
  *   0x62200000  MM AHB global registers (syscon)                              original
  *   0x70000000  SPRD UART0, ttyS0 (MCU link, serial 0), GIC SPI 2             original
  *   0x70100000  SPRD UART1, ttyS1 (console, serial 1), GIC SPI 3              original
+ *   0x70f00000  SPRD UART with input bridge, GIC SPI 9, only with             TESTBENCH
+ *               -machine k706,touch-bridge=on (K706 NEXT demo: mouse and
+ *               keyboard of the QEMU window for a guest uinput daemon; the
+ *               address and interrupt are unused by the original device tree)
  *   0x71400000  UNISOC SDHC r11p1 (eMMC: -drive if=sd,index=0), GIC SPI 10    original
  *               vendor registers at 0x71400200
  *   0x80000000  DRAM (-m)                                                     original
@@ -70,6 +74,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(K706MachineState, K706_MACHINE)
 struct K706MachineState {
     MachineState parent_obj;
     DeviceState *gic;
+    bool touch_bridge;
 };
 
 #define K706_SECURE_ROM         0x00000000
@@ -110,6 +115,7 @@ struct K706MachineState {
 #define K706_PD_MM_STATUS_MASK  0x00ff0000
 #define K706_UART0              0x70000000
 #define K706_UART1              0x70100000
+#define K706_UART_BRIDGE        0x70f00000      /* testbench only, see touch-bridge */
 #define K706_SDHC_EMMC          0x71400000
 #define K706_SDHC_VENDOR        (K706_SDHC_EMMC + 0x200)
 #define K706_DRAM               0x80000000ULL
@@ -118,6 +124,7 @@ struct K706MachineState {
 #define K706_NUM_SPIS           256
 #define K706_SPI_UART0          2
 #define K706_SPI_UART1          3
+#define K706_SPI_UART_BRIDGE    9               /* unused by the original device tree */
 #define K706_SPI_SDHC_EMMC      10
 #define K706_SPI_GSP            26
 #define K706_SPI_DPU            27
@@ -193,6 +200,22 @@ static void k706_create_sprd_uart(K706MachineState *kms, hwaddr base, int spi,
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, qdev_get_gpio_in(kms->gic, spi));
+}
+
+/*
+ * Testbench input UART (touch-bridge=on): the model's input bridge turns the
+ * pointer and keyboard of the QEMU window into packets on its receive side.
+ * The original K706 has an I2C touch controller instead, which has no model.
+ */
+static void k706_create_touch_bridge(K706MachineState *kms)
+{
+    DeviceState *dev = qdev_new(TYPE_SPRD_UART);
+
+    qdev_prop_set_bit(dev, "input-bridge", true);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, K706_UART_BRIDGE);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                       qdev_get_gpio_in(kms->gic, K706_SPI_UART_BRIDGE));
 }
 
 /*
@@ -374,7 +397,20 @@ static void k706_init(MachineState *machine)
     k706_create_display(kms, sysmem);
     k706_create_sprd_uart(kms, K706_UART0, K706_SPI_UART0, serial_hd(0));
     k706_create_sprd_uart(kms, K706_UART1, K706_SPI_UART1, serial_hd(1));
+    if (kms->touch_bridge) {
+        k706_create_touch_bridge(kms);
+    }
     k706_create_emmc(kms);
+}
+
+static bool k706_get_touch_bridge(Object *obj, Error **errp)
+{
+    return K706_MACHINE(obj)->touch_bridge;
+}
+
+static void k706_set_touch_bridge(Object *obj, bool value, Error **errp)
+{
+    K706_MACHINE(obj)->touch_bridge = value;
 }
 
 static void k706_class_init(ObjectClass *oc, const void *data)
@@ -399,6 +435,12 @@ static void k706_class_init(ObjectClass *oc, const void *data)
     mc->minimum_page_bits = 12;
     mc->block_default_type = IF_SD;
     mc->no_cdrom = 1;
+    object_class_property_add_bool(oc, "touch-bridge", k706_get_touch_bridge,
+                                   k706_set_touch_bridge);
+    object_class_property_set_description(oc, "touch-bridge",
+        "Testbench input UART at 0x70f00000 (GIC SPI 9) whose input bridge "
+        "carries the QEMU window's mouse and keyboard (K706 NEXT demo; not on "
+        "the original SoC)");
 }
 
 static const TypeInfo k706_machine_info = {

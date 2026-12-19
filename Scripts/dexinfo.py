@@ -168,9 +168,13 @@ class Dex:
 
 def load(path):
     path = Path(path)
-    data = path.read_bytes()
+    return from_bytes(path.read_bytes(), path.name)
+
+
+def from_bytes(data, label='classes.dex'):
+    """Dex files of a .dex file or of a jar/apk given as bytes."""
     if data[:4] == b'dex\n':
-        return [Dex(data, path.name)]
+        return [Dex(data, label)]
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         names = sorted((n for n in archive.namelist() if n.startswith('classes') and n.endswith('.dex')),
                        key=lambda n: (len(n), n))

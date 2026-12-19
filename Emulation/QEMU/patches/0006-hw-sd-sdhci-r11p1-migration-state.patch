@@ -1,0 +1,48 @@
+From: K706 NEXT Engineering <k706-engineering@localhost.invalid>
+Subject: [PATCH 6/6] hw/sd: migrate the UNISOC SDHC r11p1 vendor state
+
+The r11p1 controller (patch 0002) inherited the standard SDHCI migration
+state, which does not hold its vendor register window or its 32-bit block
+count. A saved testbench state (savevm or migrate to a file, K706 NEXT
+demo) then resumed with those registers at zero. They are now migrated
+together with the standard state.
+
+SPDX-License-Identifier: GPL-2.0-or-later
+---
+diff --git a/hw/sd/sdhci.c b/hw/sd/sdhci.c
+--- a/hw/sd/sdhci.c
++++ b/hw/sd/sdhci.c
+@@ -2351,15 +2351,33 @@
+     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &sp->vendor_mr);
+ }
+ 
++/*
++ * K706 NEXT: the vendor registers and the 32-bit block count of the r11p1
++ * are migrated with the standard SDHCI state, so a saved testbench state
++ * (savevm / migrate) resumes with the controller as the kernel left it.
++ */
++static const VMStateDescription sprd_sdhc_vmstate = {
++    .name = TYPE_SPRD_SDHC_R11,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_STRUCT(parent_obj, SPRDSDHCState, 1, sdhci_vmstate, SDHCIState),
++        VMSTATE_UINT32_ARRAY(vendor, SPRDSDHCState, SPRD_SDHC_VENDOR_SIZE / 4),
++        VMSTATE_UINT32(blkcnt32, SPRDSDHCState),
++        VMSTATE_END_OF_LIST()
++    },
++};
++
+ static const Property sprd_sdhc_properties[] = {
+     DEFINE_PROP_UINT16("hcver", SPRDSDHCState, hcver, 0x0004),
+ };
+ 
+ static void sprd_sdhc_class_init(ObjectClass *oc, const void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(oc);
+     SPRDSDHCClass *sc = SPRD_SDHC_CLASS(oc);
+ 
+     device_class_set_parent_realize(dc, sprd_sdhc_realize, &sc->parent_realize);
+     device_class_set_props(dc, sprd_sdhc_properties);
++    dc->vmsd = &sprd_sdhc_vmstate;
+ }

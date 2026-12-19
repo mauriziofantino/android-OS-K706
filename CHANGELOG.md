@@ -1,5 +1,36 @@
 # Change log
 
+## 0.3.11 · 2026-12-19 UTC · checkpoint 3n-a (W-45, W-43, W-39 C, interactive demo infrastructure)
+
+- W-45 (KNOWN_ISSUES 59, fixed): `MCU/runtime.py` runs the firmware in slices bounded by the CPU time of the
+  emulation thread instead of a wall-clock timeout, so a suspended host only pauses the original QF05 firmware; host
+  stalls are recorded (`host_stalls` in the relay summary). Negative control on the old code (ends `host timeout`,
+  relay connection lost) and positive tests: identical TX bytes, instruction counts, registers and SRAM with a
+  simulated 120 s stall; the relay survives the stall.
+- A10_EMU `watchdog-scale` (W-43, authorised 19 Dec): in the original `services.odex` the two A64 MOVZ that load
+  `Watchdog.DEFAULT_TIMEOUT` (`Watchdog.<init>()` for its seven HandlerCheckers and `addThread(Handler)`) load
+  60 s x multiplier rounded up to one MOVZ (`--watchdog-multiplier`, default 5: 327,680 ms); 6 bytes in 2 blocks of
+  the system partition; CHECK_INTERVAL, WAITED_HALF and the kill are unchanged. `Scripts/oatinfo.py` (OAT 170 reader)
+  proves the sites lie in those methods and are the only MOVZ #60000 of the class.
+- A10_EMU `init-sockbuf` (W-39 option C, authorised 19 Dec): `/k706-sockbuf` (freestanding AArch64,
+  `Emulation/guest/k706_sockbuf.c`, built reproducibly by `Emulation/guest/build.py` with LLVM) runs as rdinit before
+  the original `/init` from a second gzip cpio appended to the original ramdisk; it raises `net.core.wmem_default`
+  to 8 MiB, measures and logs the effect and executes `/init`; a vendor rc restores the original default on
+  early-init. Measured on the original kernel: default 229376, a SEQPACKET pair queues 299 messages of 128 bytes,
+  with 8 MiB 10,923 (36.5x). Static proof that the original init never sets SO_SNDBUF (one setsockopt, SO_PASSCRED;
+  both socket pairs SEQPACKET|CLOEXEC).
+- Interactive demo infrastructure (W-46): QEMU build with SDL (sdl2-compat + SDL3 staged); `k706` machine option
+  `touch-bridge` (testbench input UART at 0x70f00000, SPI 9) with the `sprd-uart` input bridge; DPU console
+  rotation (1280x720 landscape) and lazy redraw; migration state for `sprd-glb` and the SDHC r11p1 (patch 0006), so
+  every k706 device migrates; A10_EMU `touch-bridge` (`k706-touchd`: uinput touchscreen + keys); `stock.py
+  --demo-snapshot` (RAM and device state through a loopback socket into a file: QEMU's `file:` URI fails on Windows,
+  KNOWN_ISSUES 60), `--qemu-stage`, `--run-overlay`, live console mirror; `Emulation/demo.py` and
+  `Scripts/k706-demo.ps1` (start, stop, restore, status). Mechanism verified on a real guest (snapshot of 129 MB in
+  5.7 s, session ready in 14.6 s, Android boot continues; `ttyS3` registered by the original kernel).
+- Tests: public 52/52 (MOVZ timeout encoding, newc entries, rc contents, bridge protocol on both sides, patch 0006
+  contract, vmstate file round trip, PNG writer, boot arguments); lab: Watchdog sites in the original odex, new vendor
+  files, ramdisk unpacking as the kernel does it, original init send-buffer premise, QEMU demo-device receipt.
+
 ## 0.3.10 · 2026-12-19 UTC · checkpoint 3m (A10_EMU runs 2–5, QEMU eMMC and power fixes)
 
 - QEMU patch 0004 (W-40): a block-addressed eMMC erases, trims and discards with `blk_pwrite_zeroes(BDRV_REQ_MAY_UNMAP)` instead of writing every block; extended qtest erase suite in `k706qemu.py test`.

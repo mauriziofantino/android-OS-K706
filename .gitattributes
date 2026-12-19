@@ -14,3 +14,4 @@
 *.lock text eol=lf
 *.S text eol=lf
 meson.build text eol=lf
+*.ps1 text eol=lf
