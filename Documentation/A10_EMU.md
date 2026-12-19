@@ -261,7 +261,7 @@ minutes, interactions only after boot completion, the W-41 step unconditionally)
 
 | Checkpoint | Result | Evidence |
 |---|---|---|
-| Storage (W-44) | Average host read request 45,163 bytes (third run: 639); zygote preload 684 → 808 s (second run: 644 → 2,079 s). Early milestones are not faster (second-stage init 14 s, `mount_all` 540 s, zygote 575 s, boot animation 886 s; other programs used about 45 % of the host CPU) | E-A10-BOOT4 |
+| Storage (W-44) | Average host read request 45,163 bytes (third run: 639). The boot is not faster: class preloading of the first zygote 69.0 s (second run: 74.2 s), and the early milestones are not earlier (second-stage init 14 s, `mount_all` 540 s, zygote 575 s, boot animation 886 s; other programs used about 45 % of the host CPU) | E-A10-BOOT4 |
 | S8 | **Not reached.** system_server started seven times (`sys.system_server.start_count`); six Watchdog entries; the logged kill has the main thread in `IVold.remountUid` from `StorageManagerService.remountUidExternalStorage`, the phase of the second run. This build pauses the main-thread check during PackageManagerService construction and dexopt (`Pausing HandlerChecker: main thread for reason: dexopt`) | E-A10-BOOT4 |
 | init | Answered every probe until 5,509 s, but each `setprop` took 10–36 s; deadlocked between 5,509 and 6,196 s (keymaster and USB loops stop at 5,989 and 5,971 s, later probes killed after 30 s, threads in `__skb_wait_for_more_packets` and `sock_alloc_send_pskb`) | E-A10-BOOT4 |
 | quiet-services | None of the six started | E-A10-BOOT4 |
@@ -269,8 +269,8 @@ minutes, interactions only after boot completion, the W-41 step unconditionally)
 | S9–S11 | No QF binder service at the snapshot (the system_server instance alive then was still starting); `ttyS0` tx 0, rx 0; relay 33 bytes from the firmware, 0 from the guest; boot animation frames changing until 7,100 s | E-A10-BOOT4 |
 | Host | The PC entered Modern Standby at 15:44–15:51 local; afterwards the MCU relay stopped on its Unicorn wall-clock timeout (KNOWN_ISSUES 59); `stock.py --keep-awake` added | E-A10-HOST-STANDBY |
 
-Outcome of runs 2–4: storage is no longer the limit; the last start-up phase of system_server is CPU bound under
-TCG and exceeds the fixed 60 s Watchdog budget of Android 10, and every kill starts a restart wave that can trip
+Outcome of runs 2–4: with 4 vCPUs the boot is CPU bound, not storage bound (patch 0005 changes the request
+pattern, not the milestones); the last start-up phase of system_server is CPU bound under TCG and exceeds the fixed 60 s Watchdog budget of Android 10, and every kill starts a restart wave that can trip
 the original init's deadlock. Android 12 and later scale the Watchdog with `ro.hw_timeout_multiplier` for slow or
 emulated hardware (the mechanism the Android 16 bench will use); Android 10 has none. Reaching S8 here therefore
 needs a decision: an A10_EMU adaptation that scales the Watchdog timeout, or a faster (ARM64 KVM) host.

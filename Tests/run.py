@@ -2282,7 +2282,8 @@ class A10EmuReceiptTests(unittest.TestCase):
         self.assertLess(third['saved_state']['bytes'], 100 << 20)
 
     def test_fourth_run_read_ahead_and_watchdog(self):
-        """E-A10-BOOT4: patch 0005 shortens the storage-bound preload; S8 still fails on the Watchdog (KI 57)."""
+        """E-A10-BOOT4: patch 0005 changes the read pattern, the CPU-bound boot is not faster; S8 still fails on the
+        Watchdog (KI 57)."""
         runs = {run['token']: run for run in self.runs}
         second, fourth = (runs.get('a10emu/k706-1797670055568575300/'), runs.get('a10emu/k706-1797685433161336500/'))
         if not second or not fourth:
@@ -2294,13 +2295,10 @@ class A10EmuReceiptTests(unittest.TestCase):
             names = sorted(n for n in self.names if n.startswith(run['token'] + 'data/local/tmp/k706-logcat.txt'))
             return ''.join(self.archive.read(n).decode('utf-8', 'replace') for n in names)
 
-        def preload(run):
-            text = logcat(run)
-            start = min(int(v) for v in re.findall(r' I boot_progress_preload_start: (\d+)', text))
-            end = min(int(v) for v in re.findall(r' I boot_progress_preload_end: (\d+)', text))
-            return (end - start) / 1000
-
-        self.assertLess(preload(fourth) * 5, preload(second))                        # 124 s against 1435 s
+        # class preloading of the first zygote of each run (pid 1858 and 1859): about the same, CPU bound; a
+        # preload_start/preload_end pairing across zygote instances is not comparable (logd dropped lines)
+        self.assertIn('1858 I Zygote  : ...preloaded 7590 classes in 74248ms.', logcat(second))
+        self.assertIn('1859 I Zygote  : ...preloaded 7590 classes in 69021ms.', logcat(fourth))
         text = logcat(fourth)
         self.assertIn('WATCHDOG KILLING SYSTEM PROCESS: Blocked in handler on main thread (main)', text)
         self.assertIn('at android.os.IVold$Stub$Proxy.remountUid', text)
