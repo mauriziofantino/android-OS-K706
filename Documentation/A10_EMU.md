@@ -32,6 +32,12 @@ All changes are applied to the vendor partition as STOCK_SWIFTSHADER presents it
 three 64-bit SwiftShader libraries, the 32-bit alias and two `build.prop` lines, `GRAPHICS_PROFILES.md`). Seven
 files change; no file is added or removed; 11 blocks of 4 KiB are written.
 
+Since 19 Dec 2026 (authorisation of W-43, W-39 option C and the interactive demo) three more adaptations exist;
+they also touch the system partition (`watchdog-scale`, two instructions), the boot files (`init-sockbuf`: a second
+ramdisk archive and one boot argument) and the machine (`touch-bridge`: a testbench UART and its device-tree node).
+With all five, 12 paths differ from STOCK_SWIFTSHADER (4 of them new vendor files and 2 their directories) and 27
+blocks of 4 KiB are written (content `6bb4adb2…f894`). Each one can still be selected alone.
+
 ### gralloc-linear (W-37 option A)
 
 | File | Bytes | SHA-256 before (original) | SHA-256 after | Change |
@@ -116,6 +122,91 @@ oneshot service disabled again), so it cannot loop.
 Trusty secure storage has no RPMB proxy and the modem reference notifier is absent. In every STOCK run on the bench
 none of the six ever came up either (each exits within seconds of its start), so A10_EMU removes their restart
 loops, not a function that the emulated STOCK system had. keystore keeps waiting for keymaster exactly as in STOCK.
+
+### watchdog-scale (W-43, authorised 19 Dec 2026)
+
+| File | Bytes | SHA-256 before (original) | SHA-256 after (multiplier 5) |
+|---|---|---|---|
+| `/system/framework/oat/arm64/services.odex` (OAT 170, compiler filter `speed`, AOT code of `services.jar`) | 29,877,928 | `88666902…4300` | `1f057e83…22c0` |
+
+| Method | File offset | Before | After |
+|---|---|---|---|
+| `com.android.server.Watchdog.<init>()` | 0x156e580 | `d29d4c15` `movz x21, #0xea60` (60000) | `d2a000b5` `movz x21, #0x5, lsl #16` (327680) |
+| `com.android.server.Watchdog.addThread(Handler)` | 0x156f0e4 | `d29d4c03` `movz x3, #0xea60` (60000) | `d2a000a3` `movz x3, #0x5, lsl #16` (327680) |
+
+**Original behaviour.** `Watchdog.DEFAULT_TIMEOUT` (60 s) is a compile-time constant that dex2oat inlined: in
+`<init>()` the register loaded at 0x156e580 is stored seven times as `mWaitMax` of the HandlerCheckers it creates
+(foreground, main, ui, i/o, display, animation and surface animation threads: seven `str x21, [xN, #40]` after the
+site), and `addThread(Handler)` passes it to `addThread(Handler, long)`. Every 30 s (`CHECK_INTERVAL`, five
+`movz #30000` in `run()`, unchanged) the Watchdog checks its handlers; one blocked for half the timeout dumps
+stacks (`WAITED_HALF`), one blocked for the whole timeout kills system_server (`*** WATCHDOG KILLING SYSTEM PROCESS`)
+and zygote and the framework restart.
+
+**Change.** Only the immediate and the shift of the two MOVZ change (6 bytes in logical blocks 5486/5487, physical
+blocks 209596/209597 of the system partition): the timeout becomes 60 s x multiplier rounded up to the next value a
+single MOVZ can load (`--watchdog-multiplier`, default 5: 327,680 ms = 5.46 x, half 163,840 ms; 10 would give
+655,360 ms). The Watchdog is not disabled: it still dumps at half and kills at the full scaled timeout. No property
+on Android 10 scales it; Android 12 and later have `ro.hw_timeout_multiplier` for slow or emulated hardware.
+
+**How it is checked.** `Scripts/oatinfo.py` reads the OAT 170 file (header, OatDexFile records whose checksums are the
+CRC-32 of the jar's dex entries, OatClass tables and the method headers) and locates the AOT code of every
+`Watchdog` method from the original `services.jar`; the patch is refused unless the original odex and jar
+(SHA-256), exactly one MOVZ #60000 in each of the two methods and none elsewhere in the class, the seven
+`mWaitMax` stores and the five CHECK_INTERVAL loads are found, and the read-back after the layer is built shows the
+new words. The OAT header, including the checksum stored in it that `services.art` compares, is unchanged; the
+guest reads the words back with `od` and `system_server` maps the file (`/proc/<pid>/maps`).
+
+**Effect on fidelity.** A main thread blocked for 60–327 s is not killed on the bench where the device would kill
+it. On the device the start-up phase concerned takes seconds; the change only compensates TCG speed.
+
+### init-sockbuf (W-39 option C, authorised 19 Dec 2026)
+
+| Part | Content | SHA-256 |
+|---|---|---|
+| Ramdisk (boot file, applied by `stock.py`) | original `rd.gz` (793,786 bytes, byte-identical first), 2 zero bytes, a second gzip newc archive (3,010 bytes) with `/k706-sockbuf` 0755; 796,798 bytes; device-tree `linux,initrd-end` follows | `fc881a7c…2850` (original `3ce187bf…6c42`) |
+| Boot argument | `rdinit=/k706-sockbuf` appended to the allowlisted original arguments | — |
+| `/vendor/bin/k706-sockbuf` (new, 0755 root:shell, `vendor_file` like `/vendor/bin/awk`) | the same program (`Emulation/guest/k706_sockbuf.c`, freestanding AArch64, clang 22.1.3 + ld.lld, 6,776 bytes) | `3877d316…4ffc` |
+| `/vendor/etc/init/k706-a10emu-sockbuf.rc` (new, 0644 root:root, `vendor_configs_file` like `refnotify.rc`) | `on early-init`: `write /proc/sys/net/core/wmem_default 229376` and one kernel-log line | `97b9fda8…` |
+
+**Original behaviour.** The property service of this init runs in its own thread and sends every property change
+to the main thread over an AF_UNIX `SOCK_SEQPACKET|SOCK_CLOEXEC` socket pair created in `StartPropertyService()`,
+before any rc action. Its send buffer is `net.core.wmem_default` at that moment: the original init calls
+`setsockopt` once, with `SOL_SOCKET`/`SO_PASSCRED` (0x10), never `SO_SNDBUF` or `SO_SNDBUFFORCE`, and creates both of
+its socket pairs with `mov w1, #0x5; movk w1, #0x8, lsl #16` (`E-A10-SOCKBUF-STATIC`, lab test
+`test_original_init_never_sets_the_send_buffer`). When the pair is full while the main thread waits for the
+property thread, both wait for ever (KNOWN_ISSUES 53).
+
+**Change.** The kernel starts `/k706-sockbuf` instead of `/init`. As PID 1 it mounts `proc`, measures a fresh
+socket pair, writes 8388608 to `net.core.wmem_default`, measures again, writes one line to the kernel log, unmounts
+`proc` and executes the original `/init` with the same arguments and environment (argv[0] `/init`, PID 1). Measured
+on the original kernel (state `demo-mech-1`): `before: wmem_default 229376 SO_SNDBUF 229376 messages128 299; after:
+wmem_default 8388608 SO_SNDBUF 8388608 messages128 10923; applied` — the pair queues 36.5 times more 128-byte
+messages before the sender blocks. The vendor rc restores 229376 on early-init (`k706-sockbuf: early-init restored
+net.core.wmem_default 229376`), so every socket created afterwards has the original size; init's property pair, its
+listening `property_service` socket and the vendor subcontext pair (created before early-init) keep 8 MiB.
+`/vendor/bin/k706-sockbuf probe` prints the current default and a measurement from the console. The first layer
+(run 6) restored 212992, an assumed value 7 % below the measured default; corrected before run 7.
+
+**Effect on fidelity.** The deadlock of KNOWN_ISSUES 53 needs a burst 36.5 times larger; the defect itself is
+unchanged and is not considered solved. The kernel unpacks one more archive and runs one more program before
+`/init`.
+
+### touch-bridge (W-46, interactive demo, authorised 19 Dec 2026)
+
+| Part | Content |
+|---|---|
+| Machine | `-machine k706,touch-bridge=on`: a SPRD UART at 0x70f00000, GIC SPI 9 (both unused by the original device tree) with the model's input bridge (`Emulation/QEMU/src/hw/char/sprd_uart.c`) |
+| Device tree (`stock.py`) | `/soc/ap-apb/serial@70f00000`, a copy of `serial@70100000` with that address and interrupt, alias `serial3`: the original `sprd_serial` driver registers `ttyS3` (`70f00000.serial: ttyS3 at MMIO 0x70f00000 (irq = 9 …)`) |
+| `/vendor/bin/k706-touchd` (new, 0755 root:shell, `vendor_file`) | `Emulation/guest/k706_touchd.c` (10,616 bytes, `0295850a…bbce`): reads the bridge packets from `/dev/ttyS3` (raw mode) and replays them on two uinput devices: `k706-testbench-touch` (direct multi-touch, protocol B, one contact, 1280x720 logical display coordinates) and `k706-testbench-keys` |
+| `/vendor/etc/init/k706-a10emu-touch.rc` (new, 0644 root:root, `vendor_configs_file`) | service `vendor.k706-touchd /vendor/bin/k706-touchd /dev/ttyS3 1280 720 0` (root, `seclabel u:r:shell:s0`, disabled), started on `sys.boot_completed=1` |
+
+**Reason.** The demo needs mouse interaction; the K706 reads its touchscreen through an I2C controller (the
+original DT lists Goodix, FocalTech, Himax, Atmel and other candidates on `i2c@70600000`) and the bench models no
+I2C. The K706 panel is 720x1280; Android renders a 1280x720 logical display and the original SurfaceFlinger turns it
+into the panel (`persist.sys.qf.sf.hwrotation=90`), so touch coordinates are logical-display coordinates.
+
+**Effect on fidelity.** Android sees a testbench touchscreen and key device instead of the original controller and
+driver; the bench's UART2 (`ttyS2`, the Bluetooth module of `gocsdk`) is deliberately not used.
 
 ## Layer construction and verification
 
@@ -294,9 +385,49 @@ original init that any burst of service restarts reaches on this bench. Options 
 the missing hardware, B: quiet services (chosen), C: raise the socket buffer default before init so that the
 notification socket cannot fill, D: retries); C addresses the mechanism itself and is proposed for decision.
 
+### Sixth A10_EMU warm boot (19 Dec 2026, `a10emu/k706-1797705320366404100/`)
+
+From STOCK state `first-boot-scan` with four adaptations: gralloc-linear, quiet-services and the two authorised on
+19 December, watchdog-scale (multiplier 5: 327,680 ms) and init-sockbuf (layer content `13c86e7f…`, file
+`e076327c…`). QEMU `fec3b87a…` (patches 0000–0005, SDL compiled in, `-display none`), 9,000 s, `-smp 4 -m 2048
+--mttcg`, `--keep-awake`, original QF05 firmware with the W-45 fix. Console commands v9: W-43 and W-39 C evidence
+at the start, then every 2.5 minutes a progress line, a setprop probe and a system_server sample (state, CPU ticks,
+wait channel, `services.odex` mappings); after boot completion the UI steps, then the W-39 C property burst and the
+forced class_restart.
+
+| Checkpoint | Result | Evidence |
+|---|---|---|
+| watchdog-scale in the guest | `od` reads `d2a000b5` at offset 22,472,064 (0x156e580) and `d2a000a3` at 22,474,980 (0x156f0e4) of `/system/framework/oat/arm64/services.odex`; every system_server sample maps the file (5–6 mappings) | E-A10-BOOT6 |
+| init-sockbuf in the guest | Kernel log at 5.66 s: `before: wmem_default 229376 SO_SNDBUF 229376 messages128 299; after: wmem_default 8388608 SO_SNDBUF 8388608 messages128 10923; applied; exec /init`. At 25.5 s the vendor rc restored 212992, an assumed value (corrected to the measured 229376 before the seventh run). At 962 s the default was 1,048,576: the original `/vendor/etc/init/hw/init.common.rc` writes `wmem_default` 1048576 and `wmem_max` 3145728 `on boot` (UNISOC comment "bug 713396"), so the restored value only concerns sockets created between early-init and boot | E-A10-BOOT6, E-A10-SOCKBUF |
+| init | **Responsive for the whole run:** all 29 setprop probes from 1,053 s to 8,372 s answered (rc 0, 7–25 s each) through ten system_server instances and nine restart waves; init's threads in `SyS_epoll_wait` or `__skb_wait_for_more_packets` (the property thread waiting for a message), never the KNOWN_ISSUES 53 signature. In the third and fourth runs the first restart waves deadlocked init | E-A10-BOOT6 |
+| S8 | **Not reached.** The Watchdog, now at 327 s, still killed system_server: `sys.system_server.start_count` went from 1 to 10 and each instance lived 750–1,000 s. The logged stacks put the main thread in the first-boot default permission grant of `systemReady` (`DefaultPermissionGrantPolicy.grantRuntimePermissions` → `AppOpsManager.setUidMode` → `AppOpsService.setUidMode` → `notifyOpChangedSync`; `PackageManagerService.checkPermissionImpl`), which every instance starts again because none completes. The main thread was progressing, not stuck: the frames differ between dumps and system_server used 2,600–10,800 CPU ticks per 250 s sample (10–43 % of one vCPU) | E-A10-BOOT6 |
+| CPU | Watchdog CPU dump at 09:01:56 guest time: surfaceflinger 89 % (four SwiftShader worker threads at 18–19 % each), bootanimation 82 % (four render threads at 19–20 %), system_server 18 %; composing and rendering the boot animation in software takes 171 % of 400 %, 43 % of the four vCPUs; load average 19.8–24.1 | E-A10-BOOT6 |
+| End | At 8,541 s the original vendor rescue service rebooted the guest (`init: qf.Received sys.powerctl='reboot,shell' from pid: 4951 (reboot)`, domain `system_rescue`; see below). The original kernel restarts through its restart handler `sprd_adi_restart_handler` (SC2730 PMIC over ADI), not PSCI SYSTEM_RESET, and the bench does not model that reset: the kernel stopped with `Reboot failed -- System halted` (PC in `machine_restart` at 8,900 and 9,000 s) | E-A10-RESCUE, E-A10-RESTART-HALT |
+| quiet-services | None of the six started | E-A10-BOOT6 |
+| W-39 C repetition | Not run: the property burst and the forced class_restart were queued behind the boot wait, which never ended | — |
+| S9, S10 | Not reached; MCU relay connected, 33 bytes (two valid frames) from the firmware, 0 from the guest, no host stall | E-A10-BOOT6 |
+| Saved state | `a10emu-boot-6` (69,402,624 bytes, `fa5ccb47…`), A10_EMU-classified, eMMC of the halted guest; not a useful base | — |
+
+**The vendor rescue service (original firmware).** `/vendor/etc/init/hw/init.common.rc` declares `service
+system_rescue /system/bin/system_rescue.sh` (`class core`, user root). The script loops `sleep 5`, `ps -A | grep
+system_server`, `getprop init.svc.bootanim`, adds 5 to a counter on each pass, and runs `reboot` when the boot
+animation has been `running` for more than 600 ("bootanim running 10 minutes, reboot...") or system_server has
+been absent for more than 120 ("no system_server process 2 minutes"). It counts passes, not time: under TCG a pass
+took about 62 s (from 80 to 600 in 107 minutes), so the "10 minutes" became about two hours of boot animation.
+On the device it recovers a hung boot; on the bench it is a second fixed time limit next to the Watchdog, and it
+ends any A10_EMU or STOCK run whose boot animation is still running after about 8,500 s (KNOWN_ISSUES 61). No
+adaptation touches it: quieting it would extend the list of disabled services, which needs the user's decision.
+
+**Reading.** init-sockbuf removed the failure that ended runs 3 and 4 (nine restart waves without a deadlock,
+where earlier the first one or two sufficed); it does not prove the defect gone. watchdog-scale at 5 is applied
+and active but too small: the phase that the Watchdog interrupts lasts longer than 327 s on this bench while
+system_server keeps working, so the multiplier was raised to 20 (1,310,720 ms, half 655,360 ms) for the seventh
+run, as the authorisation allows when measurements justify it. Behind both, a third of the CPU goes to the
+software-rendered boot animation (SwiftShader); the boot animation also drives the rescue counter.
+
 ### Condition 4 (dynamic part)
 
-Still open: it needs S8. In all five runs the parts that do not depend on the QF framework behaved as in STOCK
+Still open: it needs S8. In all six runs the parts that do not depend on the QF framework behaved as in STOCK
 (keystore waiting for keymaster, the MCU relay delivering the firmware's spontaneous reports: 33 bytes, two valid
 frames, in every run), and the six services ran only when a class_restart started them, once each. Whether the QF
 services and the MCU link work with them disabled can only be checked once `com.qf.framework` starts (S9/S10),

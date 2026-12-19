@@ -2,6 +2,24 @@
 
 [Guida pubblica](README.md) · [Roadmap](ROADMAP.md) · [Logbook](LOGBOOK.md) · [Stato](PROJECT_STATUS.md) · [Esiti](Documentation/TEST_RESULTS.md)
 
+## Checkpoint 3n · W-45, W-43, W-39 C e demo interattiva (19 dicembre 2026)
+
+Commit `713de77` (3n-a) e il commit di documentazione successivo (3n-b). **A10_EMU non è STOCK.** Nessuna operazione sull'autoradio fisica.
+
+**Decisioni dell'utente (19 dic):** W-43 (Watchdog scalato solo in A10_EMU, moltiplicatore configurabile da 5× in su solo se giustificato, mai disattivato), W-39 opzione C (buffer dei socket di init prima di `/init`, misurato e verificato; test di `class_restart` e raffica da ripetere; difetto non considerato risolto), W-45 (pause dell'host nel relè MCU); priorità a una demo sul PC dell'utente; limite indicativo 24–48 ore, poi analisi dei blocchi residui prima di investire altro tempo su Android 10.
+
+**Fatto e verificato:**
+- W-45 VERIFIED (`E-W45-NEG`, `E-W45-POS`): fette del firmware limitate dal tempo CPU del thread; uno stallo di 120 s non cambia byte, istruzioni, registri e SRAM.
+- `watchdog-scale` (W-43) e `init-sockbuf` (W-39 C) implementati in `Emulation/adaptations.py`; siti del Watchdog dimostrati da `Scripts/oatinfo.py` (`E-A10-WATCHDOG-SITES`); buffer misurato sul kernel originale 229.376 → 8.388.608 byte, 299 → 10.923 messaggi (`E-A10-SOCKBUF`); l'init originale non imposta mai SO_SNDBUF (`E-A10-SOCKBUF-STATIC`).
+- Infrastruttura demo W-46 (SDL, `touch-bridge`, rotazione, migrazione di tutti i dispositivi, `Emulation/demo.py`, `Scripts/k706-demo.ps1`, `Documentation/DEMO.md`): qtest `test-demo` (`E-QEMU-DEMO`) e meccanismo su ospite reale, sessione pronta in 11–15 s (`E-DEMO-MECH`). Avvio senza cambiare la execution policy: `powershell -ExecutionPolicy Bypass -File .\Scripts\k706-demo.ps1 start`.
+- Sesta corsa (`E-A10-BOOT6`): init risponde a tutte le 29 sonde in 9 ondate di riavvio; il Watchdog a 327 s uccide ancora system_server mentre il thread principale avanza nella concessione dei permessi predefiniti; il 43 % delle vCPU va alla bootanimation resa in software; a 8.541 s il servizio vendor originale `system_rescue` riavvia (KI 61) e il riavvio si ferma perché il reset del PMIC via ADI non è modellato (KI 62).
+
+**In corso alla scrittura:** settima corsa (`Local/tmp/launch_a10emu_demo.py a10emu-demo-1 bin-next 20 18000`, avviata 22:08 ora locale): cinque adattamenti, Watchdog 20× (1.310.720 ms), 18.000 s. Console in tempo reale: `Local/k706-qemu/runs/a10emu-demo-1.console.log`; schermate ogni 1.200 s nella cartella temporanea della corsa (`Local/tmp/tmp*/screen-*.ppm`, ruotare di 90° in senso antiorario). Se `sys.boot_completed=1`, i comandi della console avviano `k706-touchd`, raccolgono `getevent`/`dumpsys input`/screencap e stampano il marcatore: `stock.py` salva allora lo snapshot demo in `Local/k706-qemu/demo/a10emu-demo-1/`. Limite noto: se la bootanimation è ancora attiva verso 8.500 s, `system_rescue` riavvia e l'ospite si ferma.
+
+**Decisione che potrà servire (W-47):** se la settima corsa non raggiunge S8, presentare all'utente: bootanimation spenta o `system_rescue` silenziato in A10_EMU (entrambi richiedono autorizzazione), moltiplicatore maggiore, host più veloce, oppure spostare S9–S12 sul banco Android 16.
+
+**Prossimi passi per "continua":** esito della settima corsa (ricevuta in `Local/S3.zip`, analisi con `Local/tmp/analyse_run6.py TOKEN`); se esiste lo snapshot demo: sessione headless (screenshot 1280×720, `demo.py tap`, `dumpsys input`), finestra SDL, tempo di avvio, sezione «Verifiche» di `Documentation/DEMO.md`; ripetere i test W-39 C (raffica e `class_restart`); baseline STOCK (`adaptations.py baseline --compare Local/k706-qemu/a10emu/baseline-after-3m.json`); regressione, clone pulito, commit e push.
+
 ## Checkpoint 3m · A10_EMU: correzioni dell'emulatore e corse 2–5 (19 dicembre 2026)
 
 Stato nel commit successivo a `0c299f0` (vedere `git log`). **A10_EMU non è STOCK.** Nessuna operazione sull'autoradio fisica.

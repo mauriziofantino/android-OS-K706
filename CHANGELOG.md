@@ -1,5 +1,25 @@
 # Change log
 
+## 0.3.12 · 2026-12-19 UTC · checkpoint 3n-b (sixth A10_EMU boot, vendor rescue, registers)
+
+- Sixth A10_EMU warm boot with `watchdog-scale` (5x) and `init-sockbuf` (E-A10-BOOT6): both adaptations verified in
+  the guest (Watchdog words read back with `od`, `services.odex` mapped by system_server; the shim's before/after
+  line); init answered all 29 setprop probes through nine restart waves (runs 3 and 4 deadlocked at the first
+  ones); S8 not reached: the Watchdog at 327 s still killed system_server nine times while its main thread progressed
+  through the first-boot default permission grant; SurfaceFlinger and bootanimation (SwiftShader) used 43 % of the
+  four vCPUs. Multiplier raised to 20 for the seventh run.
+- KNOWN_ISSUES 61: the original vendor service `system_rescue` reboots after "10 minutes" of boot animation counted
+  in 5 s passes, about two hours under TCG (E-A10-RESCUE). KNOWN_ISSUES 62: the original kernel restarts through
+  `sprd_adi_restart_handler` (SC2730 over ADI), not PSCI; the bench halts on a guest restart (E-A10-RESTART-HALT).
+- `init-sockbuf` restores the measured kernel default 229376 on early-init (was an assumed 212992).
+- `stock.py`: the demo descriptor records the settings the layer was built with (defaults filled in).
+- `Scripts/k706-demo.ps1` and `Documentation/DEMO.md`: start with `powershell -ExecutionPolicy Bypass -File …`
+  (no change to the Windows execution policy).
+- Registers: tasks W-39, W-41, W-43 updated, W-45 VERIFIED, new W-46 (demo), W-47 (remaining time limits, decision),
+  W-48 (PMIC restart); evidence E-W45-NEG/POS, E-A10-SOCKBUF(-STATIC), E-A10-WATCHDOG-SITES, E-A10-BOOT6,
+  E-A10-RESCUE, E-A10-RESTART-HALT, E-QEMU-DEMO, E-DEMO-MECH; tests T-MCU-HOSTSTALL, T-A10EMU-WATCHDOG,
+  T-A10EMU-SOCKBUF, T-QEMU-DEMO, T-DEMO-SESSION; lab receipt test of the sixth run.
+
 ## 0.3.11 · 2026-12-19 UTC · checkpoint 3n-a (W-45, W-43, W-39 C, interactive demo infrastructure)
 
 - W-45 (KNOWN_ISSUES 59, fixed): `MCU/runtime.py` runs the firmware in slices bounded by the CPU time of the

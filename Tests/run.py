@@ -2730,6 +2730,44 @@ class A10EmuReceiptTests(unittest.TestCase):
         self.assertIsNone(run['mcu_link']['error'])
         self.assertEqual(33, run['mcu_link']['mcu_to_guest_bytes'])
 
+    def test_sixth_run_watchdog_scale_and_init_sockbuf(self):
+        """E-A10-BOOT6 (W-43 at 5x, W-39 C): both adaptations applied in the guest; init answered every setprop
+        probe across nine system_server restart waves; the Watchdog still killed system_server at 327 s; the
+        vendor rescue daemon finally requested a reboot."""
+        runs = [run for run in self.runs if run['token'] == 'a10emu/k706-1797705320366404100/']
+        if not runs:
+            self.skipTest('no receipt of the sixth A10_EMU run')
+        run = runs[0]
+        self.assertEqual(['gralloc-linear', 'quiet-services', 'watchdog-scale', 'init-sockbuf'],
+                         run['adaptations']['adaptations'])
+        self.assertEqual({'watchdog_multiplier': 5.0}, run['adaptations']['settings'])
+        self.assertEqual('rdinit=/k706-sockbuf', run['ramdisk']['bootarg'])
+        shim = self.read(run, 'data/local/tmp/k706-dmesg-sockbuf.txt')
+        self.assertIn('before: wmem_default 229376 SO_SNDBUF 229376 messages128 299; after: wmem_default 8388608 '
+                      'SO_SNDBUF 8388608 messages128 10923; applied; exec /init', shim)
+        self.assertIn('k706-sockbuf: early-init restored net.core.wmem_default 212992', shim)   # first layer's value
+        self.assertIn('wmem_default=1048576', self.read(run, 'data/local/tmp/k706-sockbuf.txt'))  # vendor on boot
+        words = self.read(run, 'data/local/tmp/k706-wd.txt').split()
+        self.assertEqual(['22472064', 'd2a000b5', '22472068', '22474980', 'd2a000a3', '22474984'], words[:6])
+        self.assertIn('rdinit=/k706-sockbuf', self.read(run, 'data/local/tmp/k706-wd.txt'))
+        probes = self.read(run, 'data/local/tmp/k706-probe.txt').splitlines()
+        self.assertGreaterEqual(len(probes), 29)
+        self.assertTrue(all(' rc=0 ' in line for line in probes))                   # init never stopped answering
+        samples = self.read(run, 'data/local/tmp/k706-ss.txt')
+        self.assertGreaterEqual(len(set(re.findall(r' pid=(\d+) ', samples))), 9)     # nine system_server instances
+        mapped = re.findall(r' stat=(\S) [^\n]* odex=(\d+)', samples)
+        self.assertTrue(all(int(count) >= 5 for state, count in mapped if state != 'Z'))  # services.odex mapped
+        self.assertTrue(all(int(count) == 0 for state, count in mapped if state == 'Z'))  # exiting: no maps
+        logcat = ''.join(self.read(run, name) or '' for name in ('data/local/tmp/k706-logcat.txt',
+                                                                 'data/local/tmp/k706-logcat.txt.1'))
+        self.assertIn('Blocked in handler on main thread (main)', logcat)
+        self.assertIn('82% 2347/bootanimation: 82% user', logcat)                      # CPU taken by SwiftShader
+        self.assertIn('89% 1970/surfaceflinger: 80% user', logcat)
+        console = self.read(run, 'console.log') + (self.read(run, 'console.log.tail') or '')
+        self.assertIn("init: qf.Received sys.powerctl='reboot,shell' from pid: 4951 (reboot)", console)
+        self.assertTrue(run['userspace_reboot'])
+        self.assertIsNone(run['mcu_link']['error'])
+
 
 @unittest.skipUnless((LOCAL / 'k706-qemu' / 'receipts').is_dir(), 'custom QEMU build receipts')
 class QemuReceiptTests(unittest.TestCase):

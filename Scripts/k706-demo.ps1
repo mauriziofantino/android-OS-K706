@@ -19,13 +19,15 @@
     Ctrl+Alt+G rilascia il mouse se la finestra lo ha catturato.
 
     Requisiti: Python 3.11 (launcher "py") e i file locali sotto Local\ (non sono nel repository).
+    Avvio senza cambiare la execution policy di Windows:
+      powershell -ExecutionPolicy Bypass -File .\Scripts\k706-demo.ps1 start
     Nessuna operazione riguarda l'autoradio fisica.
 
 .EXAMPLE
-    .\Scripts\k706-demo.ps1 start
+    powershell -ExecutionPolicy Bypass -File .\Scripts\k706-demo.ps1 start
 
 .EXAMPLE
-    .\Scripts\k706-demo.ps1 restore
+    powershell -ExecutionPolicy Bypass -File .\Scripts\k706-demo.ps1 restore
 #>
 [CmdletBinding()]
 param(
@@ -57,8 +59,8 @@ $watch.Stop()
 if ($Command -eq 'start' -or $Command -eq 'restore') {
     if ($code -eq 0) {
         Write-Host ('Demo pronta in {0:N1} s (dal comando alla finestra utilizzabile).' -f $watch.Elapsed.TotalSeconds)
-        Write-Host 'Per chiudere: chiudere la finestra oppure  .\Scripts\k706-demo.ps1 stop'
-        Write-Host 'Per ripartire dallo stato salvato:  .\Scripts\k706-demo.ps1 restore'
+        Write-Host 'Per chiudere: chiudere la finestra oppure  powershell -ExecutionPolicy Bypass -File .\Scripts\k706-demo.ps1 stop'
+        Write-Host 'Per ripartire dallo stato salvato:  powershell -ExecutionPolicy Bypass -File .\Scripts\k706-demo.ps1 restore'
     }
     else {
         Write-Host 'Avvio non riuscito: vedere Local\k706-qemu\demo\session\serve.log e qemu.log'

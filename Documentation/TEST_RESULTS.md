@@ -1,5 +1,20 @@
 # Execution receipts · K706 NEXT
 
+## Session 3n · 2026-12-19 UTC (W-45, W-43, W-39 C, demo infrastructure and A10_EMU run 6, not STOCK)
+
+Base `b847a20`. QEMU binaries: `fec3b87a…` (`bin`, patches 0000–0005, SDL) and `31592dd4…` (`bin-next`, + patch 0006 and the demo devices).
+
+|Test|Result|Scope and exclusions|
+|---|---|---|
+|T-MCU-HOSTSTALL|PASS|Negative control on the old wall-clock timeout (host timeout, unsupported, link lost, E-W45-NEG); with the fix a simulated 120 s stall leaves bytes, instruction counts, registers and SRAM identical and the relay keeps the link (E-W45-POS)|
+|T-A10EMU-WATCHDOG|PASS|Two MOVZ #60000 sites in the AOT code of the original `services.odex`, the only ones of the class; 6 bytes changed; words read back in the guest and the file mapped by system_server (E-A10-WATCHDOG-SITES, E-A10-BOOT6)|
+|T-A10EMU-SOCKBUF|PARTIAL|Static premise (the original init never sets SO_SNDBUF) and the shim's measurement on the original kernel pass (E-A10-SOCKBUF-STATIC, E-A10-SOCKBUF); init answered all 29 probes through nine restart waves (E-A10-BOOT6); the property burst and the forced class_restart did not run|
+|T-QEMU-DEMO|PASS|Touch bridge, console rotation and migration of every k706 device under qtest (E-QEMU-DEMO)|
+|T-DEMO-SESSION|PARTIAL|Mechanism on a real guest early in boot: verified state, session usable in 11–15 s, SDL window (E-DEMO-MECH); no state at the QF launcher yet|
+|T-A10EMU-BOOT run 6|FAIL (emulator timing)|`a10emu/k706-1797705320366404100/`, watchdog-scale 5x and init-sockbuf: no init deadlock, but nine Watchdog kills while system_server progressed; 43 % of the vCPUs in the software-rendered boot animation; the original `system_rescue` service rebooted at 8,541 s and the guest halted (E-A10-BOOT6, E-A10-RESCUE, E-A10-RESTART-HALT)|
+|T-A10EMU-BASELINE|PASS|38 entries, 0 differences in the 34 STOCK and earlier entries of `baseline-after-3m.json`; the four new entries are A10_EMU states (E-A10-BASELINE3)|
+|Regression|PASS|Lab 147 run, 0 failures, 1 skipped (the post-mortem reader skips while the seventh run writes its overlay); public 52/52; clean clone public 52/52 (E-S3-REG14)|
+
 ## Session 3m · 2026-12-19 UTC (W-40, W-41, W-42, W-44 and A10_EMU runs 2–5, not STOCK)
 
 Base `0c299f0`. QEMU binaries: `7e845f2e…` (patch 0004), `3e624e78…` (+ KNOWN_ISSUES 56 fix), `2bbadc24…` (+ patch 0005).

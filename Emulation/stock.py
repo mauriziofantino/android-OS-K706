@@ -411,9 +411,11 @@ class StockRun:
         snapshot, saved = result.get('demo_snapshot') or {}, result.get('saved_state') or {}
         ok = snapshot.get('status') == 'completed' and not snapshot['ram_state'].get('error') and \
             'sha256' in saved
+        # The settings the layer was built with (defaults filled in), not the raw command-line values.
+        settings = (result.get('adaptations') or {}).get('settings', self.adapt_settings)
         descriptor = {
             'name': self.demo_snapshot, 'valid': ok, 'configuration': self.configuration,
-            'adaptations': list(self.adaptations), 'adaptation_settings': self.adapt_settings,
+            'adaptations': list(self.adaptations), 'adaptation_settings': settings,
             'disk_state': saved.get('name'), 'disk_state_sha256': saved.get('sha256'),
             'ram_state': snapshot.get('ram_state'), 'boot_files': snapshot.get('boot_files'),
             'qemu': result.get('qemu'),

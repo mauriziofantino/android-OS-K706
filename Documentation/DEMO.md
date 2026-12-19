@@ -31,10 +31,10 @@ Il rendering è software (SwiftShader), non la GPU Mali. Nessuna operazione rigu
 
 ## Avvio
 
-Da PowerShell, nella cartella `ROCO_K706_Development`:
+Da PowerShell, nella cartella `ROCO_K706_Development` (`-ExecutionPolicy Bypass` vale solo per quel comando: nessuna impostazione di Windows viene cambiata):
 
 ```powershell
-.\Scripts\k706-demo.ps1 start
+powershell -ExecutionPolicy Bypass -File .\Scripts\k706-demo.ps1 start
 ```
 
 Lo script verifica lo stato salvato (SHA-256 di disco, RAM e file di avvio), avvia il firmware MCU emulato e
@@ -60,13 +60,13 @@ Il sistema emulato è molto più lento dell'autoradio: le animazioni e le rispos
 Chiudere la finestra, oppure:
 
 ```powershell
-.\Scripts\k706-demo.ps1 stop
+powershell -ExecutionPolicy Bypass -File .\Scripts\k706-demo.ps1 stop
 ```
 
 ## Ripristino
 
 ```powershell
-.\Scripts\k706-demo.ps1 restore
+powershell -ExecutionPolicy Bypass -File .\Scripts\k706-demo.ps1 restore
 ```
 
 Chiude la sessione (se attiva) e riparte dallo stato salvato. Ogni sessione scrive su un overlay temporaneo
@@ -76,8 +76,8 @@ dalla stessa schermata.
 ## Stato e diagnostica
 
 ```powershell
-.\Scripts\k706-demo.ps1 status    # fase della sessione, stato della VM
-.\Scripts\k706-demo.ps1 list      # stati demo disponibili
+powershell -ExecutionPolicy Bypass -File .\Scripts\k706-demo.ps1 status   # fase della sessione, stato della VM
+powershell -ExecutionPolicy Bypass -File .\Scripts\k706-demo.ps1 list     # stati demo disponibili
 ```
 
 File della sessione: `Local\k706-qemu\demo\session\session.json`, `serve.log`, `qemu.log`. Per gli ingegneri:
