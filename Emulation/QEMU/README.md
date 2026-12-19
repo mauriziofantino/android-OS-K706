@@ -42,7 +42,7 @@ tree (~30 min on the lab PC); a source change rebuilds one file and relinks (~30
 
 | Item | What it is | Fidelity |
 |---|---|---|
-| `src/hw/arm/k706.c` | `k706` machine: UMS512 addresses for GICv3, SPRD UARTs, SDHC r11p1, AON counters, PMU APB, MM AHB and AP AHB global registers, AON PWM, DPU and DSI and DRAM; secure ROM/RAM, log UART and power GPIO for the authored EL3 monitor | Only modelled devices are mapped; every other address faults |
+| `src/hw/arm/k706.c` | `k706` machine: UMS512 addresses for GICv3, SPRD UARTs, SDHC r11p1, AON counters, PMU APB, MM AHB and AP AHB global registers, AON PWM, DPU and DSI and DRAM; secure ROM/RAM, log UART and power GPIO for the authored EL3 monitor (PL061 pins pulled down, pin 0 power-off, pin 1 reset) | Only modelled devices are mapped; every other address faults. Power and reset reach QEMU only when the EL3 firmware drives a pin high (PSCI SYSTEM_OFF / SYSTEM_RESET); the original platform does this through the PMIC |
 | `src/hw/char/sprd_uart.c` | SPRD UART after the original 4.14 `sprd_serial` driver | Behavioural FIFO, IRQ and baud model; 1–4 byte accesses; LSR `TX_OVER` always set (TX drains at once); no bit timing |
 | `src/hw/timer/sprd_systimer.c` | AON `syst` (1 kHz, 32-bit) and `sysfrt` (32768 Hz, 64-bit) counters read by `sprd_systimer_init` | Only the offsets the original kernel reads; QEMU virtual clock |
 | `src/hw/display/sprd_dpu.c` | UNISOC DPU r4p0 at `0x20300000` (8 KiB window: DPU, DPU MMU at +0x800, GSP r8p0 at +0x1000), GIC SPI 27 (GSP 26) | RUN/STOP/REG_UPDATE, interrupt registers, frame timer from the programmed timing and the `dpi-clock-hz` property (76.8 MHz, the original panel's pixel clock), scan-out through the MMU page table to a graphic console; 8-byte accesses (merged STP stores of the original driver) split into two 32-bit register accesses; `boot-running` property: leave reset running, as the original U-Boot hands the display over (set by `stock.py --display dpu`); GSP, write-back, version and LUT read-back logged and never answered |
@@ -53,10 +53,39 @@ tree (~30 min on the lab PC); a source change rebuilds one file and relinks (~30
 | `patches/0001-…` | Kconfig and meson integration (machine, UART, AON counters; `sprd_glb.c`, `sprd_dpu.c` and `sprd_dsi.c` built under `CONFIG_K706` without a new symbol) | Build only |
 | `patches/0002-…` | `sprd-sdhc-r11p1`, a vendor variant of QEMU's SDHCI after the original `sprd-sdhcr11` driver | v4 block count, 128-bit ADMA2 descriptors, Auto-CMD23 (generic quirk, off for other boards), combined CMD/DATA reset, vendor window at +0x200; DLL lock is behavioural |
 | `patches/0003-…` | meson `qemu-bundle`: hard link/copy fallback without symlink privilege | Build only |
+| `patches/0004-…` | `hw/sd/sd.c`: a block-addressed eMMC erases (CMD35/36/38, also sent for trim and discard) with `blk_pwrite_zeroes(BDRV_REQ_MAY_UNMAP)` instead of writing 0xff into every block (K706 NEXT W-40, known issue 54) | Erased blocks read 0, as EXT_CSD `ERASED_MEM_CONT` of the model and of the original K706 part declare; a qcow2 image records zero clusters, no data. SD and byte-addressed cards unchanged |
+| `patches/0005-…` | `hw/sd/sd.c`: READ_MULTIPLE_BLOCK reads the blocks the transfer will still deliver (CMD23 count, or 64 KiB open-ended, at most 1 MiB) with one host request into a read-ahead window, instead of one `blk_pread` per 512-byte block (K706 NEXT W-44) | Host side only: the window is emptied by every command and by reset, ends at the end of the accessed partition, and every block it does not cover is read as before; data and status seen by the guest are identical to the unpatched card (qtest comparison). RPMB, single-block reads and all writes unchanged |
 
 The eMMC itself is QEMU's `emmc` model (CID "QEMU!!", EXT_CSD HS 26/52, no HS200, no RPMB) fed with the
 verified working-copy image from `Emulation/emmc.py` and, by default, the synthetic userdata layer from
 `Emulation/userdata.py`.
+
+## Tests
+
+`k706qemu.py test` checks the machine and device list, then:
+
+* **eMMC erase (qtest, no guest code):** the SDHC r11p1 registers initialise the card (CMD0, CMD1, CMD2, CMD3,
+  CMD7) and read its EXT_CSD (CMD8); five erases with CMD35/CMD36/CMD38 (aligned across backing-file and
+  overlay data, a single block, the same range again, an overlapping range, a range with unaligned ends) in an
+  8 MiB window; boundary blocks are read back through the card (CMD17) before and after restarting QEMU; the
+  window must equal the expected image, the overlay must hold zero clusters and data only in partial
+  clusters, a further overlay must read the same, and reverting an internal qcow2 snapshot must restore the
+  data. The erased value is checked against `ERASED_MEM_CONT` of the model and of the original K706 EXT_CSD.
+* **eMMC multi-block read-ahead (qtest, no guest code; also `k706qemu.py test-emmc-read [--exe BIN] [--reference BIN]`):** deterministic random data in a 3 MiB user window (plus 192 KiB in an overlay at an
+  offset that is not cluster aligned), at the end of the user area, at the end of boot 1 and the start of
+  boot 2; 22 PIO steps: CMD18 counted with CMD23 (1 to 2,100 blocks, so that the 1 MiB window refills) and
+  open-ended with Auto CMD12, reads at and past the end of the user area (then CMD12), at the end of boot 1
+  and across it, in boot 2, and reads after a CMD24 write, a CMD25 write and an erase of blocks the previous
+  read had fetched. Every read must equal the image; the `sdcard_read_block` trace counts host requests. With
+  `--reference` (a binary without patch 0005) the same sequence runs on a twin image and every status and
+  byte must be identical.
+* **Power GPIO (TCG, minimal EL3 programs, QMP events; also `k706qemu.py test-power`):** an idle firmware keeps
+  running without `-no-shutdown`; a firmware that drives pin 0 high gives `SHUTDOWN` (`guest-shutdown`) and QEMU
+  exits; pin 1 gives `guest-reset` (`SHUTDOWN` with `-no-reboot`, `RESET` otherwise). Before the known-issue-56
+  fix the PL061 kept QEMU's default pull-ups: the power-off line was high from reset (QEMU exited at once
+  without `-no-shutdown`) and later firmware requests made no edge and were lost.
+
+Receipts are written to `Local/k706-qemu/receipts/<time>-test.json` (and `-test-power.json`, `-test-emmc-read.json`).
 
 ## Licensing
 

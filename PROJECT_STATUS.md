@@ -7,17 +7,17 @@
 | Filone | Risultato | Prossimo passaggio |
 |---|---|---|
 | STOCK | Macchina `k706` (QEMU 11.1.4 personalizzato); profili grafici STOCK_MALI e STOCK_SWIFTSHADER; primo avvio con scansione completa e avvii a caldo da stati verificati fino a `pms_ready` e InputManagerService; causa del blocco S8 individuata (stallo nell'init originale); test grafici 7/0/1 e controllo negativo 3/1/4 | decisioni W-37 (AFBC) e W-39 (stallo di init); poi `sys.boot_completed`, servizi QF e `ttyS0` |
-| A10_EMU (non STOCK) | Android 10 originale + adattamenti autorizzati `gralloc-linear` (W-37 A) e `quiet-services` (W-39 B) in uno strato separato; baseline STOCK invariata (SHA-256); animazione di avvio originale a schermo | W-40 modello eMMC (trim emulato come scrittura), W-41 `class_restart`; poi S8–S11 |
+| A10_EMU (non STOCK) | Android 10 originale + adattamenti autorizzati `gralloc-linear` (W-37 A) e `quiet-services` (W-39 B, con `oneshot`) in uno strato separato; baseline STOCK invariata (SHA-256); animazione di avvio originale a schermo; correzioni QEMU W-40, W-42, W-44; S8 non raggiunto: Watchdog di Android contro la velocità di TCG (KI 57) e stallo latente dell'init (KI 53) | Decisione W-43 (Watchdog scalato in A10_EMU o host KVM); poi S8–S12 |
 | Guest ARM64 | Linux 6.12.38 in QEMU TCG, Binder 8, console e seconda PL011 separata per la MCU | W-09 / W-23: modulo e immagini Cuttlefish compatibili prima dell’avvio Android |
 | MCU | Applicazione QF05 invariata, IRQ16 e IRQ27, avvio, versione, volume, mute e risposte a sleep/wake | W-22: distinguere heartbeat e ritrasmissioni, comportamento in assenza del peer e periferiche esterne |
 | Android | Java su JVM e DEX riproducibile. Il guest diagnostico e la JVM hanno parlato separatamente con il firmware | W-10 / W-12: framework API 36, servizio in ART e recupero dagli errori |
 | BSP | Verificatore ARM64 per 69 proprietà della scheda; patch preliminare e 58 dipendenze del Device Tree risolte | W-21 / W-24: controllare sorgenti Aidata, KMI e build del DTB su un albero Linux completo |
-| Banco e prove | Tre modalità del pannello. 106 test di laboratorio, 36 dei quali eseguibili con il solo codice del repository | W-13 / W-15: DSP e tuner a livello di bus, display e diagnostica Android |
+| Banco e prove | Tre modalità del pannello. 133 test di laboratorio, 46 dei quali eseguibili con il solo codice del repository | W-13 / W-15: DSP e tuner a livello di bus, display e diagnostica Android |
 
 ## Tracciabilità
 
 - [63 requisiti](Documentation/REQUIREMENTS_MATRIX.csv): 19 VERIFIED, 5 IMPLEMENTED, 27 PARTIAL, 5 BLOCKED, 5 TODO, 1 NOT TESTED e 1 NOT SUPPORTED.
-- [39 attività](Documentation/TASK_MATRIX.csv): 9 VERIFIED, 1 IMPLEMENTED, 15 PARTIAL, 9 BLOCKED, 4 TODO e 1 NOT TESTED.
+- [45 attività](Documentation/TASK_MATRIX.csv): 12 VERIFIED, 2 IMPLEMENTED, 18 PARTIAL, 7 BLOCKED, 5 TODO e 1 NOT TESTED.
 - [103 righe BSP](Documentation/DRIVER_COMPATIBILITY_MATRIX.csv) e [117 righe HAL e applicazioni](Documentation/HAL_COMPATIBILITY_MATRIX.csv): nessuna certifica l’hardware di produzione.
 
 I numeri descrivono le prove e i vincoli, non una percentuale di completamento. Per il dettaglio consultare [milestone](Documentation/MILESTONES.md), [esiti](Documentation/TEST_RESULTS.md) e [rischi](Documentation/RISK_REGISTER.md).

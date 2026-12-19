@@ -4,6 +4,39 @@
 
 Diario in ordine cronologico inverso. Le date delle prove seguono i registri UTC del laboratorio. I riferimenti `E-…` rimandano al [registro delle evidenze](Documentation/EVIDENCE_REGISTER.csv). I dati grezzi restano locali: un riferimento a una traccia non indica che l’archivio sia distribuito da GitHub.
 
+## 2026-12-19 · Sessione 3m — W-40, W-41, W-42, W-44 e corse A10_EMU 2–5 (non STOCK)
+
+**Base:** `0c299f0` · **Attività:** W-40, W-41, KI 56, verifiche S8–S12 in A10_EMU · **Milestone:** MS (tabella A10_EMU).
+
+**Decisioni dell'utente (19 dic):** eliminare lo stato `a10emu-boot-1` dopo verifica delle dipendenze; `oneshot` confermato solo in A10_EMU con verifica dinamica; correzione eMMC confermata con test estesi; correzione KI 56 nel modello QEMU senza sopprimere gli eventi di spegnimento; S8–S12 verificati separatamente (S10 solo con scambi validi a livello di protocollo, S11 con aggiornamento dei fotogrammi, interazione e stabilità); nessun intervento preventivo W-35/W-36; lista dei sei servizi non estendibile autonomamente.
+
+**Stato eliminato: `a10emu-boot-1`** (registrazione prima dell'eliminazione)
+
+| Campo | Valore |
+|---|---|
+| File | `Local/k706-qemu/states/k706-state-a10emu-boot-1.qcow2` + descrizione `.json` |
+| Dimensione, SHA-256 | 48.561.324.032 byte, `9982884bf85a1ded8c7480924c88736d057311039ac0ec2285a0961fc8862304` |
+| Configurazione | A10_EMU (`gralloc-linear`, `quiet-services` prima versione, solo `disabled`) |
+| Origine | corsa `a10emu/k706-1797624085054422400/` (7200 s da `first-boot-scan`), stadio `android-boot-action`, salvata 2026-12-18T22:04:28Z |
+| Catena sottostante | strato `a10emu-gralloc-linear+quiet-services-on-k706-state-first-boot-scan` (`4a93ee69…`) → `first-boot-scan` (`12683f7e…`) → STOCK_SWIFTSHADER `ext4-silent` (`51a1cf29…`) → userdata `ext4-silent` (`3f7d0323…`) → base |
+| Contenuto diagnostico | 48,5 GB nella partizione userdata scritti dal vecchio modello eMMC durante il trim di `/data` (pattern 0xff, `E-A10-FSTRIM`); `/data` dopo il riavvio del framework e lo stallo di init (`E-A10-CLASSRESTART`). Le evidenze restano nella ricevuta della corsa in `Local/S3.zip` |
+| Verifica dipendenze | 27 immagini qcow2 sotto `Local/` lette con `qemu-img info --backing-chain -U`: nessuna ha questo stato nella catena; unico riferimento testuale il manifesto storico `baseline-after-run1.json` |
+| Conservato | lo strato di prima versione (786.432 byte), necessario a ripetere la prima corsa; nessun altro stato eliminato |
+
+| Passo | Osservazione | Decisione / correzione |
+|---|---|---|
+| W-40, eMMC | Patch QEMU 0004: su una eMMC ad indirizzamento a blocchi erase, trim e discard (CMD35/36/38) azzerano l'intervallo con `blk_pwrite_zeroes(BDRV_REQ_MAY_UNMAP)` invece di scrivere ogni blocco. Suite qtest estesa, 14/14: cancellazioni allineate su dati di backing e overlay, singolo blocco, ripetuta, sovrapposta, estremi non allineati; blocchi adiacenti intatti; persistenza dopo riavvio di QEMU, attraverso un ulteriore overlay e dopo il ripristino di uno snapshot interno; valore cancellato coerente con `ERASED_MEM_CONT` del modello e dell'EXT_CSD originale (`E-A10-EMMC-ERASE`) | W-40 VERIFIED |
+| KI 56, GPIO di alimentazione | Il PL061 sicuro del `k706` usava i pull-up predefiniti di QEMU: la linea di spegnimento era alta già al reset (QEMU usciva in 0,11 s senza `-no-shutdown`) e le richieste PSCI SYSTEM_OFF/SYSTEM_RESET del monitor EL3 non producevano alcun fronte (controllo negativo, `E-A10-POWERGPIO`) | Correzione nel modello: `pullups=0`, `pulldowns=0xff` come `virt`; sei varianti di avvio restano in esecuzione, pin 0 → `guest-shutdown`, pin 1 → `guest-reset`; nessun evento filtrato (`E-A10-POWERGPIO-FIX`, W-42) |
+| W-41 | `oneshot` aggiunto ai sei servizi, solo in A10_EMU; nuovo strato `…-c2a0944c-…` (il nome contiene il digest del contenuto, così uno stato salvato non perde mai il suo strato) | Verifica dinamica con `ctl.restart hwservicemanager` |
+| Seconda corsa (4 vCPU, 2 GiB) | Trim di `/data` completato, stato salvato 45 MB invece di 48,5 GB; nessuno dei sei servizi avviato, nessun `class_restart`; init mai in stallo (thread principale occupato dai cicli dell'hardware non modellato: `ctl.interface_start` del keymaster ogni 3,7 s, riassociazione USB ogni 12 s); S8 non raggiunto: il Watchdog di Android uccide system_server nove volte nell'ultima fase di avvio (`E-A10-BOOT2`, `E-A10-WATCHDOG`) | KI 57: velocità di TCG contro il limite fisso di 60 s, non un difetto del firmware |
+| Terza corsa (8 vCPU, 4 GiB) | Avvio circa 1,7 volte più lento (zygote 894 s contro 521 s); il Watchdog interviene già nella costruzione di PackageManagerService; nell'ondata di riavvii che segue init entra di nuovo nello stallo di KI 53 a 2190 s, **senza** che i sei servizi siano mai partiti (`E-A10-BOOT3`) | Si resta a 4 vCPU; lo stallo è il difetto latente dell'init originale, raggiungibile da qualunque raffica di proprietà: va tolta la causa delle uccisioni del Watchdog |
+| Profilo di I/O | All'inizio della terza corsa QEMU legge circa 1.850 blocchi da 512 byte al secondo usando 2,3 thread su 12: l'ospite attende il modello eMMC, che legge ogni blocco di un trasferimento multiplo con una richiesta separata (`E-A10-IO-BOUND`, KI 58) | W-44 |
+| W-44, patch 0005 | READ_MULTIPLE_BLOCK legge i blocchi del trasferimento con una sola richiesta in una finestra svuotata da ogni comando e dal reset, mai oltre la fine della partizione. Suite qtest di 22 passi: dati e stati identici byte per byte al binario senza patch, 21 richieste invece di 3.294 (`E-A10-EMMC-READ`) | Quarta corsa: stessi ingressi della seconda, cambia solo il binario |
+| Evidenze | La ricevuta conservava solo i primi 8 MiB della console (29,5 MB nella seconda corsa) | `stock.py` conserva testa e coda di ogni log fino a 32 MiB ciascuna (`vault_logs`), con test |
+| Quarta corsa (patch 0005) | Stessi ingressi della seconda: richieste di lettura medie da 45 KB invece di 0,5 KB, precaricamento di zygote 124 s invece di 1.435 s; system_server riparte sette volte, il Watchdog lo uccide nell'ultima fase (`IVold.remountUid`); init risponde alle sonde in 10–36 s, poi entra in stallo verso 6000 s; il PC entra in Modern Standby e il relè MCU si ferma per il timeout di Unicorn (`E-A10-BOOT4`, `E-A10-HOST-STANDBY`, KI 59) | L'I/O non è più il limite; la fase finale è legata alla CPU sotto TCG. `stock.py --keep-awake` |
+| Corsa W-41 dedicata | `ctl.restart hwservicemanager` a 1406 s: `class_restart main`, `hal`, `early_hal` riavviano 70 servizi; dei sei ne partono tre, una volta ciascuno, e refnotify uscito non viene riavviato (`oneshot` funziona); ma l'ondata stessa porta l'init originale nello stallo di KI 53 in meno di un minuto (`E-A10-W41`) | W-41 PARZIALE: il problema residuo è KI 53; proposta l'opzione C di W-39 (buffer dei socket più ampio prima di init) |
+| Baseline STOCK | 34 voci, 0 differenze negli ingressi STOCK dopo le corse (`E-A10-BASELINE2`) | — |
+
 ## 2026-12-18 · Sessione 3l — A10_EMU: W-37 opzione A e W-39 opzione B (non STOCK)
 
 **Base:** `300c7c3` · **Attività:** W-37, W-39, nuove W-40 e W-41 · **Milestone:** MS (tabella A10_EMU separata; STOCK invariato).

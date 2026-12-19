@@ -1,0 +1,48 @@
+From: K706 NEXT Engineering <k706-engineering@localhost.invalid>
+Subject: [PATCH 4/4] hw/sd: eMMC erase zeroes the range instead of writing every block
+
+sd_erase() writes 0xff into every 512-byte block of the erased range. For
+an eMMC the driver sends erase, trim and discard as CMD38, and Android's
+vold trims the whole free space of userdata (100+ GiB on the K706 image),
+so one fstrim became 100+ GiB of host writes and starved every other I/O
+of the guest for hours (K706 NEXT known issue 54).
+
+On an eMMC erased blocks read as EXT_CSD ERASED_MEM_CONT declares, which
+is 0 for this model and for the original K706 part, so a block-addressed
+(high-capacity) eMMC zeroes the range with blk_pwrite_zeroes and
+BDRV_REQ_MAY_UNMAP: a qcow2 image records zero clusters instead of data.
+SD cards and byte-addressed cards keep the existing behaviour, including
+the write-protect group check.
+
+SPDX-License-Identifier: GPL-2.0-or-later
+---
+diff --git a/hw/sd/sd.c b/hw/sd/sd.c
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -1364,6 +1364,26 @@
+     sd->erase_start = INVALID_ADDRESS;
+     sd->erase_end = INVALID_ADDRESS;
+     sd->csd[14] |= 0x40;
++
++    if (sd_is_emmc(sd) && !sdsc) {
++        /*
++         * K706 NEXT: on a block-addressed eMMC an erase (the driver also
++         * sends trim and discard as CMD38) unmaps the blocks, which then
++         * read as EXT_CSD ERASED_MEM_CONT declares: 0 for this model and for
++         * the original K706 part. Writing that value block by block turns a
++         * file-system trim of a 100 GiB partition into 100 GiB of host
++         * writes, so zero the range without allocating data in the image.
++         * Byte-addressed cards keep the write-protect group handling below.
++         */
++        uint64_t erase_bytes = erase_end - erase_start + erase_len;
++
++        if (!sd->blk || blk_pwrite_zeroes(sd->blk,
++                                          erase_start + sd_part_offset(sd),
++                                          erase_bytes, BDRV_REQ_MAY_UNMAP) < 0) {
++            fprintf(stderr, "sd_erase: write zeroes error on host side\n");
++        }
++        return;
++    }
+ 
+     memset(sd->data, 0xff, erase_len);
+     for (erase_addr = erase_start; erase_addr <= erase_end;

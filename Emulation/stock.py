@@ -355,7 +355,8 @@ class StockRun:
                   'profile': self.profile, 'token': token, 'utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
                   'target': 'QEMU virt (generic ARMv8.2 + GICv3), not UMS512', 'smp': self.smp, 'mem_mib': self.mem,
                   'cpu': self.cpu, 'bootargs': self.bootargs, 'icount': self.icount, 'mttcg': self.mttcg,
-                  'seconds': self.seconds, 'samples': [], 'error': None}
+                  'seconds': self.seconds, 'samples': [], 'error': None,
+                  'host_keep_awake': getattr(self, 'keep_awake', False)}
         with tempfile.TemporaryDirectory(dir=LOCAL / 'tmp') as folder:
             folder = Path(folder)
             (folder / 'Image').write_bytes(self.image)
@@ -515,9 +516,10 @@ class StockRun:
             except Exception as exc:              # a failed save must not hide the run result
                 result['saved_state'] = {'error': repr(exc)}
         if self.vault:
+            entries, result['long_logs'] = vault_logs(logs)
             with zipfile.ZipFile(self.vault, 'a', zipfile.ZIP_DEFLATED) as out:
-                for name, data in logs.items():
-                    out.writestr(token + name, data[:8 << 20])
+                for name, data in entries:
+                    out.writestr(token + name, data)
                 out.writestr(token + 'dmesg.txt', '\n'.join(result.get('dmesg', [])))
                 out.writestr(token + 'result.json', json.dumps(result, indent=1))
         return result
@@ -700,6 +702,57 @@ def derive_k706_display(tree, clk26m, edits, stop_state=False):
     return set(K706_DISPLAY_KEEP) | {'/' + name for name, _ in K706_DISPLAY_CLOCKS}
 
 
+class KeepAwake:
+    """Windows power request for the length of a run (`--keep-awake`).
+
+    Idle standby suspends QEMU, the console tap and the MCU relay together; the relay's Unicorn slice then ends on
+    its wall-clock timeout (KNOWN_ISSUES 59). SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) on the
+    calling thread asks Windows not to enter idle standby until the run ends; the request is cleared on exit. No
+    setting is changed, the display may still turn off, and a user-initiated sleep or a closed lid still win.
+    Elsewhere it does nothing."""
+    ES_CONTINUOUS = 0x80000000
+    ES_SYSTEM_REQUIRED = 0x00000001
+
+    def __init__(self, enabled=True):
+        self.enabled = bool(enabled) and sys.platform == 'win32'
+        self.active = False
+
+    def __enter__(self):
+        if self.enabled:
+            import ctypes
+            flags = self.ES_CONTINUOUS | self.ES_SYSTEM_REQUIRED
+            self.active = bool(ctypes.windll.kernel32.SetThreadExecutionState(flags))
+        return self
+
+    def __exit__(self, *exc):
+        if self.active:
+            import ctypes
+            ctypes.windll.kernel32.SetThreadExecutionState(self.ES_CONTINUOUS)
+            self.active = False
+        return False
+
+
+LOG_KEEP = 32 << 20                 # bytes of a run log kept as its head, and again as its tail (a 2 h
+                                    # A10_EMU console is about 30 MB, so it is kept whole)
+
+
+def vault_logs(logs, keep=LOG_KEEP):
+    """Vault entries for the run logs: (name, bytes) pairs and the layout of every log longer than keep.
+
+    Each log keeps its first keep bytes under its own name. A longer log also keeps its last keep bytes, without
+    the part already in the head, as NAME.tail: head + tail is the whole log up to 2 * keep bytes, and beyond that
+    only the middle is missing. Late events of long runs (a class_restart after hours) stay in the evidence."""
+    entries, layout = [], {}
+    for name, data in logs.items():
+        entries.append((name, data[:keep]))
+        if len(data) > keep:
+            offset = max(keep, len(data) - keep)
+            entries.append((name + '.tail', data[offset:]))
+            layout[name] = {'bytes': len(data), 'head_bytes': keep, 'tail_offset': offset,
+                            'missing_bytes': offset - keep}
+    return entries, layout
+
+
 def passive_console(data, tap=None):
     """Serial console bytes written before anything was typed into it (kernel console and init output only).
 
@@ -823,6 +876,9 @@ def main():
                         help='k706: A10_EMU adaptations (NOT STOCK) in a layer above the STOCK_SWIFTSHADER vendor: '
                              'gralloc-linear (W-37 A), quiet-services (W-39 B), a comma-separated list or all; '
                              'receipts go under a10emu/ (Emulation/adaptations.py)')
+    parser.add_argument('--keep-awake', action='store_true',
+                        help='Windows: ask the host not to enter idle standby during the run (a power '
+                             'request released at exit; no setting is changed)')
     parser.add_argument('--no-vault', action='store_true', help='do not append evidence to Local/S3.zip')
     options = parser.parse_args()
     if options.from_state:
@@ -843,7 +899,9 @@ def main():
                    console_commands=options.console_cmd, console_trigger=options.console_trigger,
                    display=options.display, graphics=options.graphics, screendumps=options.screendump_at,
                    from_state=options.from_state, save_state=options.save_state, adapt=selected)
-    result = run.run()
+    with KeepAwake(options.keep_awake) as awake:
+        run.keep_awake = awake.active
+        result = run.run()
     summary = {key: result.get(key) for key in ('token', 'configuration', 'profile', 'icount', 'stage', 'blocker',
                                                  'failure_class', 'smc_calls', 'smc_unmodelled_fids',
                                                  'userspace_reboot', 'error', 'saved_state')}

@@ -6,7 +6,7 @@ Subcommands (run in order the first time; each is idempotent):
   prepare    extract a fresh source tree and apply Emulation/QEMU/src (new files) and patches/*.patch
   configure  configure an aarch64-softmmu build (no downloads, docs or GUI)
   build      compile and stage qemu-system-aarch64.exe under Local/k706-qemu/bin
-  test       run machine/device listing checks against the staged binary
+  test       run machine/device listing checks against the staged binary, plus the qtest eMMC erase check
   run-stock  launch the STOCK configuration on the k706 machine (Emulation/stock.py --profile k706)
   status     print what is present
 
@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -363,10 +364,636 @@ def test():
         probe = subprocess.run([str(exe), '-device', f'{name},help'], capture_output=True, text=True, timeout=60)
         checks['devices'][name] = probe.returncode == 0 and (expected is None or expected in probe.stdout)
     checks['emmc_model'] = checks['devices']['emmc']
-    checks['passed'] = checks['machine_k706'] and checks['virt_present'] and all(checks['devices'].values())
+    checks['emmc_erase'] = test_emmc_erase(exe)
+    checks['emmc_read_ahead'] = test_emmc_read_ahead(exe)
+    checks['power_gpio'] = test_power_gpio(exe)
+    checks['passed'] = checks['machine_k706'] and checks['virt_present'] and all(checks['devices'].values()) and \
+        checks['emmc_erase']['passed'] and checks['emmc_read_ahead']['passed'] and checks['power_gpio']['passed']
     print(json.dumps(checks, indent=1))
     receipt('test', checks)
     return checks
+
+
+# ---------------------------------------------------------------- eMMC erase (patch 0004, K706 NEXT W-40)
+SDHC = 0x71400000                       # k706 machine: UNISOC SDHC r11p1 with QEMU's emmc card
+EMMC_BOOT = 8 << 20                     # two 4 MiB boot partitions before the user area in the image
+
+
+class Qtest:
+    """Minimal qtest client over a loopback TCP chardev (QEMU's Windows stdio chardev does not serve
+    pipes); IRQ notifications are skipped."""
+
+    def __init__(self, argv, cwd, port, timeout=60):
+        import socket
+        self.child = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT, text=True)
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                self.link = socket.create_connection(('127.0.0.1', port), timeout=timeout)
+                break
+            except OSError:
+                if self.child.poll() is not None or time.monotonic() > deadline:
+                    raise RuntimeError(f'qtest endpoint not reachable: {self.child.stdout.read()[-800:]}')
+                time.sleep(0.2)
+        self.stream = self.link.makefile('rw', encoding='ascii', newline='\n')
+
+    def __call__(self, line):
+        self.stream.write(line + '\n')
+        self.stream.flush()
+        return self.reply(line)
+
+    def reply(self, line):
+        while True:
+            reply = self.stream.readline()
+            if not reply:
+                raise RuntimeError(f'qtest closed after {line!r}')
+            if reply.startswith(('OK', 'FAIL', 'ERR')):
+                if not reply.startswith('OK'):
+                    raise RuntimeError(f'qtest {line!r}: {reply.strip()}')
+                return reply.split()[1] if len(reply.split()) > 1 else None
+
+    def pipeline(self, lines, chunk=1024):
+        """Many commands with one round trip per chunk (qtest answers them in order); the reply values."""
+        values = []
+        for start in range(0, len(lines), chunk):
+            part = lines[start:start + chunk]
+            self.stream.write('\n'.join(part) + '\n')
+            self.stream.flush()
+            values.extend(self.reply(line) for line in part)
+        return values
+
+    def close(self):
+        self.stream.close()
+        self.link.close()
+
+
+def qmp_quit(port, timeout=30):
+    """Graceful exit through QMP, so that the qcow2 metadata (zero clusters) is flushed."""
+    import socket
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            link = socket.create_connection(('127.0.0.1', port), timeout=5)
+            break
+        except OSError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.2)
+    with link:
+        stream = link.makefile('rw', encoding='utf-8', newline='\n')
+        stream.readline()                                                  # greeting
+        for command in ('qmp_capabilities', 'quit'):
+            stream.write(json.dumps({'execute': command}) + '\n')
+            stream.flush()
+            stream.readline()
+
+
+def free_ports(count):
+    """Distinct free loopback ports (all bound at once, then released)."""
+    import socket
+    probes = []
+    for _ in range(count):
+        probe = socket.socket()
+        probe.bind(('127.0.0.1', 0))
+        probes.append(probe)
+    ports = [probe.getsockname()[1] for probe in probes]
+    for probe in probes:
+        probe.close()
+    return ports
+
+
+class EmmcBench:
+    """One qtest QEMU (k706 machine, SDHC r11p1, QEMU's emmc card on `image`), card brought to the transfer
+    state through the controller registers as a driver does: CMD0, CMD1, CMD2, CMD3, CMD7."""
+
+    INIT = (('CMD0', 0, 0, 0x00), ('CMD1', 1, 0x40FF8080, 0x02), ('CMD2', 2, 0, 0x09),
+            ('CMD3', 3, 0x10000, 0x1A), ('CMD7', 7, 0x10000, 0x1B))
+
+    def __init__(self, exe, folder, image, extra=()):
+        self.qmp_port, qtest_port = free_ports(2)
+        # -no-shutdown/-no-reboot as Emulation/stock.py uses them (since the KI 56 fix they are not required)
+        argv = [str(exe), '-machine', 'k706', '-accel', 'qtest', '-no-shutdown', '-no-reboot', '-qtest',
+                f'tcp:127.0.0.1:{qtest_port},server=on,wait=on', '-qtest-log', 'none', '-display', 'none',
+                '-nodefaults', '-bios', 'bios.bin', '-qmp', f'tcp:127.0.0.1:{self.qmp_port},server=on,wait=off',
+                '-drive', f'if=sd,index=0,format=qcow2,file={image}', *extra]
+        self.qtest = Qtest(argv, folder, qtest_port)
+        q = self.qtest
+        q(f'writeb {SDHC + 0x29:#x} 0xf')                                    # bus power, 3.3 V
+        q(f'writew {SDHC + 0x2C:#x} 0x5')                                    # internal + SD clock on
+        q(f'writew {SDHC + 0x34:#x} 0xffff')                                 # normal status enables
+        q(f'writew {SDHC + 0x36:#x} 0xffff')                                 # error status enables
+        self.init = {name: self.command(index, argument, flags) for name, index, argument, flags in self.INIT}
+
+    def command(self, index, argument, flags, transfer_mode=0, clear=True):
+        """Issue one command; returns RSPREG0 and the normal and error interrupt status it raised."""
+        q = self.qtest
+        q(f'writel {SDHC + 0x08:#x} {argument:#x}')
+        q(f'writel {SDHC + 0x0C:#x} {(((index << 8) | flags) << 16) | transfer_mode:#x}')
+        reply = {'response': int(q(f'readl {SDHC + 0x10:#x}'), 16),
+                 'normal': int(q(f'readw {SDHC + 0x30:#x}'), 16),
+                 'error': int(q(f'readw {SDHC + 0x32:#x}'), 16)}
+        if clear:
+            self.clear()
+        return reply
+
+    def clear(self):
+        self.qtest(f'writew {SDHC + 0x30:#x} 0xffff')
+        self.qtest(f'writew {SDHC + 0x32:#x} 0xffff')
+
+    def read_block(self, index, argument):
+        """One 512-byte block read in PIO mode (CMD8 SEND_EXT_CSD or CMD17 READ_SINGLE_BLOCK)."""
+        q = self.qtest
+        q(f'writew {SDHC + 0x04:#x} 0x200')                                  # block size 512
+        q(f'writew {SDHC + 0x06:#x} 0x1')                                    # one block
+        reply = self.command(index, argument, 0x3A, transfer_mode=0x10, clear=False)   # R1, data, read
+        data = b''.join(struct.pack('<I', int(q(f'readl {SDHC + 0x20:#x}'), 16)) for _ in range(128))
+        reply['after_read'] = int(q(f'readw {SDHC + 0x30:#x}'), 16)
+        self.clear()
+        return data, reply
+
+    def erase(self, first, last):
+        """CMD35/CMD36/CMD38 (eMMC erase group start/end, erase) and CMD13 for the state afterwards."""
+        steps = {'CMD35': self.command(35, first, 0x1A), 'CMD36': self.command(36, last, 0x1A),
+                 'CMD38': self.command(38, 0, 0x1B), 'CMD13': self.command(13, 0x10000, 0x1A)}
+        return {'errors': sorted({step['error'] for step in steps.values()}),
+                'state_after': (steps['CMD13']['response'] >> 9) & 0xF,
+                'erase_status': f"{steps['CMD38']['response']:#010x}"}
+
+    def switch_partition(self, access):
+        """CMD6 SWITCH, write byte EXT_CSD 179 PARTITION_CONFIG: access 0 user area, 1 boot 1, 2 boot 2."""
+        return {'CMD6': self.command(6, (3 << 24) | (179 << 16) | (access << 8), 0x1B),
+                'CMD13': self.command(13, 0x10000, 0x1A)}
+
+    def pio(self, index, argument, count, write=False, cmd23=False, payload=b''):
+        """Data command in PIO mode through the Buffer Data Port, as a driver without DMA issues it: CMD17/CMD24
+        for one block, CMD18/CMD25 counted with an explicit CMD23 SET_BLOCK_COUNT or open-ended with Auto CMD12.
+        Returns the statuses of every command and the data read."""
+        q = self.qtest
+        steps = {}
+        multi = index in (18, 25)
+        if cmd23:
+            steps['CMD23'] = self.command(23, count, 0x1A)
+        q(f'writew {SDHC + 0x04:#x} 0x200')                                  # 512-byte blocks
+        q(f'writew {SDHC + 0x06:#x} {count:#x}')
+        mode = 0x02 | (0 if write else 0x10) | (0x20 if multi else 0) | (0x04 if multi and not cmd23 else 0)
+        reply = self.command(index, argument, 0x3A, transfer_mode=mode, clear=False)
+        port = f'{SDHC + 0x20:#x}'
+        if write:
+            words = struct.unpack(f'<{len(payload) // 4}I', payload)
+            self.qtest.pipeline([f'writel {port} {word:#x}' for word in words])
+            data = b''
+        else:
+            values = self.qtest.pipeline([f'readl {port}'] * (count * 128))
+            data = struct.pack(f'<{len(values)}I', *(int(value, 16) for value in values))
+        reply.update(normal_end=int(q(f'readw {SDHC + 0x30:#x}'), 16),
+                     error_end=int(q(f'readw {SDHC + 0x32:#x}'), 16))
+        self.clear()
+        steps[f'CMD{index}'] = reply
+        steps['CMD13'] = self.command(13, 0x10000, 0x1A)
+        return steps, data
+
+    def close(self):
+        try:
+            self.qtest.close()
+            qmp_quit(self.qmp_port)
+            self.qtest.child.wait(timeout=60)
+        except Exception:                                                    # never leave a QEMU behind
+            self.qtest.child.kill()
+            raise
+
+
+EXT_CSD_FIELDS = {181: 'ERASED_MEM_CONT', 175: 'ERASE_GROUP_DEF', 224: 'HC_ERASE_GRP_SIZE',
+                  231: 'SEC_FEATURE_SUPPORT', 232: 'TRIM_MULT', 192: 'EXT_CSD_REV'}
+ORIGINAL_EXT_CSD = BASE.parent / 'ROCO_K706_Backup_V3' / 'Hardware_Info' / 'EXT_CSD.bin'   # read only
+
+
+def read_window(emmc, image, folder, offset, length):
+    out = Path(folder) / 'window.raw'
+    emmc.qemu_img('convert', '--image-opts', f'driver=raw,offset={offset},size={length},file.driver=qcow2,'
+                  f'file.file.filename={image}', '-O', 'raw', out)
+    data = out.read_bytes()
+    out.unlink()
+    return data
+
+
+def test_emmc_erase(exe):
+    """Erase semantics of the k706 eMMC model under qtest (patch 0004, W-40, no guest code).
+
+    Image: 8 MiB boot area + 4 GiB user area (high capacity). An 8 MiB window at user offset 1 GiB holds 0xab
+    in the backing file and, from 4 to 5 MiB, 0xcd written into the overlay; an internal snapshot
+    `pre-erase` is taken. Session 1 reads the card's EXT_CSD (CMD8), then erases: an aligned range across
+    backing-only and overlay data (3-5 MiB), one single block, the first range again, an overlapping range
+    (4.5-6 MiB) and a range with unaligned ends (7 MiB + 512 B ... + 130,560 B), and reads boundary blocks
+    back through the card (CMD17). Session 2 restarts QEMU on the same overlay and reads them again. Then
+    the image is read whole, through a further overlay (the device-state chain), and after reverting the
+    internal snapshot.
+    """
+    sys.path.insert(0, str(BASE))
+    from Emulation import emmc
+    import tempfile
+    user = 1 << 30
+    window = (EMMC_BOOT + user, 8 << 20)
+    first_sector = user >> 9
+    erases = [('across-backing-and-overlay', 6144, 10239), ('single-block', 1, 1),
+              ('repeated', 6144, 10239), ('overlapping', 9216, 12287), ('unaligned-ends', 14337, 14590)]
+    expected = bytearray(b'\xab' * window[1])
+    expected[4 << 20:5 << 20] = b'\xcd' * (1 << 20)
+    before = bytes(expected)
+    for _, low, high in erases:
+        expected[low * 512:(high + 1) * 512] = bytes((high - low + 1) * 512)
+    expected = bytes(expected)
+    probes = sorted({p for _, low, high in erases for p in (low - 1, low, high, high + 1)} | {0, 2, 16383})
+    result = {'passed': False, 'erases': [], 'checks': {}}
+    checks = result['checks']
+    with tempfile.TemporaryDirectory(dir=LOCAL / 'tmp') as folder:
+        folder = Path(folder)
+        base, overlay, chained = folder / 'base.qcow2', folder / 'overlay.qcow2', folder / 'chained.qcow2'
+        emmc.qemu_img('create', '-f', 'qcow2', base, str(EMMC_BOOT + (4 << 30)))
+        (folder / 'ab.raw').write_bytes(b'\xab' * window[1])
+        emmc.qemu_img('convert', '-n', '-f', 'raw', folder / 'ab.raw', '--target-image-opts',
+                      emmc.region(base, window[0], window[1]))
+        emmc.qemu_img('create', '-f', 'qcow2', '-F', 'qcow2', '-b', base, overlay)
+        (folder / 'cd.raw').write_bytes(b'\xcd' * (1 << 20))
+        emmc.qemu_img('convert', '-n', '-f', 'raw', folder / 'cd.raw', '--target-image-opts',
+                      emmc.region(overlay, window[0] + (4 << 20), 1 << 20))
+        emmc.qemu_img('snapshot', '-c', 'pre-erase', overlay)
+        (folder / 'bios.bin').write_bytes(bytes(4096))
+        checks['setup_matches'] = read_window(emmc, overlay, folder, *window) == before
+
+        bench = EmmcBench(exe, folder, overlay)
+        try:
+            result['init'] = {name: {key: f'{value:#x}' for key, value in reply.items()}
+                              for name, reply in bench.init.items()}
+            ext_csd, _ = bench.read_block(8, 0)
+            for name, low, high in erases:
+                result['erases'].append(dict(bench.erase(first_sector + low, first_sector + high),
+                                             name=name, first=low, last=high))
+            session1 = {p: bench.read_block(17, first_sector + p)[0] for p in probes}
+        finally:
+            bench.close()
+        bench = EmmcBench(exe, folder, overlay)                                # restart on the same image
+        try:
+            session2 = {p: bench.read_block(17, first_sector + p)[0] for p in probes}
+        finally:
+            bench.close()
+
+        model = {name: ext_csd[index] for index, name in EXT_CSD_FIELDS.items()}
+        result['ext_csd_model'] = {name: f'{value:#04x}' for name, value in model.items()}
+        checks['card_high_capacity'] = bool(int(result['init']['CMD1']['response'], 16) & 0x40000000)
+        checks['ext_csd_sector_count'] = struct.unpack_from('<I', ext_csd, 212)[0] == (4 << 30) >> 9
+        erased_value = 0 if model['ERASED_MEM_CONT'] == 0 else 0xFF
+        checks['erased_value_matches_model_ext_csd'] = erased_value == 0
+        if ORIGINAL_EXT_CSD.is_file():
+            original = ORIGINAL_EXT_CSD.read_bytes()
+            result['ext_csd_original'] = {name: f'{original[index]:#04x}' for index, name in EXT_CSD_FIELDS.items()}
+            checks['erased_value_matches_original_ext_csd'] = original[181] == model['ERASED_MEM_CONT'] == 0
+        checks['erase_commands_ok'] = all(item['errors'] == [0] and item['state_after'] == 4
+                                          for item in result['erases'])
+        checks['card_reads_after_erase'] = all(session1[p] == expected[p * 512:(p + 1) * 512] for p in probes)
+        checks['card_reads_after_restart'] = all(session2[p] == expected[p * 512:(p + 1) * 512] for p in probes)
+        image = read_window(emmc, overlay, folder, *window)
+        checks['image_matches_expected'] = image == expected
+        checks['adjacent_blocks_intact'] = all(
+            image[(low - 1) * 512:low * 512] == expected[(low - 1) * 512:low * 512] and
+            image[(high + 1) * 512:(high + 2) * 512] == expected[(high + 1) * 512:(high + 2) * 512]
+            for _, low, high in erases)
+        mapping = json.loads(emmc.qemu_img('map', '--output=json', overlay))
+        top = [item for item in mapping if item.get('depth') == 0]
+        data_ranges = [(item['start'], item['start'] + item['length']) for item in top if item.get('data')]
+        zero_ranges = [(item['start'], item['start'] + item['length']) for item in top if item.get('zero')]
+        full = (window[0] + (3 << 20), window[0] + (6 << 20))                 # union of the aligned erases
+        covered = sum(max(0, min(end, full[1]) - max(start, full[0])) for start, end in zero_ranges)
+        checks['zero_clusters_cover_aligned_erases'] = covered == full[1] - full[0]
+        result['overlay_data_bytes'] = sum(end - start for start, end in data_ranges)
+        checks['data_only_in_partial_clusters'] = result['overlay_data_bytes'] <= 3 * 65536 and all(
+            window[0] <= start and end <= window[0] + window[1] for start, end in data_ranges)
+        emmc.qemu_img('create', '-f', 'qcow2', '-F', 'qcow2', '-b', overlay, chained)
+        checks['state_chain_reads_erased'] = read_window(emmc, chained, folder, *window) == expected
+        chained.unlink()
+        emmc.qemu_img('snapshot', '-a', 'pre-erase', overlay)
+        checks['snapshot_revert_restores_data'] = read_window(emmc, overlay, folder, *window) == before
+        result['probes'] = len(probes)
+        result['passed'] = all(checks.values())
+    return result
+
+
+# ---------------------------------------------------------------- eMMC multi-block read-ahead (patch 0005, W-44)
+EMMC_PART_BASE = {0: EMMC_BOOT, 1: 0, 2: EMMC_BOOT // 2}          # image offset of each partition access
+
+
+def emmc_read_sequence(user_blocks, window_block, overlay_block):
+    """The fixed command sequence of the read-ahead suite: (step, kind, partition, first block, count, cmd23)."""
+    last = user_blocks - 1
+    boot = (EMMC_BOOT // 2) // 512
+    return [
+        ('user-2100-cmd23', 'read', 0, window_block + 1, 2100, True),      # > 1 MiB: the window refills
+        ('user-1-cmd23', 'read', 0, window_block + 5000, 1, True),
+        ('user-7-overlay-cmd23', 'read', 0, overlay_block + 3, 7, True),
+        ('user-200-open', 'read', 0, overlay_block - 16, 200, False),       # > 64 KiB open-ended window
+        ('user-end-512-cmd23', 'read', 0, last - 511, 512, True),
+        ('user-end-64-open', 'read', 0, last - 63, 64, False),
+        ('user-past-end-cmd23', 'read', 0, last - 1, 4, True),              # two blocks beyond the card
+        ('stop-after-past-end', 'stop', 0, 0, 0, False),                    # CMD12, as a driver recovers
+        ('switch-boot1', 'switch', 1, 0, 0, False),
+        ('boot1-end-256-cmd23', 'read', 1, boot - 256, 256, True),
+        ('boot1-end-64-open', 'read', 1, boot - 64, 64, False),
+        ('boot1-across-end-cmd23', 'read', 1, boot - 4, 8, True),
+        ('switch-boot2', 'switch', 2, 0, 0, False),
+        ('boot2-head-16-cmd23', 'read', 2, 0, 16, True),
+        ('switch-user', 'switch', 0, 0, 0, False),
+        ('user-before-write', 'read', 0, window_block + 100, 16, True),
+        ('write-cmd24', 'write', 0, window_block + 103, 1, False),
+        ('user-after-cmd24', 'read', 0, window_block + 100, 16, True),
+        ('write-cmd25-cmd23', 'write', 0, window_block + 108, 4, True),
+        ('user-after-cmd25', 'read', 0, window_block + 100, 16, True),
+        ('erase', 'erase', 0, window_block + 110, 2, False),
+        ('user-after-erase', 'read', 0, window_block + 100, 16, True),
+    ]
+
+
+def run_read_sequence(exe, folder, image, user_blocks, sequence, payloads, trace):
+    """Run the sequence on one binary; returns per step the statuses, the data and the elapsed time."""
+    bench = EmmcBench(exe, folder, image, extra=('-trace', f'enable=sdcard_read_block,file={trace}'))
+    steps = {}
+    try:
+        for name, kind, partition, first, count, cmd23 in sequence:
+            started = time.monotonic()
+            if kind == 'switch':
+                status, data = bench.switch_partition(partition), b''
+            elif kind == 'stop':
+                status = {'CMD12': bench.command(12, 0, 0x1B), 'CMD13': bench.command(13, 0x10000, 0x1A)}
+                data = b''
+            elif kind == 'erase':
+                status, data = bench.erase(first, first + count - 1), b''
+            elif kind == 'write':
+                status, data = bench.pio(25 if count > 1 else 24, first, count, write=True, cmd23=cmd23,
+                                         payload=payloads[name])
+            else:
+                status, data = bench.pio(18, first, count, cmd23=cmd23)
+            steps[name] = {'status': status, 'data': data, 'seconds': round(time.monotonic() - started, 4)}
+    finally:
+        bench.close()
+    return steps
+
+
+def test_emmc_read_ahead(exe, reference=None):
+    """Multi-block reads of the k706 eMMC model under qtest (patch 0005, W-44, no guest code).
+
+    Image: 8 MiB boot area (two 4 MiB boot partitions) + 4 GiB user area, with deterministic random data in a
+    3 MiB user window (and 192 KiB more, at an offset that is not cluster aligned, in an overlay), in the last
+    256 KiB of the user area, the last 128 KiB of boot 1 and the first 128 KiB of boot 2. A fixed sequence of
+    PIO transfers (emmc_read_sequence): CMD18 counted with CMD23 up to 2100 blocks, so that the 1 MiB window
+    refills, and open-ended with Auto CMD12; reads at the end of the user area, past it, at the end of boot 1
+    and across it (with CMD12 after the past-end read, as a driver recovers), in boot 2; reads after a CMD24
+    and a CMD25 write and after an erase of blocks that the
+    previous read had fetched. Every read is compared with the image content (the out-of-range blocks of the
+    past-end read are left to the reference), and the host block requests are counted with the
+    sdcard_read_block trace. With `reference`, a binary without the patch, the same sequence runs there too on
+    a copy of the image, and every status and every byte must be identical.
+    """
+    sys.path.insert(0, str(BASE))
+    from Emulation import emmc
+    import random
+    import re
+    import tempfile
+    user_size = 4 << 30
+    user_blocks = user_size // 512
+    window = (EMMC_BOOT + (1 << 30), 3 << 20)
+    overlay_offset = window[0] + (1 << 20) + 4096
+    regions = {
+        'user-window': (window[0], random.Random(7061).randbytes(window[1])),
+        'user-end': (EMMC_BOOT + user_size - (256 << 10), random.Random(7062).randbytes(256 << 10)),
+        'boot1-end': (EMMC_BOOT // 2 - (128 << 10), random.Random(7063).randbytes(128 << 10)),
+        'boot2-head': (EMMC_BOOT // 2, random.Random(7064).randbytes(128 << 10)),
+    }
+    overlay_data = random.Random(7065).randbytes(192 << 10)
+    window_block = (window[0] - EMMC_BOOT) // 512
+    overlay_block = (overlay_offset - EMMC_BOOT) // 512
+    sequence = emmc_read_sequence(user_blocks, window_block, overlay_block)
+    payloads = {'write-cmd24': random.Random(7066).randbytes(512),
+                'write-cmd25-cmd23': random.Random(7067).randbytes(4 * 512)}
+    image_model = {}                                                 # image block -> 512 bytes (absent: zeros)
+
+    def store(offset, data):
+        for index in range(0, len(data), 512):
+            image_model[(offset + index) // 512] = data[index:index + 512]
+
+    for offset, data in regions.values():
+        store(offset, data)
+    store(overlay_offset, overlay_data)
+    expected = {}
+    for name, kind, partition, first, count, cmd23 in sequence:
+        base = EMMC_PART_BASE[partition] // 512
+        if kind == 'write':
+            store((base + first) * 512, payloads[name])
+        elif kind == 'erase':
+            store((base + first) * 512, bytes(count * 512))
+        elif kind == 'read':
+            inside = max(0, min(count, user_blocks - first)) if partition == 0 else count
+            expected[name] = b''.join(image_model.get(base + first + i, bytes(512)) for i in range(inside))
+
+    result = {'passed': False, 'checks': {}, 'steps': {}}
+    checks = result['checks']
+    with tempfile.TemporaryDirectory(dir=LOCAL / 'tmp') as folder:
+        folder = Path(folder)
+        base_image, overlay = folder / 'base.qcow2', folder / 'overlay.qcow2'
+        emmc.qemu_img('create', '-f', 'qcow2', base_image, str(EMMC_BOOT + user_size))
+        for name, (offset, data) in regions.items():
+            (folder / f'{name}.raw').write_bytes(data)
+            emmc.qemu_img('convert', '-n', '-f', 'raw', folder / f'{name}.raw', '--target-image-opts',
+                          emmc.region(base_image, offset, len(data)))
+        emmc.qemu_img('create', '-f', 'qcow2', '-F', 'qcow2', '-b', base_image, overlay)
+        (folder / 'overlay.raw').write_bytes(overlay_data)
+        emmc.qemu_img('convert', '-n', '-f', 'raw', folder / 'overlay.raw', '--target-image-opts',
+                      emmc.region(overlay, overlay_offset, len(overlay_data)))
+        (folder / 'bios.bin').write_bytes(bytes(4096))
+        runs = {'patched': (exe, overlay)}
+        if reference:
+            twin = folder / 'overlay-reference.qcow2'
+            emmc.qemu_img('create', '-f', 'qcow2', '-F', 'qcow2', '-b', base_image, twin)
+            emmc.qemu_img('convert', '-n', '-f', 'raw', folder / 'overlay.raw', '--target-image-opts',
+                          emmc.region(twin, overlay_offset, len(overlay_data)))
+            runs['reference'] = (Path(reference), twin)
+        outcome, requests = {}, {}
+        for label, (binary, image) in runs.items():
+            trace = folder / f'trace-{label}.log'
+            outcome[label] = run_read_sequence(binary, folder, image, user_blocks, sequence, payloads, trace)
+            sizes = [int(size, 16) for size in re.findall(r'sdcard_read_block addr 0x[0-9a-f]+ size 0x([0-9a-f]+)',
+                                                         trace.read_text(errors='replace'))]
+            requests[label] = {'requests': len(sizes), 'bytes': sum(sizes), 'largest': max(sizes, default=0),
+                               'single_block': sum(1 for size in sizes if size == 512)}
+        patched = outcome['patched']
+        reads = [name for name, kind, *_ in sequence if kind == 'read']
+        mismatched = [name for name in reads if patched[name]['data'][:len(expected[name])] != expected[name]]
+        checks['reads_match_image'] = not mismatched
+        checks['window_refills_beyond_1_MiB'] = requests['patched']['largest'] == 1 << 20
+        checks['reads_after_write_and_erase_see_new_data'] = all(
+            patched[name]['data'] == expected[name]
+            for name in ('user-after-cmd24', 'user-after-cmd25', 'user-after-erase'))
+        checks['commands_without_errors'] = all(
+            reply['error'] == 0 and reply.get('error_end', 0) == 0
+            for name, kind, *_ in sequence if name not in ('user-past-end-cmd23', 'stop-after-past-end')
+            for reply in (patched[name]['status'].values() if kind != 'erase' else []))
+        checks['erase_without_errors'] = patched['erase']['status']['errors'] == [0]
+        checks['past_end_reports_address_error'] = bool(
+            patched['user-past-end-cmd23']['status']['CMD13']['response'] & (1 << 30) or
+            any(reply.get('response', 0) & (1 << 30)
+                for reply in patched['user-past-end-cmd23']['status'].values()))
+        checks['fewer_host_requests'] = requests['patched']['requests'] * 20 < sum(
+            len(expected[name]) // 512 for name in reads)
+        if reference:
+            different = [name for name, *_ in sequence
+                         if outcome['patched'][name]['data'] != outcome['reference'][name]['data']
+                         or json.dumps(outcome['patched'][name]['status'], sort_keys=True) !=
+                         json.dumps(outcome['reference'][name]['status'], sort_keys=True)]
+            checks['identical_to_reference'] = not different
+            result['different_from_reference'] = different
+        result['mismatched'] = mismatched
+        result['host_requests'] = requests
+        result['steps'] = {name: {label: {'seconds': outcome[label][name]['seconds'],
+                                          'bytes': len(outcome[label][name]['data']),
+                                          'sha256': hashlib.sha256(outcome[label][name]['data']).hexdigest()[:16],
+                                          'status': {cmd: {key: f'{value:#x}' for key, value in reply.items()}
+                                                     if isinstance(reply, dict) else reply
+                                                     for cmd, reply in outcome[label][name]['status'].items()}}
+                                  for label in outcome}
+                           for name, *_ in sequence}
+        result['reference'] = str(reference) if reference else None
+        result['passed'] = all(checks.values())
+    return result
+
+
+def test_emmc_read(exe=None, reference=None):
+    """Only the read-ahead suite (patch 0005), with its own receipt; `reference` is a binary without the patch."""
+    exe = Path(exe) if exe else staged()
+    result = test_emmc_read_ahead(exe, reference)
+    result['exe'] = {'path': str(exe), 'sha256': sha256_file(exe)}
+    if reference:
+        result['reference_sha256'] = sha256_file(reference)
+    print(json.dumps({key: value for key, value in result.items() if key != 'steps'}, indent=1))
+    receipt('test-emmc-read', result)
+    return result
+
+
+# ---------------------------------------------------------------- power GPIO (known issue 56)
+# Minimal EL3 programs for the secure ROM at 0 (A64 machine code). PL061 at 0x0f010000: GPIODIR +0x400,
+# GPIODATA with all pins in the address mask +0x3fc. Pin 0 drives gpio-pwr "shutdown", pin 1 "reset".
+POWER_FIRMWARE = {
+    'idle': [0x14000000],                                                    # b .
+    'power-off': [0xD2A1E020,            # movz x0, #0x0f01, lsl #16
+                  0x52800021,            # mov  w1, #1
+                  0xB9040001,            # str  w1, [x0, #0x400]   pin 0 output
+                  0xB903FC01,            # str  w1, [x0, #0x3fc]   pin 0 high
+                  0x14000000],           # b .
+    'reset': [0xD2A1E020, 0x52800041,    # movz x0, #0x0f01, lsl #16; mov w1, #2
+              0xB9040001, 0xB903FC01,    # pin 1 output, pin 1 high
+              0x14000000],
+}
+
+
+def qmp_events(exe, folder, firmware, extra, seconds):
+    """Run the k706 machine (TCG) on one firmware; return (QMP events, still running, exit status).
+
+    QEMU starts paused (-S); the CPU runs only after QMP is negotiated, so no event is lost. The machine
+    reset at creation still happens before, so a spurious power request at reset ends QEMU at once."""
+    import socket
+    image = Path(folder) / f'{firmware}.bin'
+    words = POWER_FIRMWARE[firmware]
+    image.write_bytes(struct.pack(f'<{len(words)}I', *words).ljust(4096, b'\0'))
+    port, = free_ports(1)
+    argv = [str(exe), '-machine', 'k706', '-accel', 'tcg', '-display', 'none', '-nodefaults',
+            '-bios', image.name, '-qmp', f'tcp:127.0.0.1:{port},server=on,wait=on', '-S', *extra]
+    child = subprocess.Popen(argv, cwd=folder, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True)
+    events = []
+    try:
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                link = socket.create_connection(('127.0.0.1', port), timeout=5)
+                break
+            except OSError:
+                if child.poll() is not None or time.monotonic() > deadline:
+                    raise RuntimeError(f'QMP not reachable: {child.stdout.read()[-600:]}')
+                time.sleep(0.2)
+        with link:
+            stream = link.makefile('rw', encoding='utf-8', newline='\n')
+            stream.readline()                                                # greeting
+            for command in ('qmp_capabilities', 'cont'):                     # paused until events flow
+                stream.write(json.dumps({'execute': command}) + '\n')
+                stream.flush()
+            link.settimeout(0.5)
+            end = time.monotonic() + seconds
+            while time.monotonic() < end and child.poll() is None:
+                try:
+                    line = stream.readline()
+                except (TimeoutError, socket.timeout):
+                    continue
+                except OSError:
+                    break
+                if not line:
+                    break
+                message = json.loads(line)
+                if 'event' in message:
+                    events.append({'event': message['event'], 'data': message.get('data', {})})
+            if any(event['event'] == 'SHUTDOWN' for event in events):
+                try:                                                         # QEMU exits right after the event
+                    child.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
+            running = child.poll() is None
+            if running:
+                link.settimeout(5)
+                try:
+                    stream.write(json.dumps({'execute': 'quit'}) + '\n')
+                    stream.flush()
+                except OSError:
+                    pass
+        child.wait(timeout=30)
+    finally:
+        if child.poll() is None:
+            child.kill()
+    return events, running, child.returncode
+
+
+def test_power_gpio(exe):
+    """Known issue 56: no spurious power event at reset, and the firmware's own requests still work."""
+    import tempfile
+    result = {}
+    with tempfile.TemporaryDirectory(dir=LOCAL / 'tmp') as folder:
+        events, running, status = qmp_events(exe, folder, 'idle', [], 4.0)
+        result['idle_without_no_shutdown'] = {'events': events, 'running_after_4s': running, 'exit': status}
+        events, running, status = qmp_events(exe, folder, 'power-off', [], 10.0)
+        result['power_off'] = {'events': events, 'running': running, 'exit': status}
+        events, running, status = qmp_events(exe, folder, 'reset', ['-no-reboot'], 10.0)
+        result['reset_no_reboot'] = {'events': events, 'running': running, 'exit': status}
+        events, running, status = qmp_events(exe, folder, 'reset', [], 4.0)
+        result['reset_reboots'] = {'events': [e for e in events if e['event'] == 'RESET'][:3],
+                                   'resets': sum(1 for e in events if e['event'] == 'RESET'), 'running': running}
+
+    def reasons(case, name):
+        return [event['data'].get('reason') for event in result[case]['events'] if event['event'] == name]
+
+    result['checks'] = {
+        'idle_keeps_running': result['idle_without_no_shutdown']['running_after_4s'] and
+        not [e for e in result['idle_without_no_shutdown']['events'] if e['event'] in ('SHUTDOWN', 'RESET')],
+        'power_off_request_shuts_down': reasons('power_off', 'SHUTDOWN')[:1] == ['guest-shutdown'] and
+        not result['power_off']['running'] and result['power_off']['exit'] == 0,
+        'reset_request_with_no_reboot_stops': reasons('reset_no_reboot', 'SHUTDOWN')[:1] == ['guest-reset'] and
+        not result['reset_no_reboot']['running'],
+        'reset_request_reboots': result['reset_reboots']['resets'] >= 1,
+    }
+    result['passed'] = all(result['checks'].values())
+    return result
+
+
+def test_power():
+    """Only the power GPIO check (known issue 56), with its own receipt."""
+    result = test_power_gpio(staged())
+    print(json.dumps(result, indent=1))
+    receipt('test-power', result)
+    return result
 
 
 def status():
@@ -391,8 +1018,10 @@ def run_stock(seconds=60.0, smp=4, mem=2048, icount=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument('step', choices=('setup', 'fetch', 'prepare', 'configure', 'build', 'test', 'status',
-                                         'run-stock'))
+    parser.add_argument('step', choices=('setup', 'fetch', 'prepare', 'configure', 'build', 'test', 'test-power',
+                                         'test-emmc-read', 'status', 'run-stock'))
+    parser.add_argument('--exe', help='test-emmc-read: binary to test (default: the staged one)')
+    parser.add_argument('--reference', help='test-emmc-read: binary without patch 0005 to compare with')
     parser.add_argument('--seconds', type=float, default=60.0)
     parser.add_argument('--smp', type=int, default=4)
     parser.add_argument('--mem', type=int, default=2048)
@@ -412,8 +1041,10 @@ def main():
         configure(options.fresh)
     elif options.step == 'setup':
         setup(options.update)
+    elif options.step == 'test-emmc-read':
+        test_emmc_read(options.exe, options.reference)
     else:
-        globals()[options.step]()
+        globals()[options.step.replace('-', '_')]()
     return 0
 
 

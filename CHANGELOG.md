@@ -1,5 +1,15 @@
 # Change log
 
+## 0.3.10 · 2026-12-19 UTC · checkpoint 3m (A10_EMU runs 2–5, QEMU eMMC and power fixes)
+
+- QEMU patch 0004 (W-40): a block-addressed eMMC erases, trims and discards with `blk_pwrite_zeroes(BDRV_REQ_MAY_UNMAP)` instead of writing every block; extended qtest erase suite in `k706qemu.py test`.
+- `k706` machine (W-42, KNOWN_ISSUES 56): the secure PL061 behind QEMU's power GPIO keeps its pins pulled down as on `virt`; before, the power-off line was high from reset and the EL3 monitor's PSCI SYSTEM_OFF/SYSTEM_RESET requests were lost. `k706qemu.py test-power` with a negative control.
+- QEMU patch 0005 (W-44, KNOWN_ISSUES 58): READ_MULTIPLE_BLOCK reads the blocks of a transfer with one host request (read-ahead window emptied by every command and by reset); `k706qemu.py test-emmc-read --reference` compares data and status with the unpatched card.
+- A10_EMU `quiet-services` (W-41): `oneshot` next to `disabled`; layer names carry the content digest.
+- `stock.py`: the evidence vault keeps the head and the tail of every log up to 32 MiB each (`vault_logs`, `long_logs` in the receipt); `--keep-awake` holds a Windows power request for the run (KNOWN_ISSUES 59).
+- Findings (A10_EMU, not STOCK): trim fixed (state 45 MB instead of 48.5 GB); the six services never started; 8 vCPUs make TCG 1.7 times slower; the guest was storage bound (1,850 reads of 512 bytes per second) until patch 0005 (zygote preload 124 s instead of 1,435 s); S8 still fails because the Android Watchdog kills system_server in its CPU-bound last start-up phase, and the kill waves can trip the original init's latent deadlock without the six services. W-41: a forced class_restart (ctl.restart hwservicemanager: class_restart main, hal and early_hal, 70 services restarted) started refnotify, vibrator and keymaster once each and the other three not at all, and refnotify, which exited at 1,493 s, was not restarted while init kept starting other services (oneshot works); but the restart wave itself deadlocked the original init (last init message 1,522 s, KNOWN_ISSUES 53 signature at 1,536 s, every later setprop probe killed after 30 s), independently of the six services; the MCU relay was unaffected
+- Tests: patch contracts (0004, 0005), vault head and tail, keep-awake (public); QEMU receipts (erase, read-ahead against the reference, power GPIO with negative control); A10_EMU receipts of runs 2–4.
+
 ## 0.3.9 · 2026-12-18 UTC · checkpoint 3l (A10_EMU, not STOCK)
 
 - New configuration A10_EMU (`Emulation/adaptations.py`, `Documentation/A10_EMU.md`): the original Android 10 with emulation adaptations authorised by the user, in a separate read-only qcow2 layer above STOCK_SWIFTSHADER or a STOCK device state; never reported as STOCK (receipts `a10emu/`, own run overlay, states classified from the layer stamps). Adaptations: `gralloc-linear` (W-37 A: GPU capability 0x188f -> 0x188d in both original gralloc copies, one byte per immediate) and `quiet-services` (W-39 B: six vendor services whose hardware is not modelled marked `disabled`). `stock.py --adapt`; `adaptations.py build|describe|baseline`.

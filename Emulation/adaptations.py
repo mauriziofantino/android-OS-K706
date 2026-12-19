@@ -21,14 +21,17 @@ gralloc-linear (W-37 option A)
     decoder of Emulation/graphics/afbc.py on the patched bytes.
 
 quiet-services (W-39 option B)
-    Six vendor services whose hardware the bench does not model get a `disabled` option (and a comment) in
-    their original .rc files, so `class_start` no longer starts them. Each one exits right after it starts
+    Six vendor services whose hardware the bench does not model get `disabled` and `oneshot` options (and a
+    comment) in their original .rc files, so `class_start` no longer starts them. Each one exits right after it starts
     (see QUIET_SERVICES) and init restarts it every few seconds; every reap and restart makes init's main
     thread set init.svc.* properties, which drives the deadlock of the original init's property service
     (E-S3-INIT-DEADLOCK, E-S3-RESTART-STORM). None of them declares an `interface`, so hwservicemanager cannot
     start them on demand (init answers "Could not find ... for ctl.interface_start"); the explicit `start`
     commands that remain run only in the factory-test and calibration boot modes and are left unchanged.
-    Clients see the same absence as in every STOCK run, where none of the six ever came up.
+    `class_restart` (hwservicemanager's onrestart restarts the hal and early_hal classes) starts every
+    service of a class that is not running, disabled or not (E-A10-CLASSRESTART); `oneshot` (W-41) makes such
+    a revived service stop for good when it exits instead of looping again. Clients see the same absence as in
+    every STOCK run, where none of the six ever came up.
 
 The adaptations are applied to the STOCK_SWIFTSHADER vendor view (Emulation/graphics/profiles.py) rebuilt in
 memory; only the 4 KiB blocks that differ from it are written, into a qcow2 layer whose backing is either the
@@ -92,7 +95,7 @@ QUIET_SERVICES = {
         'exits with status 0 after every start and is restarted (not oneshot)'),
 }
 QUIET_COMMENT = '    # K706 NEXT A10_EMU quiet-services (W-39 B, testbench only): hardware not modelled, not started'
-QUIET_OPTION = '    disabled'
+QUIET_OPTIONS = ('    disabled', '    oneshot')    # oneshot (W-41): a service revived by class_restart stays down
 SECTION_WORDS = ('service', 'on', 'import')
 
 ADAPTATIONS = {
@@ -106,14 +109,17 @@ ADAPTATIONS = {
         'effect': 'GPU-to-DPU RGBA8888 buffers become linear (internal format 0x1); on the device they are AFBC',
     },
     'quiet-services': {
-        'task': 'W-39', 'option': 'B',
-        'summary': 'six vendor services whose hardware is not modelled are marked disabled',
+        'task': 'W-39', 'option': 'B (W-41: oneshot)',
+        'summary': 'six vendor services whose hardware is not modelled are marked disabled and oneshot',
         'files': sorted({'/vendor' + rc for rc, _, _ in QUIET_SERVICES.values()}),
         'services': {name: {'rc': '/vendor' + rc, 'missing_hardware': hardware, 'stock_failure': failure}
                      for name, (rc, hardware, failure) in QUIET_SERVICES.items()},
         'reason': 'their restart loops make init set init.svc.* properties continuously, which drives the '
-                  'deadlock of the original init property service (E-S3-INIT-DEADLOCK, E-S3-RESTART-STORM)',
-        'effect': 'the six services are never started; no STOCK run ever had them working',
+                  'deadlock of the original init property service (E-S3-INIT-DEADLOCK, E-S3-RESTART-STORM); '
+                  'class_restart starts disabled services again, so oneshot keeps a revived one from looping '
+                  '(E-A10-CLASSRESTART)',
+        'effect': 'the six services are not started by class_start; a class_restart can start each once, after '
+                  'which it stays stopped; no STOCK run ever had them working',
     },
 }
 
@@ -159,7 +165,7 @@ def service_block(lines, service):
 
 
 def quiet_rc(content, services):
-    """(new .rc bytes, insertions): QUIET_COMMENT and QUIET_OPTION right after each service header."""
+    """(new .rc bytes, insertions): QUIET_COMMENT and QUIET_OPTIONS right after each service header."""
     lines = content.decode('utf-8').split('\n')
     inserted = []
     for service in services:
@@ -167,20 +173,22 @@ def quiet_rc(content, services):
         require('disabled' not in options, f'{service} is already disabled')
         require(not any(option.startswith('interface ') for option in options),
                 f'{service} declares an interface: hwservicemanager could still start it')
-        lines[header + 1:header + 1] = [QUIET_COMMENT, QUIET_OPTION]
+        added = [QUIET_COMMENT] + [option for option in QUIET_OPTIONS if option.strip() not in options]
+        lines[header + 1:header + 1] = added
         inserted.append({'service': service, 'header_line': header + 1, 'header': lines[header].strip(),
-                         'lines_added': [QUIET_COMMENT.strip(), QUIET_OPTION.strip()]})
+                         'lines_added': [line.strip() for line in added]})
     return '\n'.join(lines).encode('utf-8'), inserted
 
 
-def disabled_services(content):
-    """{service name: disabled?} for every service defined in .rc bytes."""
+def quiet_state(content):
+    """{service name: (disabled?, oneshot?)} for every service defined in .rc bytes."""
     lines = content.decode('utf-8', 'replace').split('\n')
     result = {}
     for line in lines:
         words = line.strip().split()
         if len(words) >= 3 and words[0] == 'service':
-            result[words[1]] = 'disabled' in service_block(lines, words[1])[1]
+            options = service_block(lines, words[1])[1]
+            result[words[1]] = ('disabled' in options, 'oneshot' in options)
     return result
 
 
@@ -263,8 +271,10 @@ def plan(selected):
     return profiles.merge(writes), record, new_meta, expected_before, expected_after
 
 
-def layer_paths(selected, backing):
-    stem = f'{LAYER_PREFIX}{tag(selected)}-on-{Path(backing).stem}'
+def layer_paths(selected, backing, content_sha256):
+    """Layer and stamp paths; the content digest in the name keeps every earlier layer (and the states saved
+    above it) intact when the change set evolves."""
+    stem = f'{LAYER_PREFIX}{tag(selected)}-{content_sha256[:8]}-on-{Path(backing).stem}'
     return LAYERS / f'{stem}.qcow2', LAYERS / f'{stem}.json'
 
 
@@ -280,7 +290,7 @@ def build(selected, backing, backing_identity, force=False):
     backing = Path(backing)
     require(backing.is_file(), f'{backing} does not exist')
     runs, record, new_meta, expected_before, expected_after = plan(selected)
-    layer, stamp = layer_paths(selected, backing)
+    layer, stamp = layer_paths(selected, backing, profiles.content_digest(runs))
     identity = {'configuration': CONFIGURATION, 'adaptations': list(selected),
                 'content_sha256': profiles.content_digest(runs), 'backing': str(backing),
                 'backing_identity': backing_identity}
@@ -377,10 +387,10 @@ def verify(layer, runs, new_meta, record, expected_before, expected_after):
                 problems.append(f"{item['path']}: read-back GPU-to-DPU format {checks[item['path']]}")
     if 'quiet-services' in record['changes']:
         for item in record['changes']['quiet-services']:
-            state = disabled_services(readback[item['path']])
+            state = quiet_state(readback[item['path']])
             checks[item['path']] = state
-            if not all(state.get(service) for service in item['services']):
-                problems.append(f"{item['path']}: services not disabled {state}")
+            if not all(state.get(service) == (True, True) for service in item['services']):
+                problems.append(f"{item['path']}: services not disabled and oneshot {state}")
     return {'ok': not problems, 'problems': problems, 'top_layer_ranges': len(top), 'entries': len(after),
             'changed': changed, 'vendor_check': check, 'readback_checks': checks}
 

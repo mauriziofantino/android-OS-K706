@@ -1,6 +1,6 @@
 # A10_EMU — emulation adaptations of the original Android 10 (not STOCK)
 
-**Status:** IMPLEMENTED (layer built and verified, 18 Dec 2026); first run: presentation verified, S8 blocked by two emulator limits (see [Results](#results)).
+**Status:** IMPLEMENTED (layer built and verified 18 Dec 2026, `oneshot` added 19 Dec); five runs: presentation verified; S8 not reached: the Android Watchdog kills system_server in its CPU-bound last start-up phase under TCG (KNOWN_ISSUES 57) and restart waves trip the original init's latent deadlock (KNOWN_ISSUES 53); see [Results](#results).
 
 A10_EMU runs the original Android 10 + Linux 4.14.133 binaries of configuration STOCK on the custom `k706`
 QEMU machine, with the labelled graphics profile STOCK_SWIFTSHADER (W-33) and, in one more disposable qcow2
@@ -67,11 +67,13 @@ GPU honestly; it says nothing about the Mali/DPU AFBC path of the device.
 
 ### quiet-services (W-39 option B)
 
-Two lines are inserted after the `service` line of six vendor services, nothing else in the files changes:
+Three lines are inserted after the `service` line of six vendor services, nothing else in the files changes
+(`oneshot` was added on 19 Dec 2026, W-41, after the first run showed `class_restart` reviving disabled services):
 
 ```
     # K706 NEXT A10_EMU quiet-services (W-39 B, testbench only): hardware not modelled, not started
     disabled
+    oneshot
 ```
 
 | Service | File | Hardware the bench does not model | Failure in every STOCK run (warm boot 4) |
@@ -83,13 +85,16 @@ Two lines are inserted after the `service` line of six vendor services, nothing 
 | `vendor.nsproxy` | `/vendor/etc/init/storageproxyd_androidp.rc` | Trusty IPC | `failed (-2) to connect to storage server`, exit 1 |
 | `vendor.tsupplicant` | `/vendor/etc/init/tsupplicant.rc` | TEE firmware supplicant (Trusty) | exits with status 0 after every start; restarted because it is not oneshot |
 
-| File | Bytes before → after | SHA-256 before | SHA-256 after |
+| File | Bytes before → after | SHA-256 before | SHA-256 after (current, with `oneshot`) |
 |---|---|---|---|
-| `android.hardware.keymaster@4.0-unisoc.service.rc` | 157 → 270 | `fabc15e8…0210` | `adf29a4b…8062` |
-| `android.hardware.vibrator@1.0-service.rc` | 128 → 241 | `d3227ec6…ea23` | `21a87301…f58c` |
-| `refnotify.rc` | 107 → 220 | `65a1ebb1…9e84` | `0b0447dd…dc2a` |
-| `storageproxyd_androidp.rc` (two services) | 1,597 → 1,823 | `a1b4e43b…1373` | `f90dd7f0…d736` |
-| `tsupplicant.rc` (`vendor.tsupplicant` only; `vendor.tsupplicant-cali` untouched) | 420 → 533 | `54e5bbab…e204` | `9d3af81c…989f` |
+| `android.hardware.keymaster@4.0-unisoc.service.rc` | 157 → 282 | `fabc15e8…0210` | `32464a12…6cfa` |
+| `android.hardware.vibrator@1.0-service.rc` | 128 → 253 | `d3227ec6…ea23` | `c4f06958…684b` |
+| `refnotify.rc` | 107 → 232 | `65a1ebb1…9e84` | `1697d7aa…12cd` |
+| `storageproxyd_androidp.rc` (two services) | 1,597 → 1,847 | `a1b4e43b…1373` | `d5ff3d84…ff5f` |
+| `tsupplicant.rc` (`vendor.tsupplicant` only; `vendor.tsupplicant-cali` untouched) | 420 → 545 | `54e5bbab…e204` | `85c82532…5836` |
+
+The first layer (used by the first run) inserted only the comment and `disabled` (sizes 270, 241, 220, 1,823 and
+533 bytes).
 
 **Reason.** In 1,500 s of a STOCK warm boot these services were started 21, 18, 16, 11, 5 and 5 times
 (`E-S3-RESTART-STORM`). Every reap and restart makes init's main thread set `init.svc.*` and related properties
@@ -97,11 +102,15 @@ through the property socket of the original init (an Android-11-style property s
 Android 10 build); together with the change notifications it has not yet read, this drives the deadlock of
 `E-S3-INIT-DEADLOCK`, after which every property client hangs and S8 cannot be reached.
 
-**Why `disabled` is enough.** `class_start` skips disabled services. None of the six declares an `interface`, so
+**Why `disabled` and `oneshot`.** `class_start` skips disabled services. None of the six declares an `interface`, so
 hwservicemanager cannot start them on demand (init answers `Could not find … for ctl.interface_start`, observed for
 keymaster). The remaining explicit `start` commands run only in the factory-test and calibration boot modes (`on
 factorytest-start`, `on cali-start`, and two property triggers set only by `on factorytest`); the bench boots in
 normal mode, and these lines are left unchanged (lab test `test_six_services_have_no_interface_and_only_factory_starts`).
+`class_restart`, however, starts every service of the class that is not running, disabled or not: when
+`hwservicemanager` restarts, its `onrestart class_restart hal` and `early_hal` revive keymaster and the vibrator
+HAL (E-A10-CLASSRESTART). `oneshot` makes a revived service stop for good when it exits (init marks an exited
+oneshot service disabled again), so it cannot loop.
 
 **Effect on fidelity.** On the device these services work: without them keystore has no hardware keymaster,
 Trusty secure storage has no RPMB proxy and the modem reference notifier is absent. In every STOCK run on the bench
@@ -121,7 +130,11 @@ files. The layer is then made read-only and its SHA-256 is stored in its stamp.
 
 | Layer | Backing | Layer SHA-256 | Content SHA-256 |
 |---|---|---|---|
-| `Local/k706-qemu/a10emu/a10emu-gralloc-linear+quiet-services-on-k706-state-first-boot-scan.qcow2` | STOCK state `first-boot-scan` (`12683f7e…f1be`), above STOCK_SWIFTSHADER `6d8f44b8…6f77` | `4a93ee69…234f` | `db7604eb…a558` |
+| `Local/k706-qemu/a10emu/a10emu-gralloc-linear+quiet-services-on-k706-state-first-boot-scan.qcow2` (first run, `disabled` only; kept for the state `a10emu-boot-1`) | STOCK state `first-boot-scan` (`12683f7e…f1be`), above STOCK_SWIFTSHADER `6d8f44b8…6f77` | `4a93ee69…234f` | `db7604eb…a558` |
+| `Local/k706-qemu/a10emu/a10emu-gralloc-linear+quiet-services-c2a0944c-on-k706-state-first-boot-scan.qcow2` (current: `disabled` + `oneshot`) | same | `b27a866d…415c` | `c2a0944c…b55d` |
+
+Layer names now carry the first eight hex digits of the content digest, so a changed change set never replaces a
+layer that a saved state depends on.
 
 Warm boot (A10_EMU chain): run overlay → adaptation layer → STOCK state → STOCK_SWIFTSHADER layer → synthetic
 userdata → STOCK eMMC base. The guest never writes the read-only vendor partition, so the layer can sit above a
@@ -188,9 +201,103 @@ Both new blockers are emulator limits, not firmware behaviour: the eMMC erase mo
 (48.5 GB, mostly erase pattern) is A10_EMU-classified and not a useful base for the next run; the next run starts
 again from `first-boot-scan` with the existing layer once W-40 is in place.
 
+### Second A10_EMU warm boot (19 Dec 2026, `a10emu/k706-1797670055568575300/`)
+
+From STOCK state `first-boot-scan` with the current layer (`disabled` + `oneshot`), QEMU `7e845f2e…` (patch 0004,
+W-40), 7,200 s, `-smp 4 -m 2048 --mttcg`, display path on, QF05 firmware on `ttyS0`, snapshots v6 (`sleep 800;
+snap 1`, then every 1,000 s).
+
+| Checkpoint | Result | Evidence |
+|---|---|---|
+| W-40 | vold trimmed `/data` (five `storage_trim` DropBox entries); the saved state `a10emu-boot-2` is 45,350,912 bytes instead of 48.5 GB | E-A10-BOOT2 |
+| quiet-services | None of the six started (no `starting service` line, `init.svc.*` absent at all five snapshots); no `class_restart`, `hwservicemanager` never died | E-A10-BOOT2 |
+| init | Not deadlocked at any snapshot: property thread in `epoll`, main thread runnable (13.5 min of CPU in 2 h) serving the loops of hardware the bench does not model (table below) | E-A10-BOOT2 |
+| S8 | **Not reached.** The Android Watchdog killed system_server nine times, about every 10 minutes, while its main thread was still in the last start-up phase (`MakeWindowManagerServiceReady`, then UNISOC `StorageManagerService` `remountUidExternalStorage` calls to vold of 6–16 s each): the fixed 60 s budget is exceeded under TCG (KNOWN_ISSUES 57) | E-A10-WATCHDOG |
+| S9 | QF binder service `qfaudio` registered; the QF apps start only after boot completion | E-A10-BOOT2 |
+| S10 | Not reached: `ttyS0` tx 0, rx 0, no opener; the relay delivered 33 bytes from the firmware (two valid frames), 0 from the guest | E-A10-BOOT2 |
+| S11 | Boot animation only (the QF vehicle-profile animation of the firmware, frames changing at every capture); HWC `RGBA8888` fbc N | E-A10-BOOT2 |
+
+Loops of hardware that the bench does not model (console and logcat of this run). None of them is changed: the
+list of six services is not extended without the user's decision.
+
+| Source | Rate or count in 2 h | Hardware not modelled |
+|---|---|---|
+| `hwservicemanager` → init `ctl.interface_start` for keymaster (keystore polls for the disabled keymaster; in STOCK the service itself crash-loops instead) | every 3.7 s (1,770) | Trusty TEE |
+| USB gadget rebind: adbd FunctionFS sets `sys.usb.ffs.ready`, init writes UDC `musb-hdrc.0.auto` and `setprop sys.usb.state` | every 12 s (548) | USB device controller |
+| `CP_CONNECT_CTL`, `ENGPC`, `MODEMLSV`, `MODEM_CTRL` retry loops | about 11,000 log lines | modem (SIPC channels, `cp_time_sync_server`) |
+| `gocsdk_zj` (`Wait H5 Sync Resp timeout`), restarted repeatedly | 973 timeouts | GOC Bluetooth module on a UART |
+| `vendor.media.omx` | 10 restarts (signal 11) | VPU |
+
+The receipt of this run keeps only the first 8 MiB of its 29.5 MB console (up to 2,785 s). Since then
+`stock.py` stores the head and the tail of every log up to 32 MiB each (`vault_logs`, sizes in `long_logs`).
+
+### Third A10_EMU warm boot (19 Dec 2026, `a10emu/k706-1797677756987480100/`)
+
+From the A10_EMU state `a10emu-boot-2`, same layer, QEMU `3e624e78…` (KNOWN_ISSUES 56 fixed), 7,200 s, **`-smp 8
+-m 4096`** (first step of W-43: closer to the original 8 cores and 6 GiB), console commands v7 (wait for
+`sys.boot_completed` up to 150 × 30 s, then snapshots, screencaps, keys and the W-41 step).
+
+| Checkpoint | Result | Evidence |
+|---|---|---|
+| Speed | **Slower, not faster:** second-stage init 20.6 s (second run: 12.7 s), `mount_all` done 824 s (487 s), zygote 894 s (521 s), SurfaceFlinger 1,093 s (660 s), boot animation 1,701 s (854 s). Early in the boot the QEMU process read about 1,850 blocks of 512 bytes per second while it used 2.3 of 12 host threads: the guest waited for the eMMC model (KNOWN_ISSUES 58); later phases were CPU bound (4–6 threads) | E-A10-BOOT3, E-A10-IO-BOUND |
+| S8 | **Not reached.** system_server (first log line at about 1,880 s) was still constructing `PackageManagerService` (UNISOC `PackageManagerServiceEx.<init>`) when the Watchdog reported its main thread (`WAITED_HALF` at about 1,910 s, stack at about 2,130 s); it died at 2,177 s | E-A10-BOOT3 |
+| init | **Deadlocked at 2,190 s**, 13 s into the restart wave that followed (zygote, audioserver, cameraserver, media, netd, wificond, zygote_secondary, audio HAL): no init message afterwards, the keymaster and USB loops stop, and the snapshot after the wait loop shows the signature of E-S3-INIT-DEADLOCK (main thread in `unix_stream_read_generic`, property thread in `sock_alloc_send_pskb`) | E-A10-BOOT3 |
+| quiet-services | None of the six started (console, their logcat signatures, `init.svc.*` absent) | E-A10-BOOT3 |
+| W-41 | Not tested: the boot wait used the run and the forced `ctl.restart hwservicemanager` never ran | — |
+| S9–S11 | system_server absent at the snapshot (34 binder services); `ttyS0` tx 0, rx 0; relay 33 bytes from the firmware, 0 from the guest; boot animation frames changing until 7,100 s (3,536 flips) | E-A10-BOOT3 |
+
+What the third run shows: 8 vCPUs make this TCG bench slower (possible causes, not measured separately: MTTCG's
+synchronous TLB maintenance across more vCPUs, host threads on efficiency cores, other host load), so the bench
+stays at 4 vCPUs; and the latent deadlock of the original init (KNOWN_ISSUES 53) is reachable without the six
+services, through the restart wave of a Watchdog kill. quiet-services removes one trigger, not the defect, so
+the Watchdog kills (KNOWN_ISSUES 57) are the step to remove, and the eMMC throughput (KNOWN_ISSUES 58, W-44) is
+the first bench limit behind them. The fourth run repeats the second run's inputs with patch 0005.
+
+### Fourth A10_EMU warm boot (19 Dec 2026, `a10emu/k706-1797685433161336500/`)
+
+The second run's inputs (state `first-boot-scan`, layer `c2a0944c`, `-smp 4 -m 2048 --mttcg`, 7,200 s) with QEMU
+`2bbadc24…` (patch 0005, W-44); console commands v8 (progress and a setprop probe bounded to 30 s every five
+minutes, interactions only after boot completion, the W-41 step unconditionally).
+
+| Checkpoint | Result | Evidence |
+|---|---|---|
+| Storage (W-44) | Average host read request 45,163 bytes (third run: 639); zygote preload 684 → 808 s (second run: 644 → 2,079 s). Early milestones are not faster (second-stage init 14 s, `mount_all` 540 s, zygote 575 s, boot animation 886 s; other programs used about 45 % of the host CPU) | E-A10-BOOT4 |
+| S8 | **Not reached.** system_server started seven times (`sys.system_server.start_count`); six Watchdog entries; the logged kill has the main thread in `IVold.remountUid` from `StorageManagerService.remountUidExternalStorage`, the phase of the second run. This build pauses the main-thread check during PackageManagerService construction and dexopt (`Pausing HandlerChecker: main thread for reason: dexopt`) | E-A10-BOOT4 |
+| init | Answered every probe until 5,509 s, but each `setprop` took 10–36 s; deadlocked between 5,509 and 6,196 s (keymaster and USB loops stop at 5,989 and 5,971 s, later probes killed after 30 s, threads in `__skb_wait_for_more_packets` and `sock_alloc_send_pskb`) | E-A10-BOOT4 |
+| quiet-services | None of the six started | E-A10-BOOT4 |
+| W-41 | Not tested: the forced `ctl.restart hwservicemanager` came after the deadlock and never reached init | E-A10-BOOT4 |
+| S9–S11 | No QF binder service at the snapshot (the system_server instance alive then was still starting); `ttyS0` tx 0, rx 0; relay 33 bytes from the firmware, 0 from the guest; boot animation frames changing until 7,100 s | E-A10-BOOT4 |
+| Host | The PC entered Modern Standby at 15:44–15:51 local; afterwards the MCU relay stopped on its Unicorn wall-clock timeout (KNOWN_ISSUES 59); `stock.py --keep-awake` added | E-A10-HOST-STANDBY |
+
+Outcome of runs 2–4: storage is no longer the limit; the last start-up phase of system_server is CPU bound under
+TCG and exceeds the fixed 60 s Watchdog budget of Android 10, and every kill starts a restart wave that can trip
+the original init's deadlock. Android 12 and later scale the Watchdog with `ro.hw_timeout_multiplier` for slow or
+emulated hardware (the mechanism the Android 16 bench will use); Android 10 has none. Reaching S8 here therefore
+needs a decision: an A10_EMU adaptation that scales the Watchdog timeout, or a faster (ARM64 KVM) host.
+
+### W-41: forced class_restart (19 Dec 2026, `a10emu/k706-1797693060994160000/`)
+
+A dedicated 3,000 s run with the second run's inputs and the patch-0005 binary, `--keep-awake`. About 60 s after
+the console was available (1,243 s) a setprop probe answered (27 s, init idle in `epoll`); then
+`setprop ctl.restart hwservicemanager` (1,406 s). Its `onrestart` ran `class_restart main` (55 s), `class_restart
+hal` (17 s) and `class_restart early_hal`: 70 services were killed and started again.
+
+| Check | Result |
+|---|---|
+| Each of the six starts at most once | **Yes.** `vendor.refnotify` (class main) started at 1,450 s, `vendor.vibrator-1-0` at 1,479 s, `vendor.unisoc.keymaster-4-0` at 1,481 s, once each; rpmbproxy, nsproxy and tsupplicant were not started (their classes were not restarted) |
+| A revived service is not restarted after it exits | **Yes** for the one that exited while init was still active: refnotify exited with status 1 at 1,493 s and was not started again, although init kept starting other services until 1,522 s (the restart delay is 5 s) |
+| init and the property service stay responsive | **No.** init's last message is at 1,522 s, in the middle of the restart wave; at 1,536 s its threads show the signature of KNOWN_ISSUES 53 (`unix_stream_read_generic`, `sock_alloc_send_pskb`) and all 14 later setprop probes were killed after 30 s. The wave of 70 restarts trips the original init's deadlock on its own, with none of the six in a loop |
+| QF services and MCU | The MCU relay was unaffected (33 bytes from the original firmware, no error); the QF services could not be observed (the framework was restarting when init stopped) |
+
+So `oneshot` does what W-41 asked of it, and the remaining failure is KNOWN_ISSUES 53, a latent defect of the
+original init that any burst of service restarts reaches on this bench. Options were listed with W-39 (A: model
+the missing hardware, B: quiet services (chosen), C: raise the socket buffer default before init so that the
+notification socket cannot fill, D: retries); C addresses the mechanism itself and is proposed for decision.
+
 ### Condition 4 (dynamic part)
 
-Still open: it needs S8. The run shows that, until the hwservicemanager death, the QF-independent parts behaved as in
-STOCK (keystore waiting for keymaster, the MCU relay delivering the firmware's spontaneous reports) and that the
-six services did not run; whether the QF services and the MCU link work with them disabled is checked as soon as
-`com.qf.framework` starts (S9/S10).
+Still open: it needs S8. In all five runs the parts that do not depend on the QF framework behaved as in STOCK
+(keystore waiting for keymaster, the MCU relay delivering the firmware's spontaneous reports: 33 bytes, two valid
+frames, in every run), and the six services ran only when a class_restart started them, once each. Whether the QF
+services and the MCU link work with them disabled can only be checked once `com.qf.framework` starts (S9/S10),
+which no run reached.

@@ -308,6 +308,15 @@ static void k706_create_secure_devices(MemoryRegion *secure_sysmem,
                                 sysbus_mmio_get_region(SYS_BUS_DEVICE(uart), 0));
 
     gpio = qdev_new("pl061");
+    /*
+     * The power lines idle low, as on QEMU's virt machine: pull every pin down.
+     * With the PL061 default pull-ups the reset hold drives pin 0 (power off)
+     * high, so QEMU stops at once unless -no-shutdown is given, and a later
+     * request of the EL3 firmware (PSCI SYSTEM_OFF / SYSTEM_RESET through this
+     * GPIO) is no edge and is lost (K706 NEXT known issue 56).
+     */
+    qdev_prop_set_uint8(gpio, "pullups", 0);
+    qdev_prop_set_uint8(gpio, "pulldowns", 0xff);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(gpio), &error_fatal);
     memory_region_add_subregion(secure_sysmem, K706_SECURE_GPIO,
                                 sysbus_mmio_get_region(SYS_BUS_DEVICE(gpio), 0));

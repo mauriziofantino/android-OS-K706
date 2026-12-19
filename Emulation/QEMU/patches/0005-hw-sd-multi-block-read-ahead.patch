@@ -1,0 +1,151 @@
+From: K706 NEXT Engineering <k706-engineering@localhost.invalid>
+Subject: [PATCH 5/5] hw/sd: read the blocks of a multi-block read with one host request
+
+READ_MULTIPLE_BLOCK called blk_pread() for every 512-byte block, from the
+vCPU thread that runs the controller's DMA. With a qcow2 backing chain on a
+Windows host each call costs about 0.5 ms, so the emulated eMMC delivered
+under 1 MB/s (about 1,850 block reads per second, measured with the process
+I/O counters during a K706 Android boot) and the guest spent most of its
+time waiting for storage (K706 NEXT task W-44).
+
+The card now reads the blocks that the transfer will still deliver (the
+CMD23 block count, or 64 KiB for an open-ended transfer, at most 1 MiB)
+with one request into a read-ahead window. The window is emptied by every
+command and by reset, so it never outlives the transfer it was filled for
+and cannot hold data older than a write, an erase or a partition switch.
+It never crosses the end of the accessed partition, and any block it does
+not cover is read exactly as before. RPMB, single-block reads and writes
+are unchanged. The data and status the guest sees are the same; only the
+number of host requests changes.
+
+SPDX-License-Identifier: GPL-2.0-or-later
+---
+diff --git a/hw/sd/sd.c b/hw/sd/sd.c
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -35,6 +35,7 @@
+ #include "qemu/osdep.h"
+ #include "qemu/units.h"
+ #include "qemu/cutils.h"
++#include "qemu/memalign.h"
+ #include "qemu/bswap.h"
+ #include "hw/core/irq.h"
+ #include "hw/core/registerfields.h"
+@@ -196,6 +197,13 @@
+     uint32_t data_offset;
+     size_t data_size;
+     uint8_t data[512];
++    /*
++     * K706 NEXT: read-ahead window of READ_MULTIPLE_BLOCK (host side only,
++     * not migrated; emptied by every command and by reset).
++     */
++    uint8_t *ra_buf;
++    uint64_t ra_start;
++    uint32_t ra_len;
+     struct {
+         uint32_t write_counter;
+         uint8_t key[RPMB_KEY_MAC_LEN];
+@@ -932,6 +940,7 @@
+     sect = sd_addr_to_wpnum(size) + 1;
+ 
+     sd->state = sd_idle_state;
++    sd->ra_len = 0;
+ 
+     /* card registers */
+     sd->rca = sd_is_emmc(sd) ? 0x0001 : 0x0000;
+@@ -1144,6 +1153,68 @@
+     }
+ }
+ 
++/*
++ * K706 NEXT: READ_MULTIPLE_BLOCK fetched every 512-byte block with its own
++ * blk_pread from the vCPU thread. On a Windows host with a qcow2 backing
++ * chain that costs about 0.5 ms per block: under 1 MB/s for the whole guest.
++ * The blocks the transfer will still read (the CMD23 count, or SD_RA_OPEN
++ * for an open-ended transfer) are now fetched with one request into a window
++ * that lives only until the next command, so no write, erase, partition
++ * switch or reset can leave it stale. The window ends at the end of the
++ * accessed partition; a block it does not cover is read exactly as before.
++ * Data, card status and the order of events seen by the guest are unchanged.
++ */
++#define SD_RA_MAX   (1 * MiB)
++#define SD_RA_OPEN  (64 * KiB)
++
++static uint64_t sd_ra_part_limit(SDState *sd)
++{
++    if (!sd_is_emmc(sd)) {
++        return sd->size;
++    }
++    switch (sd->ext_csd[EXT_CSD_PART_CONFIG] & EXT_CSD_PART_CONFIG_ACC_MASK) {
++    case EXT_CSD_PART_CONFIG_ACC_DEFAULT:
++        return sd->size;
++    case EXT_CSD_PART_CONFIG_ACC_BOOT1:
++    case EXT_CSD_PART_CONFIG_ACC_BOOT2:
++        return sd->boot_part_size;
++    default:
++        return 0;                       /* RPMB frames are never read ahead */
++    }
++}
++
++static void sd_blk_read_ahead(SDState *sd, uint64_t addr, uint32_t len)
++{
++    uint64_t limit = sd_ra_part_limit(sd);
++    uint64_t want;
++
++    if (sd->ra_len && addr >= sd->ra_start &&
++        addr - sd->ra_start + len <= sd->ra_len) {
++        memcpy(sd->data, sd->ra_buf + (addr - sd->ra_start), len);
++        return;
++    }
++    sd->ra_len = 0;
++    want = sd->multi_blk_cnt ? (uint64_t)sd->multi_blk_cnt * len : SD_RA_OPEN;
++    want = MIN(want, SD_RA_MAX);
++    want = addr < limit ? MIN(want, limit - addr) : 0;
++    want = QEMU_ALIGN_DOWN(want, len);
++    if (!sd->blk || want <= len) {
++        sd_blk_read(sd, addr, len);
++        return;
++    }
++    if (!sd->ra_buf) {
++        sd->ra_buf = blk_blockalign(sd->blk, SD_RA_MAX);
++    }
++    trace_sdcard_read_block(addr, want);
++    if (blk_pread(sd->blk, addr + sd_part_offset(sd), want, sd->ra_buf, 0) < 0) {
++        sd_blk_read(sd, addr, len);
++        return;
++    }
++    sd->ra_start = addr;
++    sd->ra_len = want;
++    memcpy(sd->data, sd->ra_buf, len);
++}
++
+ static bool rpmb_calc_hmac(SDState *sd, const RPMBDataFrame *frame,
+                            unsigned int num_blocks, uint8_t *mac)
+ {
+@@ -2531,6 +2602,9 @@
+     sd_rsp_type_t rtype;
+     int rsplen;
+ 
++    /* a command ends the transfer that the read-ahead window belongs to */
++    sd->ra_len = 0;
++
+     if (!sd->blk || !blk_is_inserted(sd->blk)) {
+         return 0;
+     }
+@@ -2914,7 +2988,7 @@
+             if (partition_access == EXT_CSD_PART_CONFIG_ACC_RPMB) {
+                 emmc_rpmb_blk_read(sd, sd->data_start, blk_len);
+             } else {
+-                sd_blk_read(sd, sd->data_start, blk_len);
++                sd_blk_read_ahead(sd, sd->data_start, blk_len);
+             }
+         }
+         *value = sd->data[sd->data_offset++];
+@@ -3119,6 +3193,7 @@
+     SDState *sd = SDMMC_COMMON(obj);
+ 
+     timer_free(sd->ocr_power_timer);
++    qemu_vfree(sd->ra_buf);
+ }
+ 
+ static void sd_blk_size_error(SDState *sd, int64_t blk_size,

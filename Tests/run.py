@@ -708,6 +708,40 @@ class StockToolTests(unittest.TestCase):
         self.assertEqual(recording.decode(), passive_console(recording, {'commands_sent': [], 'trigger': 'x'}))
         self.assertIn('android-boot-completed', classify([], [], [], passive_console(recording))['stages'])
 
+    def test_vault_keeps_head_and_tail_of_long_logs(self):
+        from Emulation.stock import LOG_KEEP, vault_logs
+        self.assertEqual(32 << 20, LOG_KEEP)
+        short = b'0123456789'
+        medium = bytes(range(256)) * 60                        # 15,360 bytes: head + tail = whole log
+        long = bytes(reversed(range(256))) * 100               # 25,600 bytes: the middle is missing
+        entries, layout = vault_logs({'short.log': short, 'console.log': medium, 'mmio.log': long}, keep=10000)
+        stored = dict(entries)
+        self.assertEqual(['short.log', 'console.log', 'console.log.tail', 'mmio.log', 'mmio.log.tail'],
+                         [name for name, _ in entries])
+        self.assertEqual(short, stored['short.log'])
+        self.assertNotIn('short.log', layout)
+        self.assertEqual(medium, stored['console.log'] + stored['console.log.tail'])
+        self.assertEqual({'bytes': 15360, 'head_bytes': 10000, 'tail_offset': 10000, 'missing_bytes': 0},
+                         layout['console.log'])
+        self.assertEqual(long[:10000], stored['mmio.log'])
+        self.assertEqual(long[-10000:], stored['mmio.log.tail'])
+        self.assertEqual({'bytes': 25600, 'head_bytes': 10000, 'tail_offset': 15600, 'missing_bytes': 5600},
+                         layout['mmio.log'])
+        exact = bytes(10000)
+        self.assertEqual(([('exact.log', exact)], {}), vault_logs({'exact.log': exact}, keep=10000))
+
+    def test_keep_awake_is_a_released_power_request(self):
+        """KNOWN_ISSUES 59: --keep-awake only holds a power request during the run; disabled it does nothing."""
+        from Emulation import stock
+        with stock.KeepAwake(False) as awake:
+            self.assertFalse(awake.enabled)
+            self.assertFalse(awake.active)
+        self.assertEqual((0x80000000, 0x00000001), (stock.KeepAwake.ES_CONTINUOUS, stock.KeepAwake.ES_SYSTEM_REQUIRED))
+        source = (DEV / 'Emulation' / 'stock.py').read_text(encoding='utf-8')
+        self.assertIn("parser.add_argument('--keep-awake', action='store_true',", source)
+        self.assertIn("'host_keep_awake': getattr(self, 'keep_awake', False)}", source)
+        self.assertIn('ctypes.windll.kernel32.SetThreadExecutionState(self.ES_CONTINUOUS)', source)   # released
+
     def test_k706_bootargs_allowlist(self):
         from Emulation.stock import k706_bootargs
         original = ('earlycon=sprd_serial,0x70100000,115200n8 console=ttyS1,115200n8 loglevel=1 init=/init '
@@ -1878,14 +1912,19 @@ class AdaptationToolTests(unittest.TestCase):
         original = (b'on property:demo.enabled=1\n    start demo.one\n\n'
                     b'service demo.one /vendor/bin/one -x\n    class core\n    user system\n\n'
                     b'service demo.two /vendor/bin/two\n    class main\n    disabled\n\n'
-                    b'service demo.hal /vendor/bin/hal\n    class hal\n    interface a.b@1.0::IC default\n')
+                    b'service demo.hal /vendor/bin/hal\n    class hal\n    interface a.b@1.0::IC default\n\n'
+                    b'service demo.once /vendor/bin/once\n    class hal\n    oneshot\n')
         edited, inserted = adaptations.quiet_rc(original, ['demo.one'])
-        self.assertEqual({'demo.one': True, 'demo.two': True, 'demo.hal': False},
-                         adaptations.disabled_services(edited))
+        self.assertEqual({'demo.one': (True, True), 'demo.two': (True, False), 'demo.hal': (False, False),
+                          'demo.once': (False, True)}, adaptations.quiet_state(edited))
         self.assertEqual(4, inserted[0]['header_line'])
         lines = edited.decode().split('\n')
-        self.assertEqual([adaptations.QUIET_COMMENT, adaptations.QUIET_OPTION], lines[4:6])
-        self.assertEqual(original, '\n'.join(lines[:4] + lines[6:]).encode())                 # nothing else moved
+        self.assertEqual([adaptations.QUIET_COMMENT, '    disabled', '    oneshot'], lines[4:7])
+        self.assertEqual(original, '\n'.join(lines[:4] + lines[7:]).encode())                 # nothing else moved
+        already_oneshot, records = adaptations.quiet_rc(original, ['demo.once'])
+        self.assertEqual(['# K706 NEXT A10_EMU quiet-services (W-39 B, testbench only): hardware not modelled, '
+                          'not started', 'disabled'], records[0]['lines_added'])                 # no duplicate
+        self.assertEqual((True, True), adaptations.quiet_state(already_oneshot)['demo.once'])
         with self.assertRaisesRegex(RuntimeError, 'already disabled'):
             adaptations.quiet_rc(original, ['demo.two'])
         with self.assertRaisesRegex(RuntimeError, 'declares an interface'):
@@ -1921,6 +1960,45 @@ class AdaptationToolTests(unittest.TestCase):
             StockRun('k706', adapt=('quiet-services',))                          # graphics mali
         with self.assertRaisesRegex(ValueError, 'STOCK_SWIFTSHADER'):
             StockRun('vsm', graphics='swiftshader', adapt=('gralloc-linear',))
+
+    def test_qemu_emmc_erase_patch_contract(self):
+        """W-40: patch 0004 zeroes erased ranges of block-addressed eMMC without writing data."""
+        patch = (DEV / 'Emulation/QEMU/patches/0004-hw-sd-emmc-erase-write-zeroes.patch').read_text(encoding='utf-8')
+        self.assertIn('+++ b/hw/sd/sd.c', patch)
+        added = [line[1:] for line in patch.splitlines() if line.startswith('+') and not line.startswith('+++')]
+        self.assertIn('    if (sd_is_emmc(sd) && !sdsc) {', added)
+        self.assertIn('erase_bytes, BDRV_REQ_MAY_UNMAP) < 0) {', ' '.join(added))
+        self.assertFalse([line for line in patch.splitlines() if line.startswith('-') and not line.startswith('---')])
+        source = (DEV / 'Emulation/QEMU/k706qemu.py').read_text(encoding='utf-8')
+        for command in ('self.command(35, first, 0x1A)', 'self.command(36, last, 0x1A)',
+                        'self.command(38, 0, 0x1B)'):
+            self.assertIn(command, source)                                            # eMMC erase group commands
+
+    def test_qemu_read_ahead_patch_contract(self):
+        """W-44: patch 0005 reads a multi-block transfer with one host request, the window never outlives it."""
+        patch = (DEV / 'Emulation/QEMU/patches/0005-hw-sd-multi-block-read-ahead.patch').read_text(encoding='utf-8')
+        self.assertIn('+++ b/hw/sd/sd.c', patch)
+        added = [line[1:] for line in patch.splitlines() if line.startswith('+') and not line.startswith('+++')]
+        removed = [line[1:] for line in patch.splitlines() if line.startswith('-') and not line.startswith('---')]
+        # the only replaced line: READ_MULTIPLE_BLOCK of a non-RPMB partition goes through the window
+        self.assertEqual(['                sd_blk_read(sd, sd->data_start, blk_len);'], removed)
+        self.assertIn('                sd_blk_read_ahead(sd, sd->data_start, blk_len);', added)
+        self.assertEqual(3, added.count('    sd->ra_len = 0;'))       # every command, reset, before a refill
+        self.assertIn('    /* a command ends the transfer that the read-ahead window belongs to */', added)
+        joined = '\n'.join(added)
+        for fragment in ('#define SD_RA_MAX   (1 * MiB)', '#define SD_RA_OPEN  (64 * KiB)',
+                         'want = sd->multi_blk_cnt ? (uint64_t)sd->multi_blk_cnt * len : SD_RA_OPEN;',
+                         'want = addr < limit ? MIN(want, limit - addr) : 0;',
+                         'return 0;                       /* RPMB frames are never read ahead */',
+                         'sd_blk_read(sd, addr, len);', 'qemu_vfree(sd->ra_buf);'):
+            self.assertIn(fragment, joined)
+        self.assertNotIn('blk_pwrite', joined)                                        # writes unchanged
+        source = (DEV / 'Emulation/QEMU/k706qemu.py').read_text(encoding='utf-8')
+        for fragment in ("('user-2100-cmd23', 'read', 0, window_block + 1, 2100, True)",
+                         "('boot1-across-end-cmd23', 'read', 1, boot - 4, 8, True)",
+                         "('user-after-erase', 'read', 0, window_block + 100, 16, True)",
+                         "checks['identical_to_reference'] = not different"):
+            self.assertIn(fragment, source)
 
     def test_ext4_rewrite_keeps_interior_holes(self):
         from Emulation import userdata
@@ -2138,6 +2216,216 @@ class A10EmuReceiptTests(unittest.TestCase):
             self.skipTest('no baseline comparison receipt yet')
         self.assertEqual([], compared[-1]['differences'])
         self.assertGreaterEqual(compared[-1]['files'], 28)
+
+    def test_second_run_quiet_services_trim_and_watchdog(self):
+        """E-A10-BOOT2, E-A10-WATCHDOG: W-40 and W-39 B hold in a full boot; S8 fails on the Watchdog (KI 57)."""
+        runs = [run for run in self.runs if run['token'] == 'a10emu/k706-1797670055568575300/']
+        if not runs:
+            self.skipTest('no receipt of the second A10_EMU warm boot')
+        run = runs[0]
+        console = self.read(run, 'console.log')
+        for service in ('vendor.rpmbproxy', 'vendor.tsupplicant', 'vendor.vibrator-1-0',
+                        'vendor.unisoc.keymaster-4-0', 'vendor.refnotify', 'vendor.nsproxy'):
+            self.assertNotIn(f"starting service '{service}'", console)
+        self.assertNotIn("Command 'class_restart", console)
+        self.assertLess(run['saved_state']['bytes'], 100 << 20)                       # 45 MB, not 48.5 GB
+        listing = json.loads(self.read(run, 'data-listing.json'))
+        self.assertEqual(5, sum(1 for entry in listing if entry['path'].startswith('/system/dropbox/storage_trim@')))
+        self.assertGreaterEqual(sum(1 for entry in listing
+                                    if entry['path'].startswith('/system/dropbox/system_server_watchdog@')), 9)
+        for index in range(1, 6):
+            init = self.read(run, f'data/local/tmp/k706-init-{index}.txt')
+            self.assertNotIn('sock_alloc_send_pskb', init)                             # no init deadlock
+        logcat = self.read(run, 'data/local/tmp/k706-logcat.txt')
+        self.assertIn('WATCHDOG KILLING SYSTEM PROCESS: Blocked in handler on main thread (main)', logcat)
+        self.assertIn('Cmd send remountUidExternalStorage', logcat)
+        self.assertNotIn('[sys.boot_completed]: [1]', self.read(run, 'data/local/tmp/k706-props-5.txt'))
+        self.assertEqual(0, run['mcu_link']['guest_to_mcu_bytes'])
+
+    def test_third_run_smp8_slower_and_init_deadlock(self):
+        """E-A10-BOOT3: 8 vCPUs slower than 4; the init deadlock (KI 53) returns without the six services."""
+        runs = {run['token']: run for run in self.runs}
+        second, third = (runs.get('a10emu/k706-1797670055568575300/'), runs.get('a10emu/k706-1797677756987480100/'))
+        if not second or not third:
+            self.skipTest('receipts of the second and third A10_EMU warm boots needed')
+        self.assertEqual((4, 2048, 8, 4096), (second['smp'], second['mem_mib'], third['smp'], third['mem_mib']))
+
+        def stamp(console, pattern):
+            match = re.search(r'\[\s*([\d.]+)\][^\n]*' + pattern, console)
+            return float(match.group(1))
+
+        consoles = [self.read(run, 'console.log') for run in (second, third)]
+        for pattern in (r"Command 'mount_all /vendor/etc/fstab", r"starting service 'zygote'",
+                        r"starting service 'bootanim'"):
+            fast, slow = (stamp(console, pattern) for console in consoles)
+            self.assertGreater(slow, 1.5 * fast, pattern)                             # about 1.7 times slower
+        console = consoles[1]
+        for service in ('vendor.rpmbproxy', 'vendor.tsupplicant', 'vendor.vibrator-1-0',
+                        'vendor.unisoc.keymaster-4-0', 'vendor.refnotify', 'vendor.nsproxy'):
+            self.assertNotIn(f"starting service '{service}'", console)
+        self.assertEqual(third['console_tap']['bytes'], len(console.encode('utf-8', 'replace')))   # whole console
+        init_times = [float(t) for t in re.findall(r'^\[\s*([\d.]+)\][^\n]* init: ', console, re.M)]
+        self.assertLess(max(init_times), 2200)                                        # init silent after 2190 s
+        self.assertGreater(max(float(t) for t in re.findall(r'^\[\s*([\d.]+)\]', console, re.M)), 7000)
+        self.assertIn("init: Service 'zygote' (pid 1914) received signal 9", console)
+        init = self.read(third, 'data/local/tmp/k706-init-1.txt')
+        self.assertIn('init unix_stream_read_generic', init)                         # E-S3-INIT-DEADLOCK
+        self.assertIn('init sock_alloc_send_pskb', init)
+        props = self.read(third, 'data/local/tmp/k706-props-1.txt')
+        self.assertNotIn('[sys.boot_completed]: [1]', props)
+        self.assertNotIn('init.svc.vendor.unisoc.keymaster-4-0', props)
+        self.assertEqual('K706-BOOT--150', self.read(third, 'data/local/tmp/k706-boot.txt').strip())
+        logcat = self.read(third, 'data/local/tmp/k706-logcat.txt.2')
+        self.assertIn('Watchdog: WAITED_HALF', logcat)
+        self.assertIn('at com.android.server.pm.PackageManagerServiceEx.<init>', logcat)
+        self.assertEqual(0, third['mcu_link']['guest_to_mcu_bytes'])
+        self.assertLess(third['saved_state']['bytes'], 100 << 20)
+
+    def test_fourth_run_read_ahead_and_watchdog(self):
+        """E-A10-BOOT4: patch 0005 shortens the storage-bound preload; S8 still fails on the Watchdog (KI 57)."""
+        runs = {run['token']: run for run in self.runs}
+        second, fourth = (runs.get('a10emu/k706-1797670055568575300/'), runs.get('a10emu/k706-1797685433161336500/'))
+        if not second or not fourth:
+            self.skipTest('receipts of the second and fourth A10_EMU warm boots needed')
+        self.assertEqual((4, 2048, 4, 2048), (second['smp'], second['mem_mib'], fourth['smp'], fourth['mem_mib']))
+        self.assertEqual('2bbadc2434726a9fbf45bace3b83ce5fe5519c1a66c4cec95cb3373a76db9b4b', fourth['qemu']['sha256'])
+
+        def logcat(run):
+            names = sorted(n for n in self.names if n.startswith(run['token'] + 'data/local/tmp/k706-logcat.txt'))
+            return ''.join(self.archive.read(n).decode('utf-8', 'replace') for n in names)
+
+        def preload(run):
+            text = logcat(run)
+            start = min(int(v) for v in re.findall(r' I boot_progress_preload_start: (\d+)', text))
+            end = min(int(v) for v in re.findall(r' I boot_progress_preload_end: (\d+)', text))
+            return (end - start) / 1000
+
+        self.assertLess(preload(fourth) * 5, preload(second))                        # 124 s against 1435 s
+        text = logcat(fourth)
+        self.assertIn('WATCHDOG KILLING SYSTEM PROCESS: Blocked in handler on main thread (main)', text)
+        self.assertIn('at android.os.IVold$Stub$Proxy.remountUid', text)
+        self.assertIn('Pausing HandlerChecker: main thread for reason: dexopt', text)
+        progress = self.read(fourth, 'data/local/tmp/k706-progress.txt')
+        self.assertIn('ssn=7', progress)                                              # seven system_server starts
+        probes = self.read(fourth, 'data/local/tmp/k706-probe.txt').splitlines()
+        self.assertTrue(all(' rc=0 ' in line for line in probes[:11]))                # answered until 5509 s
+        self.assertIn('K706-SETPROP-w110 rc=137', probes[11])                         # then the init deadlock
+        self.assertIn('init sock_alloc_send_pskb', self.read(fourth, 'data/local/tmp/k706-init-1.txt'))
+        console = self.read(fourth, 'console.log')
+        for service in ('vendor.rpmbproxy', 'vendor.tsupplicant', 'vendor.vibrator-1-0',
+                        'vendor.unisoc.keymaster-4-0', 'vendor.refnotify', 'vendor.nsproxy'):
+            self.assertNotIn(f"starting service '{service}'", console)
+        self.assertNotIn("Received control message 'restart' for 'hwservicemanager'", console)
+        self.assertEqual("RuntimeError('firmware stopped: unexpected return or timeout None')",
+                         fourth['mcu_link']['error'])                                 # KI 59, host standby
+        self.assertEqual(0, fourth['mcu_link']['guest_to_mcu_bytes'])
+
+    def test_w41_forced_class_restart(self):
+        """E-A10-W41: oneshot keeps each of the six to one start; the restart wave itself deadlocks init (KI 53)."""
+        runs = [run for run in self.runs if run['token'] == 'a10emu/k706-1797693060994160000/']
+        if not runs:
+            self.skipTest('no receipt of the dedicated W-41 run')
+        run = runs[0]
+        self.assertTrue(run['host_keep_awake'])
+        console = self.read(run, 'console.log')
+        self.assertIn("Received control message 'restart' for 'hwservicemanager'", console)
+        for command in ('class_restart main', 'class_restart hal', 'class_restart early_hal'):
+            self.assertIn(f"Command '{command}' action=onrestart (<Service 'hwservicemanager' onrestart>", console)
+        starts = re.findall(r"init: starting service '([^']+)'", console)
+        self.assertEqual({'vendor.refnotify': 1, 'vendor.vibrator-1-0': 1, 'vendor.unisoc.keymaster-4-0': 1},
+                         {name: starts.count(name) for name in ('vendor.refnotify', 'vendor.vibrator-1-0',
+                                                                 'vendor.unisoc.keymaster-4-0')})
+        for name in ('vendor.rpmbproxy', 'vendor.nsproxy', 'vendor.tsupplicant'):
+            self.assertNotIn(name, starts)
+        exit_time = float(re.search(r"\[\s*([\d.]+)\][^\n]*Service 'vendor.refnotify' \(pid \d+\) exited", console).group(1))
+        later = [float(t) for t in re.findall(r"^\[\s*([\d.]+)\][^\n]* init: starting service", console, re.M)]
+        self.assertGreater(max(later), exit_time + 5)                                # init still starting others
+        init_times = [float(t) for t in re.findall(r'^\[\s*([\d.]+)\][^\n]* init: ', console, re.M)]
+        self.assertLess(max(init_times), 1530)                                        # silent after the wave
+        probes = self.read(run, 'data/local/tmp/k706-probe.txt').splitlines()
+        self.assertIn(' rc=0 ', probes[0])
+        self.assertTrue(all(' rc=137 ' in line for line in probes[1:]))
+        self.assertIn('unix_stream_read_genericsock_alloc_send_pskb',
+                      self.read(run, 'data/local/tmp/k706-progress.txt'))
+        self.assertIsNone(run['mcu_link']['error'])
+        self.assertEqual(33, run['mcu_link']['mcu_to_guest_bytes'])
+
+
+@unittest.skipUnless((LOCAL / 'k706-qemu' / 'receipts').is_dir(), 'custom QEMU build receipts')
+class QemuReceiptTests(unittest.TestCase):
+    """Receipts of Emulation/QEMU/k706qemu.py (Local/k706-qemu/receipts)."""
+
+    def test_emmc_erase_qtest_check(self):
+        """T-QEMU-EMMC-ERASE (W-40, E-A10-EMMC-ERASE): the latest test receipt with the extended erase suite."""
+        receipts = [json.loads(path.read_text(encoding='utf-8')) for path in
+                    sorted((LOCAL / 'k706-qemu' / 'receipts').glob('*-test.json'))]
+        suites = [receipt['emmc_erase'] for receipt in receipts if 'checks' in receipt.get('emmc_erase', {})]
+        if not suites:
+            self.skipTest('no test receipt with the extended eMMC erase suite')
+        erase = suites[-1]
+        self.assertTrue(erase['passed'], erase)
+        self.assertEqual({'setup_matches', 'card_high_capacity', 'ext_csd_sector_count',
+                          'erased_value_matches_model_ext_csd', 'erased_value_matches_original_ext_csd',
+                          'erase_commands_ok', 'card_reads_after_erase', 'card_reads_after_restart',
+                          'image_matches_expected', 'adjacent_blocks_intact', 'zero_clusters_cover_aligned_erases',
+                          'data_only_in_partial_clusters', 'state_chain_reads_erased',
+                          'snapshot_revert_restores_data'}, {name for name, ok in erase['checks'].items() if ok})
+        self.assertEqual(['across-backing-and-overlay', 'single-block', 'repeated', 'overlapping', 'unaligned-ends'],
+                         [item['name'] for item in erase['erases']])
+        self.assertEqual('0x00', erase['ext_csd_model']['ERASED_MEM_CONT'])
+        self.assertEqual('0x00', erase['ext_csd_original']['ERASED_MEM_CONT'])          # original K706 part
+        self.assertEqual(3 * 65536, erase['overlay_data_bytes'])                         # three partial clusters
+
+    def test_emmc_read_ahead_matches_reference(self):
+        """T-QEMU-EMMC-READ (W-44): patched card = unpatched card in data and status, with far fewer requests."""
+        folder = LOCAL / 'k706-qemu' / 'receipts'
+        compared = [json.loads(p.read_text(encoding='utf-8')) for p in sorted(folder.glob('*-test-emmc-read.json'))]
+        compared = [receipt for receipt in compared if receipt.get('reference')]
+        if not compared:
+            self.skipTest('no read-ahead receipt with a reference binary')
+        receipt = compared[-1]
+        self.assertTrue(receipt['passed'], receipt['checks'])
+        self.assertEqual({'reads_match_image', 'window_refills_beyond_1_MiB',
+                          'reads_after_write_and_erase_see_new_data', 'commands_without_errors',
+                          'erase_without_errors', 'past_end_reports_address_error', 'fewer_host_requests',
+                          'identical_to_reference'}, {name for name, ok in receipt['checks'].items() if ok})
+        self.assertEqual([], receipt['different_from_reference'])
+        patched, reference = receipt['host_requests']['patched'], receipt['host_requests']['reference']
+        self.assertEqual(512, reference['largest'])                                   # one request per block
+        self.assertEqual(reference['requests'], reference['single_block'])
+        self.assertEqual(1 << 20, patched['largest'])
+        self.assertLess(patched['requests'] * 100, reference['requests'])
+        self.assertNotEqual(receipt['exe']['sha256'], receipt['reference_sha256'])
+        for step in receipt['steps'].values():                                       # byte-identical data
+            self.assertEqual(step['patched']['sha256'], step['reference']['sha256'])
+        tests = [json.loads(p.read_text(encoding='utf-8')) for p in sorted(folder.glob('*-test.json'))]
+        suites = [test['emmc_read_ahead'] for test in tests if 'emmc_read_ahead' in test]
+        if suites:                                                                    # staged binary, full test
+            self.assertTrue(suites[-1]['passed'], suites[-1]['checks'])
+
+    def test_power_gpio_fix_with_negative_control(self):
+        """T-QEMU-POWER-GPIO (KI 56): before the fix requests were lost; after it no spurious event, requests work."""
+        folder = LOCAL / 'k706-qemu' / 'receipts'
+        negative = [json.loads(p.read_text(encoding='utf-8')) for p in sorted(folder.glob('*-test-power.json'))]
+        tests = [json.loads(p.read_text(encoding='utf-8')) for p in sorted(folder.glob('*-test.json'))]
+        positive = [receipt['power_gpio'] for receipt in tests if 'power_gpio' in receipt]
+        if not negative or not positive:
+            self.skipTest('power GPIO receipts missing')
+        before = negative[0]
+        self.assertFalse(before['checks']['power_off_request_shuts_down'])               # request lost, pre-fix
+        self.assertEqual([], before['power_off']['events'][1:])
+        after = positive[-1]
+        self.assertTrue(after['passed'], after['checks'])
+        self.assertIn({'event': 'SHUTDOWN', 'data': {'guest': True, 'reason': 'guest-shutdown'}},
+                      after['power_off']['events'])
+        self.assertIn({'event': 'SHUTDOWN', 'data': {'guest': True, 'reason': 'guest-reset'}},
+                      after['reset_no_reboot']['events'])
+        probes = {p.name: json.loads(p.read_text(encoding='utf-8')) for p in folder.glob('*-probe-exit-*.json')}
+        prefix = [r for name, r in probes.items() if 'prefix' in name]
+        postfix = [r for name, r in probes.items() if 'postfix' in name]
+        if prefix and postfix:
+            self.assertEqual(5, sum(1 for case in prefix[0]['cases'] if case['outcome'].startswith('exited 0')))
+            self.assertTrue(all(case['outcome'] == 'running after 4 s' for case in postfix[0]['cases']))
 
 
 def public_suite():

@@ -2,6 +2,26 @@
 
 [Guida pubblica](README.md) · [Roadmap](ROADMAP.md) · [Logbook](LOGBOOK.md) · [Stato](PROJECT_STATUS.md) · [Esiti](Documentation/TEST_RESULTS.md)
 
+## Checkpoint 3m · A10_EMU: correzioni dell'emulatore e corse 2–5 (19 dicembre 2026)
+
+Stato nel commit successivo a `0c299f0` (vedere `git log`). **A10_EMU non è STOCK.** Nessuna operazione sull'autoradio fisica.
+
+**Decisioni dell'utente (19 dic):** stato `a10emu-boot-1` eliminato dopo verifica delle dipendenze (registrato nel logbook); `oneshot` solo in A10_EMU con verifica dinamica; correzione eMMC con test estesi; KI 56 corretto nel modello QEMU senza sopprimere eventi; S8–S12 verificati separatamente (S10 solo con scambi validi di protocollo, S11 con aggiornamento dei fotogrammi, tocco e stabilità); nessun intervento preventivo W-35/W-36; la lista dei sei servizi non si estende senza decisione; obiettivo finale Android 16.
+
+**Fatto e verificato:**
+- W-40 (patch QEMU 0004, `E-A10-EMMC-ERASE`), W-42 (GPIO di alimentazione, `E-A10-POWERGPIO-FIX`), W-44 (patch QEMU 0005, `E-A10-EMMC-READ`, effetto misurato in `E-A10-BOOT4`). Binario QEMU attuale `2bbadc24…`.
+- `oneshot` nei sei servizi (strato `…-c2a0944c-…`, `E-A10-LAYER2`); in quattro avvii nessuno dei sei è mai partito. W-41: `oneshot` verificato in una corsa dedicata: dopo un `class_restart` forzato (70 servizi riavviati) ognuno dei sei parte al più una volta e refnotify, uscito, non viene riavviato; ma l'ondata di riavvii porta l'init originale nello stallo di KI 53 in meno di un minuto, indipendentemente dai sei servizi (`E-A10-W41`). Stato PARZIALE: il problema residuo è KI 53 (proposta: opzione C di W-39).
+- `stock.py`: testa e coda dei log nella ricevuta (`vault_logs`), `--keep-awake` (KI 59).
+- Corse 2–4 (`E-A10-BOOT2…4`): S8 non raggiunto. Con 4 vCPU e l'I/O corretto system_server arriva all'ultima fase di avvio e il Watchdog (60 s fissi) lo uccide; 8 vCPU sono 1,7 volte più lente; le ondate di riavvio possono far scattare lo stallo dell'init originale (KI 53) anche senza i sei servizi.
+- Baseline STOCK: 0 differenze dopo le corse (`E-A10-BASELINE2`). Regressione: Lab 133/133, 0 skipped; public 46/46; clean clone public 46/46 (`E-S3-REG13`).
+
+**Decisione aperta per l'utente (W-43):**
+1. Adattamento A10_EMU che scala il timeout del Watchdog nel codice AOT originale di `services.odex` (pochi immediati, strato separato, disattivabile), come fa `ro.hw_timeout_multiplier` da Android 12 in poi; oppure
+2. host più veloce (ARM64 con KVM e GICv3), da valutare; oppure
+3. fermare A10_EMU a S8 parziale e passare le verifiche S9–S12 al banco Android 16, dove `ro.hw_timeout_multiplier` esiste.
+
+**Prossimi passi per "continua" (dopo la decisione):** applicare l'opzione scelta in A10_EMU o NEXT; W-45 (ripresa del relè MCU dopo un timeout di Unicorn); poi S8–S12 con i comandi v8 (`Local/tmp/launch_a10emu_run4.py` come modello: progressi e sonda `setprop` ogni 5 minuti, interazioni solo dopo l'avvio completo).
+
 ## Checkpoint 3l · A10_EMU: W-37 A e W-39 B (18 dicembre 2026, sera)
 
 Stato nel commit successivo a `300c7c3` (vedere `git log`). **Configurazione A10_EMU = Android 10 originale con adattamenti di emulazione autorizzati: NON è STOCK.** Ricevute sotto `a10emu/` in `Local/S3.zip`, overlay `Local/k706-qemu/runs/last-a10emu.qcow2`, documento `Documentation/A10_EMU.md`.

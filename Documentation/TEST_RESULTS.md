@@ -1,5 +1,22 @@
 # Execution receipts · K706 NEXT
 
+## Session 3m · 2026-12-19 UTC (W-40, W-41, W-42, W-44 and A10_EMU runs 2–5, not STOCK)
+
+Base `0c299f0`. QEMU binaries: `7e845f2e…` (patch 0004), `3e624e78…` (+ KNOWN_ISSUES 56 fix), `2bbadc24…` (+ patch 0005).
+
+|Test|Result|Scope and exclusions|
+|---|---|---|
+|T-QEMU-EMMC-ERASE|PASS|14 checks: five erases across backing and overlay data, single, repeated, overlapping, unaligned; reads before and after a QEMU restart, through a further overlay and after reverting a snapshot; erased value as EXT_CSD of the model and of the original part (E-A10-EMMC-ERASE)|
+|T-QEMU-POWER-GPIO|PASS|Negative control on the pre-fix binary (power requests lost, QEMU exits without `-no-shutdown`), then six start-up variants and both power pins on the fixed binary; no event filtered (E-A10-POWERGPIO, E-A10-POWERGPIO-FIX)|
+|T-QEMU-EMMC-READ|PASS|22 PIO steps, every read equal to the image and byte- and status-identical to the unpatched card; 21 instead of 3,294 host requests (E-A10-EMMC-READ)|
+|T-A10EMU-BOOT run 2|FAIL (emulator)|`a10emu/k706-1797670055568575300/`, 4 vCPUs: trim completed, six services quiet, no init deadlock; nine Watchdog kills in the last start-up phase (E-A10-BOOT2, E-A10-WATCHDOG)|
+|T-A10EMU-BOOT run 3|FAIL (emulator)|`a10emu/k706-1797677756987480100/`, 8 vCPUs: 1.7 times slower; Watchdog kill, then the init deadlock in the restart wave without the six services (E-A10-BOOT3)|
+|T-A10EMU-BOOT run 4|FAIL (emulator)|`a10emu/k706-1797685433161336500/`, patch 0005: preload 124 s instead of 1,435 s; six Watchdog kills in the last phase; init deadlock at about 6,000 s; host standby stopped the MCU relay (E-A10-BOOT4, E-A10-HOST-STANDBY)|
+|T-A10EMU-W41|PARTIAL|`a10emu/k706-1797693060994160000/`: a forced class_restart (ctl.restart hwservicemanager: class_restart main, hal and early_hal, 70 services restarted) started refnotify, vibrator and keymaster once each and the other three not at all, and refnotify, which exited at 1,493 s, was not restarted while init kept starting other services (oneshot works); but the restart wave itself deadlocked the original init (last init message 1,522 s, KNOWN_ISSUES 53 signature at 1,536 s, every later setprop probe killed after 30 s), independently of the six services; the MCU relay was unaffected (E-A10-W41)|
+|T-A10EMU-PRESENT|PARTIAL|Boot animation frames in every run; launcher not reached|
+|T-A10EMU-BASELINE|PASS|0 differences in the STOCK inputs after the runs (E-A10-BASELINE2)|
+|Regression|PASS|Lab 133/133, 0 skipped; public 46/46; clean clone public 46/46 (E-S3-REG13)|
+
 ## Session 3l · 2026-12-18 UTC (A10_EMU: W-37 A and W-39 B, not STOCK)
 
 Base `300c7c3`. Same QEMU binary; A10_EMU adaptation layer above the STOCK state `first-boot-scan`.
