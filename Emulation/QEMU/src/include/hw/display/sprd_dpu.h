@@ -86,6 +86,7 @@ struct SPRDDPUState {
 
     uint32_t regs[SPRD_DPU_MMIO_SIZE / 4];
     uint32_t dpi_clock_hz;      /* property: pixel clock the kernel programs */
+    uint32_t refresh_hz;        /* property: fixed VSYNC rate (testbench, 0 = panel timing) */
     bool boot_running;          /* property: leave reset as the boot loader hands over */
     uint32_t console_rotation;  /* property: degrees the scan-out turns counter-clockwise on the console */
     bool lazy_redraw;           /* property: recompose the console only after a register update */

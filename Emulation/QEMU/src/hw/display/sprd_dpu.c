@@ -175,6 +175,13 @@ static int64_t sprd_dpu_frame_ns(SPRDDPUState *s)
     uint64_t htotal = width + (h & 0xff) + extract32(h, 8, 12) + extract32(h, 20, 12);
     uint64_t vtotal = height + (v & 0xff) + extract32(v, 8, 12) + extract32(v, 20, 12);
 
+    if (s->refresh_hz) {
+        /*
+         * Testbench option (A10_EMU, not STOCK): a fixed, lower VSYNC rate so that
+         * a software renderer composes fewer frames. 0 keeps the panel timing.
+         */
+        return NANOSECONDS_PER_SECOND / s->refresh_hz;
+    }
     if (!s->dpi_clock_hz || !width || !height) {
         return NANOSECONDS_PER_SECOND / 60;
     }
@@ -667,6 +674,7 @@ static const VMStateDescription vmstate_sprd_dpu = {
 
 static const Property sprd_dpu_properties[] = {
     DEFINE_PROP_UINT32("dpi-clock-hz", SPRDDPUState, dpi_clock_hz, 0),
+    DEFINE_PROP_UINT32("refresh-hz", SPRDDPUState, refresh_hz, 0),
     DEFINE_PROP_BOOL("boot-running", SPRDDPUState, boot_running, false),
     DEFINE_PROP_UINT32("console-rotation", SPRDDPUState, console_rotation, 0),
     DEFINE_PROP_BOOL("lazy-redraw", SPRDDPUState, lazy_redraw, false),

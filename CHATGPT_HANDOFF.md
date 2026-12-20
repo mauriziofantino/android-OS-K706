@@ -2,6 +2,24 @@
 
 [Guida pubblica](README.md) · [Roadmap](ROADMAP.md) · [Logbook](LOGBOOK.md) · [Stato](PROJECT_STATUS.md) · [Esiti](Documentation/TEST_RESULTS.md)
 
+## Checkpoint 3p · frequenza DPU, GPU dell'host, ARM64, Android 16 (20 dicembre 2026, sera)
+
+**A10_EMU non è STOCK.** Nessuna operazione sull'autoradio fisica. Autorizzazioni dell'utente del 20 dicembre (sera): frequenza DPU ridotta in A10_EMU senza ulteriore conferma (30/15/10/5 Hz, STOCK invariato, 1280×720), RAM ospite 4 o 6 GiB, analisi GPU NVIDIA, preparazione Mac (AArch32, TCG/HVF), server ARM64 KVM (senza acquisti né trasferimenti), banco Android 16 in parallelo, demo appena c'è un launcher anche a 5–10 FPS.
+
+**Fatto in questo checkpoint (non ancora verificato su una corsa completa):**
+- Proprietà QEMU `sprd-dpu-r4p0.refresh-hz` (0 = temporizzazione del pannello), `stock.py --dpu-refresh-hz N` solo A10_EMU (STOCK rifiutato), registrata nel descrittore demo e riapplicata da `Emulation/demo.py`; stadio QEMU `bin-dpu` compilato (exe `3e3b684f…`). Test `StockToolTests.test_dpu_refresh_rate_is_an_a10emu_setting` (W-51).
+- `Emulation/bench.py`: marcatori AArch32 (`aarch32-exec`, `aarch32-kernel`, `services32`).
+- Documenti nuovi: `Documentation/GPU_ACCELERATION.md` (GPU dell'host: non per A10_EMU; virtio-gpu nel banco Android 16), `Documentation/ANDROID16_BENCH.md` (dipendenze da S9–S12, attività indipendenti I-1…I-8, triage ABI QF eseguito); `Documentation/MACOS_ARM64.md` esteso (prova AArch32 EL0 vs kernel a 32 bit, tabella server ARM64 KVM con costi).
+
+**Sweep DPU (`Local/tmp/dpu_sweep.py`), fermato dopo la prima frequenza:** 15 Hz, stato `a10emu-run8-warm`, `-smp 4 -m 4096`, 2.700 s, ricevuta `a10emu/k706-1797801034801887500/`, campioni `Local/k706-qemu/bench/sweep-r15-samples.json` (lettore `py -3.11 -B Local/tmp/sweep_peek.py 15`; attenzione: i tick USER_HZ 100 per secondo sono già percentuali di una CPU). Risultati: IRQ DPU 11–13/s; prima istanza di system_server crashata a ~1.147 s con `NullPointerException` su `Settings$VersionInfo.fingerprint` in `PackageManagerService.<init>`: **lo stato `a10emu-run8-warm` non contiene `/data/system/packages.xml`** (salvato senza smontaggio pulito, ext4 senza journal), quindi ogni corsa ripete la scansione completa dei pacchetti (`pms_data_scan_start` a 1.734 s) e nessuna corsa da 45 minuti arriva all'interfaccia. Durante la scansione SurfaceFlinger è fermo (0 %) e system_server usa il 20–50 % di una CPU; ciclo `ctl.interface_start` del keymaster ~2/s. MemAvailable riportato ~5,3 GB con `-m 4096`: incoerente, da verificare. Lo sweep come progettato non misura la fase UI: interrotto (stato `a10emu-sweep-r15-2210` salvato, anch'esso senza `packages.xml`).
+
+**Prossimi passi per "continua":**
+1. Corsa lunga a 10 Hz (o 15) da `a10emu-run8-warm`, `-m 4096`, 18.000 s, ciclo di campionamento lungo (n < 400 invece di 70) e snapshot demo a fine avvio: base: `Local/tmp/dpu_sweep.py` con `--seconds 18000` e il ciclo allungato. Prima di salvare stati: `sync` dalla console.
+2. Confronto delle frequenze **dallo snapshot demo** (stessa macchina in fase UI): riprenderlo con `refresh-hz` 5/10/15/30/0 (serve un'opzione di override in `demo.py start`), 10 minuti ciascuna, misurando CPU di SurfaceFlinger e system_server, IRQ DPU, `dumpsys SurfaceFlinger --latency`, fence/BufferQueue in logcat, tocco.
+3. Demo Windows (`Documentation/DEMO.md`, `Scripts/k706-demo.ps1`) appena esiste lo snapshot.
+4. Documentare la frequenza scelta in `Documentation/A10_EMU.md`, KI 65/66, evidenze finali; scegliere 4 o 6 GiB dopo la misura di LMKD/swap.
+5. Android 16: I-4/I-5/I-6 (transport MCU, modulo `Automotive/`, bozza SELinux); download Cuttlefish e host ARM64 restano da autorizzare.
+
 ## Checkpoint 3o · W-47 A e B, corsa 8, preparazione macOS/ARM64 (20 dicembre 2026)
 
 **A10_EMU non è STOCK.** Nessuna operazione sull'autoradio fisica. Decisioni dell'utente del 20 dicembre nel logbook (sessione 3o).

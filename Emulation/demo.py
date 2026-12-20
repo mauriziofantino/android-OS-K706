@@ -207,6 +207,8 @@ def qemu_argv(item, ports, overlay, relay_endpoint, headless, exe):
             '-bios', str(folder / 'vsm.bin')]
     if machine['display'] == 'dpu':
         argv += ['-global', 'sprd-dpu-r4p0.boot-running=on']
+    if machine.get('dpu_refresh_hz'):                    # the demo resumes with the VSYNC rate it was saved with
+        argv += ['-global', f"sprd-dpu-r4p0.refresh-hz={machine['dpu_refresh_hz']}"]
     argv += ['-device', f'loader,file={folder / "Image"},addr={K706_KERNEL:#x},force-raw=on',
              '-device', f'loader,file={folder / "rd.gz"},addr={K706_INITRD:#x},force-raw=on',
              '-device', f'loader,file={folder / "board.dtb"},addr={K706_DTB:#x},force-raw=on',

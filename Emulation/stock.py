@@ -202,7 +202,7 @@ class StockRun:
                  mcu='none', userdata='ext4', mttcg=False, console_commands=(), console_trigger='console:/',
                  display='dpu', graphics='mali', screendumps=(), from_state=None, save_state=None, adapt=(),
                  adapt_settings=None, demo_snapshot=None, demo_snapshot_at=None, run_overlay=None,
-                 accel='tcg', el3=True, stop_marker=None):
+                 accel='tcg', el3=True, stop_marker=None, dpu_refresh_hz=0):
         if profile not in ('vsm', 'no-monitor', 'k706'):
             raise ValueError(profile)
         if accel not in ACCELERATORS:
@@ -219,6 +219,7 @@ class StockRun:
         if stop_marker is not None and demo_snapshot:
             raise ValueError('--stop-marker and --demo-snapshot both end the run at a console marker; choose one')
         self.stop_marker = stop_marker                  # ends the run when the console prints it (benchmarks)
+        self.dpu_refresh_hz = int(dpu_refresh_hz or 0)  # A10_EMU only: fixed DPU VSYNC rate (0 = panel timing)
         if mttcg and icount:
             raise ValueError('multi-threaded TCG cannot be combined with -icount (deterministic runs are single-thread)')
         if (from_state or save_state) and profile != 'k706':
@@ -251,6 +252,8 @@ class StockRun:
         self.adapt = adapt if not state_adaptations else ()           # layer still to be built for this run
         self.adaptations = tuple(sorted(set(adapt) | set(state_adaptations)))
         self.configuration = 'A10_EMU' if self.adaptations else 'STOCK'
+        if self.dpu_refresh_hz and not self.adaptations:
+            raise ValueError('--dpu-refresh-hz is an A10_EMU bench setting; STOCK keeps the panel timing')
         self.mttcg = mttcg
         self.console_commands, self.console_trigger, self.console_tap = tuple(console_commands), console_trigger, None
         self.profile, self.seconds, self.smp, self.mem, self.cpu = profile, seconds, smp, mem, cpu
@@ -333,6 +336,8 @@ class StockRun:
             # dpu: the DPU model leaves reset running, as the original U-Boot hands the display over
             # (the derived DT keeps the original DPU node without sprd,initial-stop-state).
             handoff = ['-global', 'sprd-dpu-r4p0.boot-running=on'] if self.display == 'dpu' else []
+            if self.dpu_refresh_hz:
+                handoff += ['-global', f'sprd-dpu-r4p0.refresh-hz={self.dpu_refresh_hz}']
             machine = 'k706,touch-bridge=on' if self.touch_bridge else 'k706'
             firmware = ['-bios', 'vsm.bin']
             if not self.el3:
@@ -452,6 +457,7 @@ class StockRun:
             'qemu': result.get('qemu'),
             'machine': {'profile': self.profile, 'smp': self.smp, 'mem_mib': self.mem, 'cpu': self.cpu,
                         'mttcg': self.mttcg, 'display': self.display, 'touch_bridge': self.touch_bridge,
+                        'dpu_refresh_hz': self.dpu_refresh_hz,
                         'mcu': self.mcu},
             'source': {'token': result.get('token'), 'from_state': self.from_state,
                        'marker_seconds': snapshot.get('marker_seconds'),
@@ -1069,6 +1075,9 @@ def main():
     parser.add_argument('--keep-awake', action='store_true',
                         help='Windows: ask the host not to enter idle standby during the run (a power '
                              'request released at exit; no setting is changed)')
+    parser.add_argument('--dpu-refresh-hz', type=int, default=0,
+                        help='A10_EMU only: fixed VSYNC rate of the DPU model (for example 15) so that the software '
+                             'renderer composes fewer frames; 0 (default) keeps the original panel timing (~60 Hz)')
     parser.add_argument('--stop-marker', metavar='TEXT',
                         help='end the run (guest stopped, evidence collected) as soon as the console prints TEXT; '
                              'used by Emulation/bench.py')
@@ -1113,7 +1122,7 @@ def main():
                                    'permctrl_multiplier': options.permctrl_multiplier},
                    demo_snapshot=options.demo_snapshot, demo_snapshot_at=options.demo_snapshot_at,
                    run_overlay=options.run_overlay, accel=options.accel, el3=not options.no_el3,
-                   stop_marker=options.stop_marker)
+                   stop_marker=options.stop_marker, dpu_refresh_hz=options.dpu_refresh_hz)
     with KeepAwake(options.keep_awake) as awake:
         run.keep_awake = awake.active
         result = run.run()

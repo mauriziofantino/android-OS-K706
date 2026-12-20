@@ -1,5 +1,14 @@
 # Change log
 
+## 0.3.15 · 2026-12-20 UTC · checkpoint 3p (DPU rate, accelerated hosts, Android 16 plan)
+
+- QEMU `sprd-dpu-r4p0.refresh-hz` (0 = panel timing); `stock.py --dpu-refresh-hz N` for A10_EMU only (refused for
+  STOCK), recorded in the demo descriptor and reapplied by `Emulation/demo.py` (W-51).
+- `Emulation/bench.py`: AArch32 probe markers (`aarch32-exec`, `aarch32-kernel`, `services32`).
+- New `Documentation/GPU_ACCELERATION.md`, `Documentation/ANDROID16_BENCH.md`; `Documentation/MACOS_ARM64.md`
+  extended (AArch32 EL0 checks, ARM64 KVM server table).
+- First DPU sweep run (15 Hz): the warm state lacks `packages.xml` (KI 65); sweep stopped, method revised.
+
 ## 0.3.14 · 2026-12-20 UTC · checkpoint 3o-a (W-47 A and B, accelerated-host preparation)
 
 - A10_EMU `permctrl-timeout` (W-47 A): the MOVZ of `PermissionControllerManager$RemoteService.getRemoteRequestMillis()`

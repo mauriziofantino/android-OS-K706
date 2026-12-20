@@ -52,8 +52,15 @@ COMMANDS = [
     'tm cpu-shell-20k sl; '
     'tm emmc-read-4k e4; '
     'tm emmc-read-16M "dd if=/dev/block/mmcblk0 of=/dev/null bs=1048576 count=16 skip=2048"; sync',
+    # AArch32 at EL0 (KNOWN_ISSUES 64): a harmless 32-bit program of the original firmware, the kernel's view of
+    # the CPU, and the state of the boot-started 32-bit services; under HVF on Apple Silicon the exec fails
+    'o=$(/system/bin/dhcpcd --version 2>&1); r=$?; bm aarch32-exec "rc=$r out=$(echo $o | head -c 40 | tr \' \' _)"; '
+    'bm aarch32-kernel "el0_32=$(dmesg | grep -c \'32-bit EL0 Support\') arch=$(grep -m1 \'CPU architecture\' /proc/cpuinfo | tr -d \' \')"; sync',
     'n=0; while [ "$(getprop sys.boot_completed)" != "1" ] && [ $n -lt 900 ]; do sleep 10; n=$((n+1)); done; '
-    'bm boot-completed "bc=$(getprop sys.boot_completed) ssn=$(getprop sys.system_server.start_count)"; sync',
+    'bm boot-completed "bc=$(getprop sys.boot_completed) ssn=$(getprop sys.system_server.start_count)"; '
+    'bm services32 "zygote_secondary=$(getprop init.svc.zygote_secondary) audio=$(getprop init.svc.vendor.audio-hal-2-0) '
+    'media=$(getprop init.svc.media) camera=$(getprop init.svc.cameraserver) gocsdk=$(getprop init.svc.gocsdk_zj) '
+    'wcnd=$(getprop init.svc.vendor.wcnd)"; sync',
     'if [ "$(getprop sys.boot_completed)" = "1" ]; then sleep 60; tm framework-service-list "service list"; '
     'tm framework-dumpsys-activity "dumpsys activity activities"; '
     'a=$(cut -d\' \' -f1 /proc/uptime); am start -W -a android.intent.action.MAIN -c android.intent.category.HOME '

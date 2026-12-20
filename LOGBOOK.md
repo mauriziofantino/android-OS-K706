@@ -4,6 +4,14 @@
 
 Diario in ordine cronologico inverso. Le date delle prove seguono i registri UTC del laboratorio. I riferimenti `E-…` rimandano al [registro delle evidenze](Documentation/EVIDENCE_REGISTER.csv). I dati grezzi restano locali: un riferimento a una traccia non indica che l’archivio sia distribuito da GitHub.
 
+## 2026-12-20 (sera) · Sessione 3p — frequenza DPU, GPU dell'host, ARM64, Android 16
+
+- Autorizzazioni dell'utente: riduzione della frequenza DPU in A10_EMU senza nuova conferma; RAM ospite 4/6 GiB; analisi GPU NVIDIA; preparazione Mac; server ARM64 KVM (nessun acquisto o trasferimento); banco Android 16 in parallelo; demo anche a 5–10 FPS.
+- Implementato: proprietà `refresh-hz` del modello DPU, `stock.py --dpu-refresh-hz` (solo A10_EMU), ripresa demo con la stessa frequenza; marcatori AArch32 nel benchmark; test pubblici.
+- Host: 31,6 GB RAM, 12 thread, RTX A500 4 GB → ospite da 4 GiB (6 GiB troppo stretti con il resto del banco).
+- Sweep DPU a 15 Hz (ricevuta `a10emu/k706-1797801034801887500/`): IRQ DPU 11–13/s; lo stato `a10emu-run8-warm` non ha `packages.xml` → NPE in `PackageManagerService`, nuova scansione completa, nessuna fase UI in 2.700 s; SurfaceFlinger fermo durante la scansione. Sweep interrotto; nuovo metodo: confronto delle frequenze riprendendo uno snapshot in fase UI.
+- Documenti: `Documentation/GPU_ACCELERATION.md`, `Documentation/ANDROID16_BENCH.md` (triage ABI QF: 29 APK QF senza codice nativo, 7 con arm64, solo `QF_CarSettings` a 32 bit; `gocsdk_lt/zj` a 32 bit), `Documentation/MACOS_ARM64.md` (AArch32, server KVM).
+
 ## 2026-12-20 · Sessione 3o — W-47 A e B, corsa 8, preparazione macOS/ARM64 (A10_EMU, non STOCK)
 
 **Base:** `cb183d0` · **Attività:** W-47, W-49, W-50, W-39 C · **Milestone:** MS (tabella A10_EMU).

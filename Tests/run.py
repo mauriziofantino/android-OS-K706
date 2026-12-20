@@ -892,6 +892,37 @@ class StockToolTests(unittest.TestCase):
         self.assertIn('--enable-kvm', script)
         self.assertNotIn('\r', script)
 
+    def test_dpu_refresh_rate_is_an_a10emu_setting(self):
+        """W-51: sprd-dpu-r4p0.refresh-hz fixes the VSYNC period (0 = panel timing); stock.py passes it only for
+        A10_EMU runs, refuses it for STOCK, records it in the demo descriptor and demo.py resumes with it."""
+        from unittest import mock
+        from Emulation import stock
+        for name, value in (('load_stock', lambda firmware=None: (b'Image', b'rd.gz')),
+                            ('Kallsyms', mock.Mock(from_image=lambda data: None))):
+            patcher = mock.patch.object(stock, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        run = stock.StockRun('k706', mcu='none', graphics='swiftshader', adapt=('quiet-services',),
+                             dpu_refresh_hz=15)
+        run.overlay, run.relay, run.console_tap = 'run.qcow2', None, None
+        argv = [str(item) for item in run.argv()]
+        self.assertEqual('A10_EMU', run.configuration)
+        self.assertEqual('-global', argv[argv.index('sprd-dpu-r4p0.refresh-hz=15') - 1])
+        plain = stock.StockRun('k706', mcu='none', graphics='swiftshader', adapt=('quiet-services',))
+        plain.overlay, plain.relay, plain.console_tap = 'run.qcow2', None, None
+        self.assertFalse([item for item in map(str, plain.argv()) if 'refresh-hz' in item])
+        with self.assertRaisesRegex(ValueError, 'STOCK keeps the panel timing'):
+            stock.StockRun('k706', mcu='none', dpu_refresh_hz=15)
+        qemu = DEV / 'Emulation/QEMU/src'
+        dpu = (qemu / 'hw/display/sprd_dpu.c').read_text(encoding='utf-8')
+        self.assertIn('DEFINE_PROP_UINT32("refresh-hz", SPRDDPUState, refresh_hz, 0)', dpu)
+        self.assertRegex(dpu, r'if \(s->refresh_hz\) \{[^}]*return NANOSECONDS_PER_SECOND / s->refresh_hz;')
+        self.assertIn('uint32_t refresh_hz;', (qemu / 'include/hw/display/sprd_dpu.h').read_text(encoding='utf-8'))
+        source = (DEV / 'Emulation/stock.py').read_text(encoding='utf-8')
+        self.assertIn("'dpu_refresh_hz': self.dpu_refresh_hz", source)
+        demo = (DEV / 'Emulation/demo.py').read_text(encoding='utf-8')
+        self.assertIn("sprd-dpu-r4p0.refresh-hz={machine['dpu_refresh_hz']}", demo)
+
     def test_bench_and_inventory_helpers(self):
         """Emulation/bench.py ends on a marker its own echo cannot match; Scripts/abi_inventory.py parsers."""
         from Emulation import bench
@@ -899,6 +930,11 @@ class StockToolTests(unittest.TestCase):
         self.assertNotIn(bench.DONE_MARKER, script)
         self.assertTrue(bench.COMMANDS[-1].endswith('echo K706-BENCH-DONE-$((40+2))'))
         self.assertLess(script.index('e4() {'), script.index('tm emmc-read-4k e4'))
+        # AArch32 probe (KNOWN_ISSUES 64): a 32-bit exec, the kernel's EL0 view and the 32-bit services
+        for marker in ('bm aarch32-exec', 'bm aarch32-kernel', '32-bit EL0 Support', 'bm services32',
+                       'init.svc.zygote_secondary'):
+            self.assertIn(marker, script)
+        self.assertLess(script.index('bm aarch32-exec'), script.index('bm boot-completed'))
         sys.path.insert(0, str(DEV / 'Scripts'))
         import abi_inventory
         self.assertEqual('elf32-arm', abi_inventory.elf_class(b'\x7fELF\x01' + b'\0' * 13 + struct.pack('<H', 40)))

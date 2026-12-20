@@ -98,6 +98,57 @@ ridistribuire.
 
 `NOME` è lo stato di partenza indicato nel pacchetto (`k706-bundle.json`, campo `state`).
 
+## Verifica sperimentale di AArch32 (Mac e server ARM64)
+
+Due limiti diversi, da non confondere:
+
+- **AArch32 a EL0** (processi utente a 32 bit sotto un kernel a 64 bit): è ciò che serve ad A10_EMU (25 servizi
+  ELF32 del firmware originale, `zygote_secondary`, APK solo 32 bit). Apple M1–M4 non lo hanno; Neoverse N1
+  (Ampere Altra, Graviton2) e Cortex-A72 (Graviton1) sì; Neoverse V1/V2 (Graviton3/4) no.
+- **Kernel a 32 bit** (AArch32 a EL1): non serve al progetto (il kernel originale è AArch64) e nessuno degli host
+  considerati lo usa.
+
+Verifiche, in ordine:
+
+1. Sull'host Linux: `grep -m1 Features /proc/cpuinfo` mostra `asimd ... ` e, se il kernel lo espone, il campo
+   `CPU architecture: 8`; la prova affidabile è eseguire un binario statico armhf
+   (`busybox-armv7l --help` deve stampare l'aiuto, non `Exec format error`). Su macOS non esiste una prova host:
+   vale la documentazione Apple (nessun AArch32).
+2. Nell'ospite, il benchmark `Emulation/bench.py` registra tre marcatori:
+   - `aarch32-exec`: codice di uscita di `/system/bin/dhcpcd --version` (ELF32 originale, innocuo; rc 0 o
+     l'output di versione indicano EL0 a 32 bit funzionante; `Exec format error`/rc 126 indicano che manca);
+   - `aarch32-kernel`: numero di righe `32-bit EL0 Support` nel `dmesg` e il campo `CPU architecture` visto dal
+     kernel originale;
+   - `services32`: stato init (`running`, `restarting`, ...) di `zygote_secondary`, HAL audio, `media`,
+     `cameraserver`, `gocsdk_zj`, `vendor.wcnd` dopo il boot.
+3. Interpretazione: con HVF ci si attende `aarch32-exec` fallito e i servizi a 32 bit in `restarting`. I
+   risultati HVF si confrontano con TCG **solo** per i processi a 64 bit (system_server, zygote64,
+   SurfaceFlinger, `QF_Framework`, percorso MCU `libmcuserialport.so` arm64); il profilo HVF non è mai
+   equivalente alla baseline A10_EMU completa. Se i riavvii in ciclo dei servizi a 32 bit disturbano le misure,
+   la loro esclusione è una deviazione da autorizzare e da dichiarare, non un'impostazione del banco.
+
+## Server Linux ARM64 con KVM e AArch32 a EL0
+
+Valutazione del 20/12/2026 sui listini pubblici (prezzi on-demand indicativi, IVA esclusa, da riverificare al
+momento dell'ordine). Nessun servizio acquistato e nessun firmware trasferito: entrambe le azioni richiedono
+l'autorizzazione dell'utente.
+
+| Offerta | CPU | Core / RAM | KVM | AArch32 EL0 | Costo indicativo | Note |
+|---|---|---|---|---|---|---|
+| AWS `a1.metal` | Graviton1 (Cortex-A72) | 16 / 32 GiB | sì (bare metal) | sì | ~0,41 USD/h | il più economico; core lenti ma senza TCG |
+| AWS `c6g.metal` | Graviton2 (Neoverse N1) | 64 / 128 GiB | sì | sì | ~2,18 USD/h | consigliato per velocità |
+| AWS `m6g.metal` | Graviton2 (Neoverse N1) | 64 / 256 GiB | sì | sì | ~2,46 USD/h | più RAM |
+| Oracle `BM.Standard.A1.160` | Ampere Altra (Neoverse N1) | 160 / 1 TiB | sì | sì | ~3,10 USD/h | sovradimensionato |
+| AWS Graviton3/4 (`c7g`, `c8g`) | Neoverse V1/V2 | — | sì | **no** | — | inadatti ad A10_EMU |
+| Hetzner Ampere (dedicati) | Ampere Altra | — | sì | sì | — | non ordinabili al momento della verifica |
+| Equinix Metal | — | — | — | — | — | servizio chiuso (giugno 2026) |
+| VM Azure/Google Ampere | Ampere Altra | — | **no** (niente KVM annidato) | — | — | inadatte |
+
+Predisposizione stimata: avvio dell'istanza in pochi minuti, ~50 GB di disco EBS/blocco (pacchetto 4,6 GB,
+compilazione QEMU, overlay e stati), compilazione `build-unix.sh` ~15 minuti, caricamento del pacchetto in
+funzione della banda (4,6 GB). Totale tipico 45–90 minuti prima del primo benchmark. Il GIC degli host
+Graviton/Altra è GICv3: compatibile con la macchina `k706` (vGIC KVM agli indirizzi originali).
+
 ## Linux ARM64 con KVM
 
 Stessi passi con `sudo apt install build-essential ninja-build meson pkg-config libglib2.0-dev libpixman-1-dev
