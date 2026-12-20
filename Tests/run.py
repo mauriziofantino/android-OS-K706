@@ -842,7 +842,13 @@ class StockToolTests(unittest.TestCase):
     def test_accelerated_k706_argv(self):
         """HVF/KVM path (Documentation/MACOS_ARM64.md): no EL3 firmware, host CPU, machine el3=off with the kernel
         entry and DTB address; TCG can take the same path with --no-el3; -icount stays TCG only."""
+        from unittest import mock
         from Emulation import stock
+        for name, value in (('load_stock', lambda firmware=None: (b'Image', b'rd.gz')),
+                            ('Kallsyms', mock.Mock(from_image=lambda data: None))):
+            patcher = mock.patch.object(stock, name, value)  # the private boot files are not needed here
+            patcher.start()
+            self.addCleanup(patcher.stop)
         run = stock.StockRun('k706', mcu='none', accel='hvf')
         run.overlay, run.relay, run.console_tap = 'run.qcow2', None, None
         argv = [str(item) for item in run.argv()]
