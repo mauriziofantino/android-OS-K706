@@ -1,5 +1,23 @@
 # Change log
 
+## 0.3.14 · 2026-12-20 UTC · checkpoint 3o-a (W-47 A and B, accelerated-host preparation)
+
+- A10_EMU `permctrl-timeout` (W-47 A): the MOVZ of `PermissionControllerManager$RemoteService.getRemoteRequestMillis()`
+  in the AOT code of the original arm64 boot image loads 30 s x multiplier (`--permctrl-multiplier`, default 20:
+  655,360 ms); jar, dex bytecode and the eight AOT bytes are checked first. A10_EMU `bootanim-off` (W-47 B): one new
+  vendor rc sets `debug.sf.nobootanimation`, which the original bootanimation honours (it exits at once).
+- Adaptation layers whose path would exceed the Windows limit use short adaptation codes in the file name.
+- `k706` machine property `el3=off`: no secure world, PSCI from QEMU or the hypervisor on the SMC conduit, CPU 0
+  entered at EL1, secondaries off until CPU_ON, GIC without security extensions, CNTFRQ only under TCG; required for
+  HVF and KVM, verified with TCG on the original kernel. `stock.py --accel tcg|hvf|kvm`, `--no-el3`, `--stop-marker`;
+  portable QEMU and qemu-img paths; `--keep-awake` on macOS through `caffeinate`.
+- Portability: `Scripts/k706_bundle.py` (start state, export with relative backing chain and `qemu-img compare`,
+  verify), portable state descriptions in `Emulation/emmc.py`, the archive subset (GPT sectors, QF05 archive) in
+  `Scripts/verify.py` and `MCU/qf05.py`, cached guest programs without LLVM; `Emulation/QEMU/build-unix.sh`;
+  `Emulation/bench.py`; `Scripts/abi_inventory.py`; `Documentation/MACOS_ARM64.md`.
+- KNOWN_ISSUES 64 (Apple Silicon has no AArch32: the 32-bit services of the original firmware cannot run under HVF);
+  61, 63 and 55 updated. Eighth A10_EMU boot in progress (E-A10-BOOT8).
+
 ## 0.3.13 · 2026-12-19 UTC · checkpoint 3n-c (seventh A10_EMU boot, PermissionController timeout)
 
 - Seventh A10_EMU warm boot (all five adaptations, Watchdog multiplier 20, E-A10-BOOT7): no Watchdog report at all;

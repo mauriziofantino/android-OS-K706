@@ -25,6 +25,8 @@ sys.path.insert(0, str(BASE / 'Scripts'))
 from verify import RAW, LOCAL, layout, require  # noqa: E402
 
 QEMU_IMG = LOCAL / 'qemu' / 'qemu-img.exe'
+if os.name != 'nt':                 # macOS/Linux: the qemu-img of the portable k706 build, or K706_QEMU_IMG
+    QEMU_IMG = Path(os.environ.get('K706_QEMU_IMG', LOCAL / 'k706-qemu' / 'bin' / 'qemu-img'))
 STORE = LOCAL / 'k706-qemu' / 'emmc'
 BASE_IMAGE = STORE / 'stock-base.qcow2'
 STATES = LOCAL / 'k706-qemu' / 'states'
@@ -155,11 +157,27 @@ def backing_chain(image):
     return [(entry['filename'], entry.get('format')) for entry in entries[1:]]
 
 
-def describe_layers(chain):
-    """Identity of the layers below a state: full SHA-256 except the large verified base (size and mtime)."""
+def local_relative(path):
+    """POSIX path of an image below Local/ (host independent), or None when it lies elsewhere."""
+    try:
+        return Path(path).resolve().relative_to(LOCAL.resolve()).as_posix()
+    except ValueError:
+        return None
+
+
+def describe_layers(chain, portable=False):
+    """Identity of the layers below a state: full SHA-256 except the large verified base (size and mtime).
+
+    portable=True (states exported by Scripts/k706_bundle.py for another host): every layer, the base included,
+    by its path below Local/, size and SHA-256, so the identity does not depend on the host's absolute paths or
+    file times."""
     layers = []
     for path, image_format in chain:
         path = Path(path)
+        if portable:
+            layers.append({'relpath': local_relative(path), 'format': image_format, 'bytes': path.stat().st_size,
+                           'sha256': file_sha256(path)})
+            continue
         entry = {'path': str(path), 'format': image_format, 'bytes': path.stat().st_size}
         if path.resolve() == BASE_IMAGE.resolve():
             entry['mtime_ns'] = path.stat().st_mtime_ns            # built and verified by build()
@@ -231,9 +249,11 @@ def load_state(name):
     require(image.is_file() and meta.is_file(), f'state {name} not found in {STATES}')
     description = json.loads(meta.read_text(encoding='utf-8'))
     require(file_sha256(image) == description['sha256'], f'state {name} changed since it was saved')
-    current = describe_layers(backing_chain(image))
+    portable = all('relpath' in layer for layer in description['layers'])
+    current = describe_layers(backing_chain(image), portable=portable)
     require(current == description['layers'], f'a layer below state {name} changed since it was saved')
-    return image, description
+    # the verified image on this host (a portable description records it relative to Local/)
+    return image, dict(description, image=str(image))
 
 
 def state_overlay(target, name):

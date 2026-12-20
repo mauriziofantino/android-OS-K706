@@ -839,6 +839,72 @@ class StockToolTests(unittest.TestCase):
                                          struct.unpack_from('<I', file_inode, 4)[0]))
         self.assertEqual(b'logcatd', fixture_blocks[struct.unpack_from('<I', file_inode, 0x28)[0]][:7])
 
+    def test_accelerated_k706_argv(self):
+        """HVF/KVM path (Documentation/MACOS_ARM64.md): no EL3 firmware, host CPU, machine el3=off with the kernel
+        entry and DTB address; TCG can take the same path with --no-el3; -icount stays TCG only."""
+        from Emulation import stock
+        run = stock.StockRun('k706', mcu='none', accel='hvf')
+        run.overlay, run.relay, run.console_tap = 'run.qcow2', None, None
+        argv = [str(item) for item in run.argv()]
+        self.assertEqual((False, 'host'), (run.el3, run.cpu))
+        self.assertIn('k706,el3=off,kernel-entry=0x80080000,dtb-addr=0x83000000', argv)
+        self.assertEqual('hvf', argv[argv.index('-accel') + 1])
+        self.assertNotIn('-bios', argv)
+        tcg = stock.StockRun('k706', mcu='none', el3=False, mttcg=True)
+        tcg.overlay, tcg.relay, tcg.console_tap = 'run.qcow2', None, None
+        argv = [str(item) for item in tcg.argv()]
+        self.assertEqual(('tcg,thread=multi', 'cortex-a55'), (argv[argv.index('-accel') + 1], tcg.cpu))
+        self.assertNotIn('-bios', argv)
+        classic = stock.StockRun('k706', mcu='none')
+        classic.overlay, classic.relay, classic.console_tap = 'run.qcow2', None, None
+        argv = [str(item) for item in classic.argv()]
+        self.assertIn('-bios', argv)
+        self.assertIn('k706', argv)
+        with self.assertRaisesRegex(ValueError, 'icount needs TCG'):
+            stock.StockRun('k706', mcu='none', accel='kvm', icount=True)
+        with self.assertRaisesRegex(ValueError, 'el3=off needs'):
+            stock.StockRun('vsm', el3=False)
+        with self.assertRaisesRegex(ValueError, 'choose one'):
+            stock.StockRun('k706', mcu='none', stop_marker='X', save_state='s', demo_snapshot='d-unused-name')
+
+    def test_k706_el3_off_contract(self):
+        """k706.c: el3=off drops the secure world, uses QEMU PSCI on the SMC conduit, powers secondaries off,
+        sets CNTFRQ only under TCG and builds the GIC without security extensions; el3=on stays the default."""
+        machine = (DEV / 'Emulation/QEMU/src/hw/arm/k706.c').read_text(encoding='utf-8')
+        self.assertIn('kms->el3 = true;', machine)
+        self.assertIn('"psci-conduit",\n                                    QEMU_PSCI_CONDUIT_SMC', machine)
+        self.assertIn('"start-powered-off", n > 0', machine)
+        self.assertRegex(machine, r'if \(tcg_enabled\(\)\) \{\s*object_property_set_int\(cpuobj, "cntfrq"')
+        self.assertIn('"has-security-extensions", kms->el3', machine)
+        self.assertIn('if (kms->el3) {\n        k706_create_secure_devices', machine)
+        self.assertIn('hardware acceleration has no EL3; use el3=off', machine)
+        self.assertIn('cpu->env.xregs[0] = kms->dtb_addr;', machine)
+        self.assertIn('ARM_CPU_TYPE_NAME("host")', machine)
+        script = (DEV / 'Emulation/QEMU/build-unix.sh').read_text(encoding='utf-8')
+        self.assertIn('2ec793f6eb71425797906837e05f7539df2ba580810d5bcfcbb06f2dc9b07458', script)
+        self.assertIn('--enable-hvf', script)
+        self.assertIn('--enable-kvm', script)
+        self.assertNotIn('\r', script)
+
+    def test_bench_and_inventory_helpers(self):
+        """Emulation/bench.py ends on a marker its own echo cannot match; Scripts/abi_inventory.py parsers."""
+        from Emulation import bench
+        script = '\n'.join(bench.COMMANDS)
+        self.assertNotIn(bench.DONE_MARKER, script)
+        self.assertTrue(bench.COMMANDS[-1].endswith('echo K706-BENCH-DONE-$((40+2))'))
+        self.assertLess(script.index('e4() {'), script.index('tm emmc-read-4k e4'))
+        sys.path.insert(0, str(DEV / 'Scripts'))
+        import abi_inventory
+        self.assertEqual('elf32-arm', abi_inventory.elf_class(b'\x7fELF\x01' + b'\0' * 13 + struct.pack('<H', 40)))
+        self.assertEqual('elf64-aarch64',
+                         abi_inventory.elf_class(b'\x7fELF\x02' + b'\0' * 13 + struct.pack('<H', 183)))
+        rc = ('service zygote_secondary /system/bin/app_process32 -Xzygote\n    class main\n'
+              'on boot\n    start x\nservice bootanim /system/bin/bootanimation\n    class core animation\n'
+              '    disabled\n')
+        self.assertEqual([('zygote_secondary', '/system/bin/app_process32', ['main'], False),
+                          ('bootanim', '/system/bin/bootanimation', ['core', 'animation'], True)],
+                         [(s['name'], s['exec'], s['classes'], s['disabled']) for s in abi_inventory.services_of(rc)])
+
     def test_k706_qemu_models_contract(self):
         qemu = DEV / 'Emulation/QEMU'
         uart = (qemu / 'src/hw/char/sprd_uart.c').read_text(encoding='utf-8')
@@ -2041,13 +2107,14 @@ class AdaptationToolTests(unittest.TestCase):
 
     def test_adaptation_selection_and_configuration(self):
         from Emulation import adaptations, emmc
-        self.assertEqual(('gralloc-linear', 'quiet-services', 'watchdog-scale', 'init-sockbuf', 'touch-bridge'),
-                         adaptations.parse('all'))
+        self.assertEqual(('gralloc-linear', 'quiet-services', 'watchdog-scale', 'init-sockbuf', 'touch-bridge',
+                          'permctrl-timeout', 'bootanim-off'), adaptations.parse('all'))
         self.assertEqual(('gralloc-linear', 'quiet-services'), adaptations.parse('quiet-services, gralloc-linear'))
         self.assertEqual((), adaptations.parse(''))
         with self.assertRaisesRegex(RuntimeError, 'unknown adaptation'):
             adaptations.parse('gralloc-linear,afbc-off')
-        self.assertEqual({'W-37', 'W-39', 'W-43', 'W-46'}, {item['task'] for item in adaptations.ADAPTATIONS.values()})
+        self.assertEqual({'W-37', 'W-39', 'W-43', 'W-46', 'W-47'},
+                         {item['task'] for item in adaptations.ADAPTATIONS.values()})
         self.assertEqual(6, len(adaptations.QUIET_SERVICES))
         self.assertEqual('A10_EMU', adaptations.CONFIGURATION)
         self.assertEqual({}, adaptations.settings_for(('gralloc-linear', 'quiet-services'), {'watchdog_multiplier': 7}))
@@ -2279,6 +2346,30 @@ class AdaptationToolTests(unittest.TestCase):
             fs.rewrite_file('/k706/sparse.so', bytes([1]) * (3 * 4096))              # data in the hole
         with self.assertRaisesRegex(ext4edit.Ext4Error, 'does not fit'):
             fs.rewrite_file('/k706/sparse.so', content + bytes(4096))                 # beyond the last block
+
+    def test_w47_adaptations_contract(self):
+        """W-47 A and B: the PermissionController timeout scales like the Watchdog (one MOVZ), bootanim-off is one
+        vendor rc; long layer names fall back to short codes below the Windows path limit."""
+        from Emulation import adaptations
+        self.assertEqual((1, 10, 655360), adaptations.scaled_timeout(30000, 20, 'permctrl'))
+        self.assertEqual((0, 30000, 30000), adaptations.scaled_timeout(30000, 1, 'permctrl'))
+        self.assertEqual(adaptations.watchdog_timeout(5), adaptations.scaled_timeout(60000, 5, 'watchdog'))
+        self.assertEqual(0xD2A00140, adaptations.movz_with(adaptations.PERMCTRL_AOT_WORDS[0], 1, 10))
+        self.assertEqual(set(adaptations.ADAPTATIONS), set(adaptations.SHORT_NAMES))
+        self.assertEqual(set(adaptations.ADAPTATIONS), set(adaptations.APPLY))
+        self.assertEqual(('watchdog-scale', 'permctrl-timeout'), adaptations.SYSTEM_ADAPTATIONS)
+        self.assertEqual({'watchdog_multiplier': 5.0, 'permctrl_multiplier': 20.0},
+                         adaptations.settings_for(adaptations.parse('all')))
+        self.assertEqual({}, adaptations.settings_for(('gralloc-linear',)))          # older layers keep their id
+        rc = adaptations.BOOTANIM_RC
+        self.assertIn('on early-init\n    setprop debug.sf.nobootanimation 1\n', rc)
+        self.assertEqual(['/vendor/etc/init/k706-a10emu-bootanim.rc'], adaptations.ADAPTATIONS['bootanim-off']['files'])
+        everything = adaptations.parse('all')
+        layer, stamp = adaptations.layer_paths(everything, 'k706-state-first-boot-scan.qcow2', 'a2d954a5' * 8)
+        self.assertLessEqual(len(str(layer)), adaptations.MAX_LAYER_PATH)
+        self.assertEqual('a10emu-gl+qs+wd+sb+tb+pc+ba-a2d954a5-on-k706-state-first-boot-scan.qcow2', layer.name)
+        short, _ = adaptations.layer_paths(('gralloc-linear',), 'x.qcow2', 'c2a0944c' * 8)
+        self.assertEqual('a10emu-gralloc-linear-c2a0944c-on-x.qcow2', short.name)    # short paths keep full names
 
 
 @unittest.skipUnless((LOCAL / 'Firmware.zip').is_file() and (LOCAL / 'gfx' / 'downloads').is_dir(),
@@ -2529,6 +2620,53 @@ class AdaptationLabTests(unittest.TestCase):
         self.assertEqual(8, item['code_size'])
         self.assertEqual((0xD28EA600, 0xD65F03C0), struct.unpack_from('<II', boot_oat, item['code_offset']))
 
+
+
+    def test_permctrl_timeout_patches_one_aot_site(self):
+        """W-47 A: only the MOVZ of PermissionControllerManager$RemoteService.getRemoteRequestMillis() in the
+        original arm64 boot-framework.oat changes (30000 -> 655360 ms at 20); the dex bytecode is checked too."""
+        from Emulation import adaptations
+        runs, record, _, before, after = adaptations.plan(('permctrl-timeout',), {'permctrl_multiplier': 20})
+        self.assertEqual(['/system/framework/arm64/boot-framework.oat'], record['changed_paths'])
+        self.assertEqual(before, after)
+        item = record['changes']['permctrl-timeout'][0]
+        self.assertEqual('37d2b03494a675eaa0e9698c2d6fbd485741655f07538f14af73ce26e7c94faa', item['sha256_before'])
+        self.assertEqual([30000, 655360], item['timeout_ms'])
+        self.assertEqual('160030751000', item['jar']['dex_code'])
+        site = item['sites'][0]
+        self.assertEqual((32156512, '0xd28ea600', '0xd2a00140'),
+                         (site['file_offset'], site['word_before'], site['word_after']))
+        self.assertLessEqual(item['bytes_changed'], 4)
+        self.assertEqual(1, len(record['system']['blocks_written']))
+
+    def test_bootanim_off_is_one_new_vendor_file(self):
+        """W-47 B: one new vendor rc (0644 root:root, vendor_configs_file) and nothing else."""
+        from Emulation import adaptations
+        runs, record, _, before, after = adaptations.plan(('bootanim-off',))
+        self.assertEqual(['/vendor/etc/init/k706-a10emu-bootanim.rc'], record['created_paths'])
+        self.assertEqual(['/vendor/etc/init/k706-a10emu-bootanim.rc'], record['changed_paths'])
+        item = record['changes']['bootanim-off'][0]
+        self.assertEqual(('0o100644', 0, 0, 'u:object_r:vendor_configs_file:s0'),
+                         (item['mode'], item['uid'], item['gid'], item['selinux']))
+        self.assertEqual(adaptations.BOOTANIM_RC, item['content'])
+
+    def test_original_bootanimation_honours_the_property(self):
+        """W-47 B premise: the original /system/bin/bootanimation reads debug.sf.nobootanimation (AOSP: exit at
+        once when set) and bootanim is a disabled oneshot service started by SurfaceFlinger."""
+        from Emulation.graphics import ext4edit, swiftshader
+        start, length = swiftshader.stored_member(LOCAL / 'Firmware.zip', 'raw/system.img')
+        system = ext4edit.Ext4(ext4edit.FileBlocks([(LOCAL / 'Firmware.zip', start, length)]))
+        try:
+            binary = system.read(system.inode(system.lookup('/system/bin/bootanimation')))
+            rc = system.read(system.inode(system.lookup('/system/etc/init/bootanim.rc'))).decode()
+            zygote32 = system.read(system.inode(system.lookup('/system/bin/app_process32')))[:20]
+        finally:
+            system.source.close()
+        self.assertEqual('cd099c40b5feb6f6b939f22f1ffcd731497979a2c01eb4b00c8dd30ca492a499',
+                         hashlib.sha256(binary).hexdigest())
+        self.assertIn(b'debug.sf.nobootanimation', binary)
+        self.assertIn('    disabled\n    oneshot\n', rc)
+        self.assertEqual((1, 40), (zygote32[4], struct.unpack_from('<H', zygote32, 18)[0]))   # AArch32 (HVF: no)
 
 @unittest.skipUnless((LOCAL / 'S3.zip').is_file(), 'private lab receipts')
 class A10EmuReceiptTests(unittest.TestCase):
@@ -2805,6 +2943,22 @@ class A10EmuReceiptTests(unittest.TestCase):
         self.assertIn("init: qf.Received sys.powerctl='reboot,shell' from pid: 4951 (reboot)", console)
         self.assertTrue(run['userspace_reboot'])
         self.assertIsNone(run['mcu_link']['error'])
+
+    def test_el1_smoke_receipt(self):
+        """k706 el3=off under TCG (the HVF/KVM boot path): the original kernel finds PSCI in QEMU, starts the
+        second CPU with it and reaches Android second-stage init; no EL3 firmware ran."""
+        token = 'stock/k706-1797795692567307200/'
+        if token + 'result.json' not in self.names:
+            self.skipTest('no receipt of the el3=off smoke run')
+        run = json.loads(self.archive.read(token + 'result.json'))
+        self.assertIn('k706,el3=off,kernel-entry=0x80080000,dtb-addr=0x83000000', run['argv'])
+        self.assertNotIn('-bios', run['argv'])
+        self.assertEqual('android-second-stage', run['stage'])
+        self.assertEqual(0, run['smc_calls'])
+        console = self.read(run, 'console.log')
+        self.assertIn('psci: PSCIv1.1 detected in firmware.', console)
+        self.assertIn('SMP: Total of 2 processors activated.', console)
+        self.assertIn('init second stage started!', console)
 
     def test_seventh_run_permission_controller_timeout(self):
         """E-A10-BOOT7 (W-43 at 20x): no Watchdog report at all; system_server crashed twice on the 30 s

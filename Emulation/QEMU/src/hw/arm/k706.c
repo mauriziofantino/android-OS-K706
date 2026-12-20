@@ -36,6 +36,14 @@
  * enters the kernel. No board DT is generated: the caller supplies a DTB
  * derived from the original runtime tree.
  *
+ * el3=off (needed for HVF and KVM, which run no EL3; also usable with TCG):
+ * no secure ROM/RAM/UART/GPIO and no EL3 firmware; QEMU (or the hypervisor)
+ * answers PSCI on the SMC conduit of the original DT and returns -1 to other
+ * SMCCC calls, as the authored monitor does; CPU 0 enters the kernel at EL1
+ * (kernel-entry, x0 = dtb-addr) and the others stay off until PSCI CPU_ON;
+ * the GIC has no security extensions; CNTFRQ is set to 26 MHz only under TCG
+ * (a hardware accelerator uses the host counter).
+ *
  * Copyright (c) 2026 K706 NEXT Engineering
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -64,6 +72,9 @@
 #include "hw/sd/sdhci.h"
 #include "hw/timer/sprd_systimer.h"
 #include "qobject/qlist.h"
+#include "qom/object.h"
+#include "system/reset.h"
+#include "system/tcg.h"
 #include "target/arm/cpu.h"
 #include "target/arm/cpu-qom.h"
 #include "target/arm/gtimer.h"
@@ -75,7 +86,13 @@ struct K706MachineState {
     MachineState parent_obj;
     DeviceState *gic;
     bool touch_bridge;
+    bool el3;                   /* authored EL3 firmware (-bios); off for HVF/KVM */
+    uint64_t kernel_entry;      /* el3=off: PC of CPU 0 at reset */
+    uint64_t dtb_addr;          /* el3=off: x0 of CPU 0 at reset */
 };
+
+#define K706_KERNEL_ENTRY       0x80080000  /* DRAM base + text_offset */
+#define K706_DTB_ADDR           0x83000000
 
 #define K706_SECURE_ROM         0x00000000
 #define K706_SECURE_ROM_SIZE    (1 * MiB)
@@ -145,7 +162,7 @@ static void k706_create_gic(K706MachineState *kms, MemoryRegion *sysmem)
     qdev_prop_set_uint32(kms->gic, "revision", 3);
     qdev_prop_set_uint32(kms->gic, "num-cpu", smp_cpus);
     qdev_prop_set_uint32(kms->gic, "num-irq", K706_NUM_SPIS + GIC_INTERNAL);
-    qdev_prop_set_bit(kms->gic, "has-security-extensions", true);
+    qdev_prop_set_bit(kms->gic, "has-security-extensions", kms->el3);
     redist_region_count = qlist_new();
     qlist_append_int(redist_region_count, smp_cpus);
     qdev_prop_set_array(kms->gic, "redist-region-count", redist_region_count);
@@ -348,6 +365,25 @@ static void k706_create_secure_devices(MemoryRegion *secure_sysmem,
     qdev_connect_gpio_out(gpio, 1, qdev_get_gpio_in_named(pwr, "reset", 0));
 }
 
+/*
+ * el3=off: CPU 0 enters the kernel as the arm64 boot protocol requires (EL1,
+ * MMU off, x0 = DTB, x1-x3 = 0), the same state the authored EL3 firmware
+ * leaves; the other CPUs stay powered off until PSCI CPU_ON.
+ */
+static void k706_el1_reset(void *opaque)
+{
+    K706MachineState *kms = opaque;
+    CPUState *cs = qemu_get_cpu(0);
+    ARMCPU *cpu = ARM_CPU(cs);
+
+    cpu_reset(cs);
+    cpu->env.xregs[0] = kms->dtb_addr;
+    cpu->env.xregs[1] = 0;
+    cpu->env.xregs[2] = 0;
+    cpu->env.xregs[3] = 0;
+    cpu_set_pc(cs, kms->kernel_entry);
+}
+
 static void k706_init(MachineState *machine)
 {
     K706MachineState *kms = K706_MACHINE(machine);
@@ -358,6 +394,15 @@ static void k706_init(MachineState *machine)
     if (machine->ram_size > K706_DRAM_MAX) {
         error_report("k706: at most 0x%llx bytes of DRAM (original memory node)",
                      (unsigned long long)K706_DRAM_MAX);
+        exit(1);
+    }
+
+    if (!kms->el3 && machine->firmware) {
+        error_report("k706: el3=off runs no EL3 firmware; remove -bios");
+        exit(1);
+    }
+    if (kms->el3 && !tcg_enabled()) {
+        error_report("k706: hardware acceleration has no EL3; use el3=off");
         exit(1);
     }
 
@@ -372,21 +417,35 @@ static void k706_init(MachineState *machine)
         object_property_set_int(cpuobj, "mp-affinity", (uint64_t)n << 8,
                                 &error_abort);
         if (object_property_find(cpuobj, "has_el3")) {
-            object_property_set_bool(cpuobj, "has_el3", true, &error_fatal);
+            object_property_set_bool(cpuobj, "has_el3", kms->el3, &error_fatal);
         }
         if (object_property_find(cpuobj, "has_el2")) {
             object_property_set_bool(cpuobj, "has_el2", false, &error_fatal);
         }
-        object_property_set_int(cpuobj, "cntfrq", K706_CNTFRQ_HZ, &error_abort);
+        if (tcg_enabled()) {
+            object_property_set_int(cpuobj, "cntfrq", K706_CNTFRQ_HZ,
+                                    &error_abort);
+        }
         object_property_set_link(cpuobj, "memory", OBJECT(sysmem), &error_abort);
-        object_property_set_link(cpuobj, "secure-memory", OBJECT(secure_sysmem),
-                                 &error_abort);
+        if (kms->el3) {
+            object_property_set_link(cpuobj, "secure-memory",
+                                     OBJECT(secure_sysmem), &error_abort);
+        } else {
+            object_property_set_int(cpuobj, "psci-conduit",
+                                    QEMU_PSCI_CONDUIT_SMC, &error_abort);
+            object_property_set_bool(cpuobj, "start-powered-off", n > 0,
+                                     &error_abort);
+        }
         qdev_realize(DEVICE(cpuobj), NULL, &error_fatal);
         object_unref(cpuobj);
     }
 
     memory_region_add_subregion(sysmem, K706_DRAM, machine->ram);
-    k706_create_secure_devices(secure_sysmem, machine->firmware);
+    if (kms->el3) {
+        k706_create_secure_devices(secure_sysmem, machine->firmware);
+    } else {
+        qemu_register_reset(k706_el1_reset, kms);
+    }
     k706_create_gic(kms, sysmem);
     k706_create_systimer(K706_AON_SYSFRT, 32768, true);
     k706_create_systimer(K706_AON_SYST, 1000, false);
@@ -413,6 +472,33 @@ static void k706_set_touch_bridge(Object *obj, bool value, Error **errp)
     K706_MACHINE(obj)->touch_bridge = value;
 }
 
+static bool k706_get_el3(Object *obj, Error **errp)
+{
+    return K706_MACHINE(obj)->el3;
+}
+
+static void k706_set_el3(Object *obj, bool value, Error **errp)
+{
+    K706_MACHINE(obj)->el3 = value;
+}
+
+static void k706_instance_init(Object *obj)
+{
+    K706MachineState *kms = K706_MACHINE(obj);
+
+    kms->el3 = true;
+    kms->kernel_entry = K706_KERNEL_ENTRY;
+    kms->dtb_addr = K706_DTB_ADDR;
+    object_property_add_uint64_ptr(obj, "kernel-entry", &kms->kernel_entry,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_set_description(obj, "kernel-entry",
+        "el3=off: address CPU 0 starts at (default 0x80080000)");
+    object_property_add_uint64_ptr(obj, "dtb-addr", &kms->dtb_addr,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_set_description(obj, "dtb-addr",
+        "el3=off: DTB address passed in x0 (default 0x83000000)");
+}
+
 static void k706_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -420,6 +506,7 @@ static void k706_class_init(ObjectClass *oc, const void *data)
         ARM_CPU_TYPE_NAME("cortex-a55"),
         ARM_CPU_TYPE_NAME("cortex-a76"),
         ARM_CPU_TYPE_NAME("max"),
+        ARM_CPU_TYPE_NAME("host"),
         NULL,
     };
 
@@ -441,12 +528,18 @@ static void k706_class_init(ObjectClass *oc, const void *data)
         "Testbench input UART at 0x70f00000 (GIC SPI 9) whose input bridge "
         "carries the QEMU window's mouse and keyboard (K706 NEXT demo; not on "
         "the original SoC)");
+    object_class_property_add_bool(oc, "el3", k706_get_el3, k706_set_el3);
+    object_class_property_set_description(oc, "el3",
+        "on (default): authored EL3 firmware from -bios provides PSCI; off: no "
+        "EL3, PSCI from QEMU/the hypervisor on the SMC conduit, kernel entered "
+        "at EL1 (required by HVF and KVM)");
 }
 
 static const TypeInfo k706_machine_info = {
     .name = TYPE_K706_MACHINE,
     .parent = TYPE_MACHINE,
     .instance_size = sizeof(K706MachineState),
+    .instance_init = k706_instance_init,
     .class_init = k706_class_init,
     .interfaces = aarch64_machine_interfaces,
 };

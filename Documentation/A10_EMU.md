@@ -1,6 +1,6 @@
 # A10_EMU — emulation adaptations of the original Android 10 (not STOCK)
 
-**Status:** IMPLEMENTED (layer built and verified 18 Dec 2026, `oneshot` added 19 Dec); five runs: presentation verified; S8 not reached: the Android Watchdog kills system_server in its CPU-bound last start-up phase under TCG (KNOWN_ISSUES 57) and restart waves trip the original init's latent deadlock (KNOWN_ISSUES 53); see [Results](#results).
+**Status:** IMPLEMENTED (layer built and verified 18 Dec 2026, `oneshot` added 19 Dec, W-43/W-39 C/W-46 on 19 Dec, W-47 A and B on 20 Dec); seven runs: presentation verified; S8 not reached so far: fixed time limits of Android 10 against TCG speed (Watchdog, PermissionController request, vendor rescue: KNOWN_ISSUES 57, 61, 63); eighth run in progress; see [Results](#results).
 
 A10_EMU runs the original Android 10 + Linux 4.14.133 binaries of configuration STOCK on the custom `k706`
 QEMU machine, with the labelled graphics profile STOCK_SWIFTSHADER (W-33) and, in one more disposable qcow2
@@ -37,6 +37,8 @@ they also touch the system partition (`watchdog-scale`, two instructions), the b
 ramdisk archive and one boot argument) and the machine (`touch-bridge`: a testbench UART and its device-tree node).
 With all five, 12 paths differ from STOCK_SWIFTSHADER (4 of them new vendor files and 2 their directories) and 27
 blocks of 4 KiB are written (content `6bb4adb2…f894`). Each one can still be selected alone.
+
+Since 20 Dec 2026 (authorisation of W-47 options A and B) two more exist: `permctrl-timeout` (one instruction of the arm64 boot image) and `bootanim-off` (one new vendor rc). With all seven the layer content is `a2d954a5…302b` (file `3cb96fa5…fc40`; Watchdog 1,245,184 ms and PermissionController 655,360 ms at multiplier 20). Layer file names longer than the Windows path limit use short codes (`gl+qs+wd+sb+tb+pc+ba`); the stamp lists the full names.
 
 ### gralloc-linear (W-37 option A)
 
@@ -207,6 +209,45 @@ into the panel (`persist.sys.qf.sf.hwrotation=90`), so touch coordinates are log
 
 **Effect on fidelity.** Android sees a testbench touchscreen and key device instead of the original controller and
 driver; the bench's UART2 (`ttyS2`, the Bluetooth module of `gocsdk`) is deliberately not used.
+
+### permctrl-timeout (W-47 option A, authorised 20 Dec 2026)
+
+| File | Bytes | SHA-256 before (original) | Method | File offset | Before | After (multiplier 20) |
+|---|---|---|---|---|---|---|
+| `/system/framework/arm64/boot-framework.oat` (boot image, AOT code of `framework.jar`) | 45,657,408 | `37d2b034…4faa` | `android.permission.PermissionControllerManager$RemoteService.getRemoteRequestMillis()` | 32,156,512 | `d28ea600` `movz x0, #0x7530` (30000) | `d2a00140` `movz x0, #0xa, lsl #16` (655360) |
+
+**Original behaviour.** At start-up `PermissionPolicyService` asks the PermissionController app to grant or upgrade
+the default runtime permissions through `PermissionControllerManager`; every request of its `RemoteService` has the
+timeout `getRemoteRequestMillis()`, 30 s (dex `const-wide/16 v0, #0x7530; return-wide v0`, eight bytes of AOT
+code `movz x0, #0x7530; ret`). When the request times out, Android 10 throws `IllegalStateException: Error
+granting/upgrading runtime permissions` on purpose and system_server dies (KNOWN_ISSUES 63).
+
+**Change.** The single MOVZ loads 30 s x multiplier rounded up to one MOVZ (`--permctrl-multiplier`, default 20:
+655,360 ms). The patch is refused unless `framework.jar` and the boot image are the originals (SHA-256), the dex
+bytecode and the eight AOT bytes are exactly the expected ones and the class holds no other MOVZ #30000; the
+read-back after the layer is built shows the new word. The timeout and the crash on timeout stay; the
+interpreter path (dex bytecode) and the 32-bit boot image keep 30 s: system_server is a 64-bit process.
+
+**Effect on fidelity.** A PermissionController request may take up to 11 minutes on the bench where the device
+would crash system_server after 30 s.
+
+### bootanim-off (W-47 option B, authorised 20 Dec 2026)
+
+| Part | Content |
+|---|---|
+| `/vendor/etc/init/k706-a10emu-bootanim.rc` (new, 0644 root:root, `vendor_configs_file`) | `on early-init`: `setprop debug.sf.nobootanimation 1` |
+
+**Original behaviour.** `bootanim` is a `disabled`, `oneshot` service (`/system/etc/init/bootanim.rc`) that
+SurfaceFlinger starts; the original `/system/bin/bootanimation` (`cd099c40…a499`) reads `debug.sf.nobootanimation`
+(and `ro.boot.quiescent`) and, as in AOSP, exits at once when it is set. On the bench SurfaceFlinger and
+bootanimation render the animation with SwiftShader and take 43 % of the four vCPUs (E-A10-BOOT6); the vendor
+`system_rescue` counts the time the animation runs (KNOWN_ISSUES 61).
+
+**Change.** One property set on early-init by a new vendor rc; no binary changes. In the eighth run bootanim
+started at 570 s and exited with status 0 at 633 s.
+
+**Effect on fidelity.** No boot animation (black scan-out until the launcher). `init.svc.bootanim` is `stopped`,
+so the boot-animation branch of `system_rescue` never counts; its "no system_server for two minutes" branch stays.
 
 ## Layer construction and verification
 

@@ -12,6 +12,10 @@ ROOT = DEV.parent
 RAW = ROOT / 'ROCO_K706_Backup_V3'
 TEST = ROOT / 'ROCO_Test'
 LOCAL = DEV / 'Local'
+if not RAW.is_dir() and (LOCAL / 'raw-subset' / 'GPT').is_dir():
+    # A portable bundle (Scripts/k706_bundle.py) on another host: only the two GPT sector images of the archive,
+    # which the eMMC layout needs; the archive itself never leaves the lab PC.
+    RAW = LOCAL / 'raw-subset'
 OTAS = DEV / 'Android' / 'Firmware_History'
 
 

@@ -22,6 +22,8 @@ FLASH = 0x08003800
 SRAM = 0x20000000
 EXPECTED = 'bd013e4465d1188c2e8a13ed9ad14e850f0b5be88f5976c9ce58a3eefaaf14b0'
 SOURCE = DEV.parent / 'ROCO_K706_Backup_V3' / 'Original_Firmware' / 'MCU'
+if not SOURCE.is_dir() and (LOCAL / 'raw-subset' / 'Original_Firmware' / 'MCU').is_dir():
+    SOURCE = LOCAL / 'raw-subset' / 'Original_Firmware' / 'MCU'    # portable bundle (Scripts/k706_bundle.py)
 
 
 def firmware():

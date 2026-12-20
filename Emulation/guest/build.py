@@ -71,8 +71,17 @@ def build(name, force=False):
         raise BuildError(f'unknown program {name}; choose from {sorted(PROGRAMS)}')
     source = HERE / PROGRAMS[name]
     source_digest = sha256(source.read_bytes())
-    clang, lld, version = find_llvm()
     output, stamp_path = OUTPUT / name, OUTPUT / f'{name}.json'
+    try:
+        clang, lld, version = find_llvm()
+    except BuildError:
+        # A host without clang + ld.lld (a macOS bundle, for instance) reuses the program built elsewhere when it
+        # was built from this very source and is unchanged: the adaptations then carry the same bytes.
+        if output.is_file() and stamp_path.is_file() and not force:
+            stamp = json.loads(stamp_path.read_text(encoding='utf-8'))
+            if stamp.get('source_sha256') == source_digest and stamp.get('sha256') == sha256(output.read_bytes()):
+                return stamp
+        raise
     identity = {'program': name, 'source': f'Emulation/guest/{PROGRAMS[name]}', 'source_sha256': source_digest,
                 'compiler': version, 'compile_flags': COMPILE_FLAGS[:-1], 'link_flags': LINK_FLAGS}
     if output.is_file() and stamp_path.is_file() and not force:

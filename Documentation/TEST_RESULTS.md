@@ -1,5 +1,18 @@
 # Execution receipts · K706 NEXT
 
+## Session 3o · 2026-12-20 UTC (W-47 A and B, accelerated-host preparation, A10_EMU run 8, not STOCK)
+
+Base `cb183d0`. QEMU `bin-next` `31592dd4…` (runs), `bin-el1` `2edb9897…` (el3=off).
+
+|Test|Result|Scope and exclusions|
+|---|---|---|
+|T-A10EMU-W47|PASS (static and in the guest)|One MOVZ of the boot image and one vendor rc (lab tests); in run 8 the guest reads `d2a00140`, `debug.sf.nobootanimation=1`, bootanim exits at once, rescue counter 0 (E-A10-LAYER-W47, E-A10-BOOT8)|
+|T-K706-EL3OFF|PASS (TCG)|Original kernel with QEMU PSCI, CPU_ON and GIC system registers, second-stage init (E-K706-EL3OFF); HVF and KVM not tested|
+|T-BUNDLE|PASS (Windows)|Identical images, manifest verified, A10_EMU boot from a separate copy of the project (E-BUNDLE-PORTABLE, E-BUNDLE-BOOT)|
+|T-BENCH|NOT TESTED|`Emulation/bench.py` implemented; no measurement yet|
+|T-A10EMU-BOOT run 8|IN PROGRESS|First instance: past the PermissionController phase, apps started, killed by the class_restart of a hwservicemanager SIGPIPE; second instance: UI phase, Watchdog after 1,245 s under SwiftShader load (E-A10-BOOT8)|
+|Regression|PASS|Lab 157 run: 155 passed, 1 skipped (post-mortem reader while run 8 writes its overlay), 1 failed on an outdated expectation (five adaptations in `all`), corrected and re-run alone (pass); public suite in the commit procedure|
+
 ## Session 3n · 2026-12-19 UTC (W-45, W-43, W-39 C, demo infrastructure and A10_EMU run 6, not STOCK)
 
 Base `b847a20`. QEMU binaries: `fec3b87a…` (`bin`, patches 0000–0005, SDL) and `31592dd4…` (`bin-next`, + patch 0006 and the demo devices).

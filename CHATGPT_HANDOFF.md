@@ -2,6 +2,21 @@
 
 [Guida pubblica](README.md) · [Roadmap](ROADMAP.md) · [Logbook](LOGBOOK.md) · [Stato](PROJECT_STATUS.md) · [Esiti](Documentation/TEST_RESULTS.md)
 
+## Checkpoint 3o · W-47 A e B, corsa 8, preparazione macOS/ARM64 (20 dicembre 2026)
+
+**A10_EMU non è STOCK.** Nessuna operazione sull'autoradio fisica. Decisioni dell'utente del 20 dicembre nel logbook (sessione 3o).
+
+**Fatto e verificato:** adattamenti `permctrl-timeout` (W-47 A) e `bootanim-off` (W-47 B), strato `a2d954a5` (`E-A10-LAYER-W47`); macchina `k706,el3=off` e `stock.py --accel/--no-el3/--stop-marker` (`E-K706-EL3OFF`); inventario ABI (`E-ABI-INVENTORY`, KI 64: HVF non esegue i 18 servizi a 32 bit); analisi HVF dei sorgenti (`E-HVF-SOURCE`); pacchetto portabile `Local/bundle-macos` (stato `a10emu-start-a2d954a5`, `E-BUNDLE-PORTABLE`, provato in una copia separata: `E-BUNDLE-BOOT`); `Emulation/QEMU/build-unix.sh`, `Emulation/bench.py`, guida `Documentation/MACOS_ARM64.md`.
+
+**Corsa 8 in corso** (`Local/tmp/launch_a10emu_run8.py a10emu-demo-2 bin-next 20 18000`, avviata alle 20:30 del 20 dicembre, 18.000 s, snapshot demo `a10emu-demo-2` automatico a fine avvio). Prima istanza: nessun crash dei permessi, prime app avviate; `hwservicemanager` morto per SIGPIPE a 1.980 s → `class_restart main` → nuova istanza (KI 55, `E-A10-BOOT8`). Lettura dello stato: `py -3.11 -B Local/tmp/peek_run8.py` (copia dell'overlay, lettore tollerante), registro console `Local/k706-qemu/runs/a10emu-demo-2.console.log`.
+
+**Prossimi passi per "continua":**
+1. Esito della corsa 8 (ricevuta in `Local/S3.zip`). Se lo snapshot `a10emu-demo-2` esiste: sessione headless (`Emulation/demo.py start a10emu-demo-2 --headless`, `screenshot`, `tap`, `console "dumpsys input"`), finestra SDL, tempo di avvio, sezione «Verifiche» di `Documentation/DEMO.md`; S9–S11 con evidenze.
+2. Se `hwservicemanager` muore ancora prima del launcher: analisi del SIGPIPE (richieste `ctl.interface_start` del keymaster disattivato) e proposta all'utente; nessuna estensione autonoma della lista dei servizi.
+3. Test W-39 C dedicati: `py -3.11 -B Local/tmp/launch_a10emu_w39c.py` (l'ondata naturale della corsa 8 è già un'evidenza positiva).
+4. Benchmark Windows TCG: `py -3.11 -B Emulation/bench.py run --state a10emu-start-a2d954a5 --qemu-stage bin-next --label win-tcg` (e `--no-el3` con lo stadio `bin-el1`).
+5. Mac del collega: consegnare il repository e `Local/bundle-macos/Local` (privato), seguire `Documentation/MACOS_ARM64.md`, raccogliere `Local/k706-qemu/bench/*.json` e `Local/S3.zip`.
+
 ## Checkpoint 3n · W-45, W-43, W-39 C e demo interattiva (19 dicembre 2026)
 
 Commit `713de77` (3n-a), `740b477` (3n-b) e il checkpoint 3n-c (settima corsa). **A10_EMU non è STOCK.** Nessuna operazione sull'autoradio fisica.

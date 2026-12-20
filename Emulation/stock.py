@@ -201,9 +201,24 @@ class StockRun:
                  bootargs=DEFAULT_ARGS, samples=(3.0, 10.0), firmware=FIRMWARE, vault=VAULT, icount=False,
                  mcu='none', userdata='ext4', mttcg=False, console_commands=(), console_trigger='console:/',
                  display='dpu', graphics='mali', screendumps=(), from_state=None, save_state=None, adapt=(),
-                 adapt_settings=None, demo_snapshot=None, demo_snapshot_at=None, run_overlay=None):
+                 adapt_settings=None, demo_snapshot=None, demo_snapshot_at=None, run_overlay=None,
+                 accel='tcg', el3=True, stop_marker=None):
         if profile not in ('vsm', 'no-monitor', 'k706'):
             raise ValueError(profile)
+        if accel not in ACCELERATORS:
+            raise ValueError(f'accelerator {accel}: choose from {ACCELERATORS}')
+        if accel != 'tcg':           # HVF and KVM run no EL3 and no instruction counting; the CPU is the host's
+            if profile != 'k706':
+                raise ValueError('hardware acceleration needs --profile k706')
+            if icount:
+                raise ValueError('-icount needs TCG')
+            el3, cpu = False, 'host'
+        if not el3 and profile != 'k706':
+            raise ValueError('el3=off needs --profile k706')
+        self.accel, self.el3 = accel, bool(el3)
+        if stop_marker is not None and demo_snapshot:
+            raise ValueError('--stop-marker and --demo-snapshot both end the run at a console marker; choose one')
+        self.stop_marker = stop_marker                  # ends the run when the console prints it (benchmarks)
         if mttcg and icount:
             raise ValueError('multi-threaded TCG cannot be combined with -icount (deterministic runs are single-thread)')
         if (from_state or save_state) and profile != 'k706':
@@ -304,7 +319,10 @@ class StockRun:
 
     def argv(self):
         timing = ['-icount', 'shift=0,align=off,sleep=off'] if self.icount else []
-        accel = 'tcg,thread=multi' if self.mttcg else 'tcg,thread=single'
+        if self.accel == 'tcg':
+            accel = 'tcg,thread=multi' if self.mttcg else 'tcg,thread=single'
+        else:
+            accel = self.accel
         common = [*timing, '-cpu', self.cpu, '-smp', str(self.smp), '-m', str(self.mem), '-accel', accel,
                   '-display', 'none', '-no-reboot', '-no-shutdown', '-nodefaults', '-nic', 'none',
                   '-monitor', 'none', '-S', '-qmp', 'stdio', '-d', 'guest_errors,unimp,invalid_mem', '-D', 'mmio.log']
@@ -316,7 +334,11 @@ class StockRun:
             # (the derived DT keeps the original DPU node without sprd,initial-stop-state).
             handoff = ['-global', 'sprd-dpu-r4p0.boot-running=on'] if self.display == 'dpu' else []
             machine = 'k706,touch-bridge=on' if self.touch_bridge else 'k706'
-            return [K706_QEMU, '-machine', machine, *common, '-bios', 'vsm.bin',
+            firmware = ['-bios', 'vsm.bin']
+            if not self.el3:
+                machine += f',el3=off,kernel-entry={K706_KERNEL:#x},dtb-addr={K706_DTB:#x}'
+                firmware = []
+            return [K706_QEMU, '-machine', machine, *common, *firmware,
                     *handoff,
                     '-device', f'loader,file=Image,addr={K706_KERNEL:#x},force-raw=on',
                     '-device', f'loader,file=rd.gz,addr={K706_INITRD:#x},force-raw=on',
@@ -376,6 +398,15 @@ class StockRun:
         if tap is None or tap.input_offset is None:
             return False
         return DEMO_MARKER.encode() in bytes(tap.data[tap.input_offset:])
+
+    def stop_ready(self):
+        tap = self.console_tap
+        if self.stop_marker is None or tap is None or tap.input_offset is None:
+            return False
+        return self.stop_marker.encode() in bytes(tap.data[tap.input_offset:])
+
+    def marker_ready(self):
+        return self.demo_ready() if self.demo_snapshot is not None else self.stop_ready()
 
     def take_demo_snapshot(self, vm, folder, started):
         """Stop the guest and keep its RAM and device state in DEMO/<name>/ram.vmstate (QEMU migration stream,
@@ -450,8 +481,14 @@ class StockRun:
             (folder / 'rd.gz').write_bytes(self.ramdisk)
             if self.profile == 'k706':
                 from Emulation import emmc
-                binary, result['vsm_build'] = build_vsm(folder)
-                (folder / 'vsm.bin').write_bytes(patch_vsm(binary, K706_KERNEL, K706_DTB, **K706_PLATFORM))
+                result['accel'] = self.accel
+                if self.el3:
+                    result['el3'] = 'authored VSM (EL3) provides PSCI'
+                    binary, result['vsm_build'] = build_vsm(folder)
+                    (folder / 'vsm.bin').write_bytes(patch_vsm(binary, K706_KERNEL, K706_DTB, **K706_PLATFORM))
+                else:
+                    result['el3'] = ('none (-machine k706,el3=off): PSCI from QEMU or the hypervisor on the SMC '
+                                     'conduit; CPU 0 enters the kernel at EL1')
                 dtb, result['dtb_edits'] = derive_k706_dtb(load_runtime_dtb(self.firmware), self.mem << 20,
                                                            self.smp, len(self.ramdisk), self.display,
                                                            extra_args=self.extra_bootargs,
@@ -544,12 +581,17 @@ class StockRun:
                 info = ''
                 displayed = self.profile == 'k706' and self.display in ('dpu', 'dpu-reset')
                 for boundary in sorted(set([*self.samples, *self.screendumps, self.seconds])):
-                    watching = self.demo_snapshot is not None
-                    while time.monotonic() < start + boundary and not (watching and self.demo_ready()):
+                    watching = self.demo_snapshot is not None or self.stop_marker is not None
+                    while time.monotonic() < start + boundary and not (watching and self.marker_ready()):
                         remaining = start + boundary - time.monotonic()
                         time.sleep(max(0.0, min(1.0, remaining) if watching else remaining))
-                    if watching and self.demo_ready():
-                        result['demo_snapshot'] = self.take_demo_snapshot(vm, folder, start)
+                    if watching and self.marker_ready():
+                        if self.demo_snapshot is not None:
+                            result['demo_snapshot'] = self.take_demo_snapshot(vm, folder, start)
+                        else:
+                            vm.request('stop')
+                            result['stopped_on_marker'] = {'marker': self.stop_marker,
+                                                           'seconds': round(time.monotonic() - start, 1)}
                         info = vm.hmp('info registers')            # the guest stays stopped from here on
                         break
                     vm.request('stop')
@@ -632,7 +674,8 @@ class StockRun:
 
 
 # ---------------------------------------------------------------- K706 machine profile (custom QEMU)
-K706_QEMU = LOCAL / 'k706-qemu' / 'bin' / 'qemu-k706-system-aarch64.exe'
+K706_QEMU = LOCAL / 'k706-qemu' / 'bin' / ('qemu-k706-system-aarch64' + ('.exe' if os.name == 'nt' else ''))
+ACCELERATORS = ('tcg', 'hvf', 'kvm')   # hvf: macOS Apple Silicon; kvm: Linux ARM64 (both need el3=off)
 K706_RUNS = LOCAL / 'k706-qemu' / 'runs'
 K706_KERNEL = 0x80080000          # original DRAM base + text_offset
 K706_DTB = 0x83000000             # below the first reserved region (audio-mem 0x87400000)
@@ -838,21 +881,31 @@ class KeepAwake:
     ES_SYSTEM_REQUIRED = 0x00000001
 
     def __init__(self, enabled=True):
-        self.enabled = bool(enabled) and sys.platform == 'win32'
+        self.enabled = bool(enabled) and sys.platform in ('win32', 'darwin')
         self.active = False
+        self.caffeinate = None
 
     def __enter__(self):
-        if self.enabled:
+        if self.enabled and sys.platform == 'win32':
             import ctypes
             flags = self.ES_CONTINUOUS | self.ES_SYSTEM_REQUIRED
             self.active = bool(ctypes.windll.kernel32.SetThreadExecutionState(flags))
+        elif self.enabled:          # macOS: caffeinate holds an idle-sleep assertion while this process lives
+            try:
+                self.caffeinate = subprocess.Popen(['caffeinate', '-i', '-w', str(os.getpid())])
+                self.active = True
+            except OSError:
+                self.active = False
         return self
 
     def __exit__(self, *exc):
-        if self.active:
+        if self.active and sys.platform == 'win32':
             import ctypes
             ctypes.windll.kernel32.SetThreadExecutionState(self.ES_CONTINUOUS)
-            self.active = False
+        if self.caffeinate is not None:
+            self.caffeinate.terminate()
+            self.caffeinate = None
+        self.active = False
         return False
 
 
@@ -1004,9 +1057,21 @@ def main():
     parser.add_argument('--watchdog-multiplier', type=float, default=None,
                         help='watchdog-scale: Android Watchdog timeout = 60 s x this, rounded up to one MOVZ '
                              '(default 5: 327.68 s)')
+    parser.add_argument('--permctrl-multiplier', type=float, default=None,
+                        help='permctrl-timeout: PermissionController request timeout = 30 s x this, rounded up to '
+                             'one MOVZ (default 20: 655.36 s)')
+    parser.add_argument('--accel', choices=ACCELERATORS, default='tcg',
+                        help='k706: tcg (any host, default), hvf (macOS on Apple Silicon) or kvm (Linux on ARM64); '
+                             'hvf and kvm imply --no-el3 and the host CPU (Documentation/MACOS_ARM64.md)')
+    parser.add_argument('--no-el3', action='store_true',
+                        help='k706: no EL3 firmware (-machine k706,el3=off): PSCI from QEMU on the SMC conduit, the '
+                             'kernel entered at EL1; the path hardware acceleration takes, usable with TCG')
     parser.add_argument('--keep-awake', action='store_true',
                         help='Windows: ask the host not to enter idle standby during the run (a power '
                              'request released at exit; no setting is changed)')
+    parser.add_argument('--stop-marker', metavar='TEXT',
+                        help='end the run (guest stopped, evidence collected) as soon as the console prints TEXT; '
+                             'used by Emulation/bench.py')
     parser.add_argument('--demo-snapshot-at', metavar='SECONDS', type=float,
                         help='with --demo-snapshot: take it after this many seconds instead of at the console '
                              'marker (checks of the snapshot mechanism)')
@@ -1044,9 +1109,11 @@ def main():
                    console_commands=options.console_cmd, console_trigger=options.console_trigger,
                    display=options.display, graphics=options.graphics, screendumps=options.screendump_at,
                    from_state=options.from_state, save_state=options.save_state, adapt=selected,
-                   adapt_settings={'watchdog_multiplier': options.watchdog_multiplier},
+                   adapt_settings={'watchdog_multiplier': options.watchdog_multiplier,
+                                   'permctrl_multiplier': options.permctrl_multiplier},
                    demo_snapshot=options.demo_snapshot, demo_snapshot_at=options.demo_snapshot_at,
-                   run_overlay=options.run_overlay)
+                   run_overlay=options.run_overlay, accel=options.accel, el3=not options.no_el3,
+                   stop_marker=options.stop_marker)
     with KeepAwake(options.keep_awake) as awake:
         run.keep_awake = awake.active
         result = run.run()

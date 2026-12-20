@@ -197,6 +197,29 @@ TOUCH_RC = ('# K706 NEXT A10_EMU touch-bridge (W-46, interactive demo): testbenc
             'on property:sys.boot_completed=1\n'
             '    start vendor.k706-touchd\n')
 
+# W-47 A: PermissionController request timeout (KNOWN_ISSUES 63), AOT code of the boot image
+PERMCTRL_OAT = '/system/framework/arm64/boot-framework.oat'
+PERMCTRL_JAR = '/system/framework/framework.jar'
+PERMCTRL_ORIGINALS = {PERMCTRL_OAT: '37d2b03494a675eaa0e9698c2d6fbd485741655f07538f14af73ce26e7c94faa',
+                      PERMCTRL_JAR: '7a04de392596a883046e9e725b57c08b37f146b317c1900856e8153256d11e60'}
+PERMCTRL_CLASS = 'Landroid/permission/PermissionControllerManager$RemoteService;'
+PERMCTRL_METHOD = 'getRemoteRequestMillis()J'
+PERMCTRL_DEFAULT_MS = 30000           # MESSAGE_TIMEOUT_MILLIS of the original framework (const-wide/16 #0x7530)
+PERMCTRL_DEX_CODE = '160030751000'    # const-wide/16 v0, #0x7530; return-wide v0
+PERMCTRL_AOT_WORDS = (0xD28EA600, 0xD65F03C0)    # movz x0, #0x7530; ret
+PERMCTRL_MULTIPLIER = 20.0            # default (authorisation of 20 December 2026, same scale as the Watchdog)
+
+# W-47 B: boot animation off (the original bootanimation exits when debug.sf.nobootanimation is set)
+BOOTANIM_VENDOR_RC = '/etc/init/k706-a10emu-bootanim.rc'
+BOOTANIM_TEMPLATES = {BOOTANIM_VENDOR_RC: SOCKBUF_TEMPLATES[SOCKBUF_VENDOR_RC]}
+BOOTANIM_PROPERTY = 'debug.sf.nobootanimation'
+BOOTANIM_RC = ('# K706 NEXT A10_EMU bootanim-off (W-47 B): testbench only, not part of the original firmware.\n'
+               '# The original /system/bin/bootanimation reads debug.sf.nobootanimation and exits at once when it\n'
+               '# is set, so init.svc.bootanim goes to stopped and SurfaceFlinger composes nothing until the\n'
+               '# launcher: SwiftShader no longer renders the animation on the emulated CPUs.\n'
+               'on early-init\n'
+               f'    setprop {BOOTANIM_PROPERTY} 1\n')
+
 ADAPTATIONS = {
     'gralloc-linear': {
         'task': 'W-37', 'option': 'A',
@@ -251,6 +274,29 @@ ADAPTATIONS = {
         'effect': 'Android sees a touchscreen k706-testbench-touch (1280x720 logical coordinates) and a key '
                   'device instead of the original touch controller; nothing else changes',
     },
+    'permctrl-timeout': {
+        'task': 'W-47', 'option': 'A (configurable multiplier, default 20)',
+        'summary': 'PermissionControllerManager request timeout 30000 ms -> 30000 x multiplier, rounded up to one '
+                   'MOVZ (20: 655360 ms), in the AOT code of the original arm64 boot-framework.oat',
+        'files': [PERMCTRL_OAT],
+        'reason': 'under TCG forking the PermissionController process alone takes 28 s; the 30 s request of '
+                  'PermissionPolicyService times out and Android 10 crashes system_server on purpose '
+                  '(KNOWN_ISSUES 63, E-A10-BOOT7, E-A10-PERMCTRL-TIMEOUT)',
+        'effect': 'every PermissionControllerManager request of 64-bit processes (system_server) waits up to the '
+                  'scaled timeout; the timeout and the crash on timeout stay; the dex bytecode (interpreter path) '
+                  'and the 32-bit boot image keep 30 s',
+    },
+    'bootanim-off': {
+        'task': 'W-47', 'option': 'B',
+        'summary': 'debug.sf.nobootanimation=1 on early-init (new vendor rc): the original bootanimation exits '
+                   'at once',
+        'files': sorted('/vendor' + path for path in BOOTANIM_TEMPLATES),
+        'reason': 'SurfaceFlinger and bootanimation render the animation with SwiftShader and take 43 % of the '
+                  'four vCPUs (E-A10-BOOT6); the original vendor rescue reboots after 600 counted seconds of '
+                  'running boot animation (KNOWN_ISSUES 61)',
+        'effect': 'no boot animation on the bench (black scan-out until the launcher); init.svc.bootanim stops, so '
+                  'the boot-animation branch of system_rescue no longer counts; its system_server branch stays',
+    },
 }
 
 
@@ -285,6 +331,8 @@ def settings_for(selected, settings=None):
     result = {}
     if 'watchdog-scale' in selected:
         result['watchdog_multiplier'] = float(settings.get('watchdog_multiplier') or WATCHDOG_MULTIPLIER)
+    if 'permctrl-timeout' in selected:
+        result['permctrl_multiplier'] = float(settings.get('permctrl_multiplier') or PERMCTRL_MULTIPLIER)
     return result
 
 
@@ -380,14 +428,19 @@ def apply_quiet_services(views, settings):
 
 
 # ---------------------------------------------------------------- W-43 watchdog-scale
-def watchdog_timeout(multiplier):
-    """(hw, imm16, milliseconds): the smallest timeout >= 60000 x multiplier that one A64 MOVZ can load."""
-    require(1 <= multiplier <= 60, f'watchdog multiplier {multiplier} outside 1..60')
-    target = math.ceil(round(WATCHDOG_DEFAULT_MS * multiplier, 3))     # no ceil of float noise (1.09 -> 65400)
+def scaled_timeout(base_ms, multiplier, label):
+    """(hw, imm16, milliseconds): the smallest timeout >= base_ms x multiplier that one A64 MOVZ can load."""
+    require(1 <= multiplier <= 60, f'{label} multiplier {multiplier} outside 1..60')
+    target = math.ceil(round(base_ms * multiplier, 3))                 # no ceil of float noise (1.09 -> 65400)
     if target <= 0xFFFF:
         return 0, target, target
     imm16 = -(-target // 0x10000)
     return 1, imm16, imm16 << 16
+
+
+def watchdog_timeout(multiplier):
+    """(hw, imm16, milliseconds): the smallest timeout >= 60000 x multiplier that one A64 MOVZ can load."""
+    return scaled_timeout(WATCHDOG_DEFAULT_MS, multiplier, 'watchdog')
 
 
 def movz_fields(word):
@@ -570,10 +623,77 @@ def ramdisk_with_sockbuf(ramdisk):
                     'bootarg': SOCKBUF_BOOTARG}
 
 
+def dex_method_code(dexes, descriptor, method):
+    """Hex of the instructions of one method of a class in a list of dexinfo.Dex."""
+    for dex in dexes:
+        for entry in dex.classes():
+            if entry['name'] != descriptor:
+                continue
+            for index, _, code_offset in dex.methods(entry['class_data']):
+                if dex.method(index).split('->', 1)[1] == method:
+                    insns, = struct.unpack_from('<I', dex.data, code_offset + 12)
+                    return dex.data[code_offset + 16:code_offset + 16 + 2 * insns].hex()
+    raise RuntimeError(f'{descriptor}->{method} not found')
+
+
+def apply_permctrl_timeout(views, settings):
+    system = views['system']
+    files = {}
+    for path, original in PERMCTRL_ORIGINALS.items():
+        files[path] = system.read(system.inode(system.lookup(path)))
+        require(sha256(files[path]) == original, f'{path} is not the original file')
+    image = files[PERMCTRL_OAT]
+    oat = oatinfo.Oat(image)
+    dexes = dexinfo.from_bytes(files[PERMCTRL_JAR], 'framework.jar')
+    require(dex_method_code(dexes, PERMCTRL_CLASS, PERMCTRL_METHOD) == PERMCTRL_DEX_CODE,
+            f'{PERMCTRL_METHOD}: unexpected dex bytecode')
+    methods = {item['method']: item for item in oatinfo.class_methods(image, dexes, PERMCTRL_CLASS)}
+    item = methods[PERMCTRL_METHOD]
+    require(item['code_offset'] is not None and item['code_size'] == 8, f'{PERMCTRL_METHOD}: no 8-byte AOT code')
+    offset = item['code_offset']
+    words = struct.unpack_from('<II', image, offset)
+    require(words == PERMCTRL_AOT_WORDS, f'{PERMCTRL_METHOD}: AOT code {[hex(w) for w in words]}')
+    sites = oatinfo.movz_sites(image, offset, item['code_size'], PERMCTRL_DEFAULT_MS)
+    require(sites == [(offset, PERMCTRL_AOT_WORDS[0])], f'{PERMCTRL_METHOD}: MOVZ sites {sites}')
+    multiplier = settings['permctrl_multiplier']
+    hw, imm16, timeout = scaled_timeout(PERMCTRL_DEFAULT_MS, multiplier, 'permctrl')
+    word = PERMCTRL_AOT_WORDS[0]
+    new = movz_with(word, hw, imm16)
+    patched = bytearray(image)
+    struct.pack_into('<I', patched, offset, new)
+    require(patched[:offset] == image[:offset] and patched[offset + 4:] == image[offset + 4:],
+            'bytes outside the site changed')
+    system.rewrite_file(PERMCTRL_OAT, bytes(patched))
+    site = {'method': PERMCTRL_CLASS[1:-1].replace('/', '.') + '.' + PERMCTRL_METHOD,
+            'code_offset': offset, 'code_size': item['code_size'], 'file_offset': offset,
+            'word_before': f'{word:#010x}', 'word_after': f'{new:#010x}', 'before': movz_text(word),
+            'after': movz_text(new), 'bytes_changed': sum(a != b for a, b in zip(image[offset:offset + 4],
+                                                                                 patched[offset:offset + 4])),
+            'block': file_block(system, PERMCTRL_OAT, offset)}
+    return [{'partition': 'system', 'path': PERMCTRL_OAT, 'bytes': len(image), 'sha256_before': sha256(image),
+             'sha256_after': sha256(patched), 'jar': {'path': PERMCTRL_JAR, 'sha256': sha256(files[PERMCTRL_JAR]),
+                                                      'dex_code': PERMCTRL_DEX_CODE},
+             'oat': {'version': oat.header['version'].decode('ascii', 'replace').strip('\0'),
+                     'stored_checksum': f"{oat.header['checksum']:#010x}",
+                     'compiler_filter': oat.store.get('compiler-filter')},
+             'multiplier': multiplier, 'timeout_ms': [PERMCTRL_DEFAULT_MS, timeout], 'sites': [site],
+             'bytes_changed': site['bytes_changed'], 'blocks': [site['block']],
+             'not_changed': ['dex bytecode of framework.jar (interpreter path)',
+                             '/system/framework/arm/boot-framework.oat (32-bit processes)']}]
+
+
+def apply_bootanim_off(views, settings):
+    records = create_vendor_files(views['vendor'], ((BOOTANIM_VENDOR_RC, BOOTANIM_RC.encode('ascii')),),
+                                  BOOTANIM_TEMPLATES)
+    records[0]['content'] = BOOTANIM_RC
+    return records
+
+
 APPLY = {'gralloc-linear': apply_gralloc_linear, 'quiet-services': apply_quiet_services,
          'watchdog-scale': apply_watchdog_scale, 'init-sockbuf': apply_init_sockbuf,
-         'touch-bridge': apply_touch_bridge}
-SYSTEM_ADAPTATIONS = ('watchdog-scale',)
+         'touch-bridge': apply_touch_bridge, 'permctrl-timeout': apply_permctrl_timeout,
+         'bootanim-off': apply_bootanim_off}
+SYSTEM_ADAPTATIONS = ('watchdog-scale', 'permctrl-timeout')
 
 
 # ---------------------------------------------------------------- plan, layer, verification
@@ -651,10 +771,19 @@ def plan(selected, settings=None):
     return profiles.merge(writes), record, new_meta, expected_before, expected_after
 
 
+SHORT_NAMES = {'gralloc-linear': 'gl', 'quiet-services': 'qs', 'watchdog-scale': 'wd', 'init-sockbuf': 'sb',
+               'touch-bridge': 'tb', 'permctrl-timeout': 'pc', 'bootanim-off': 'ba'}
+MAX_LAYER_PATH = 240                  # qemu-img on Windows fails beyond MAX_PATH (260 characters)
+
+
 def layer_paths(selected, backing, content_sha256):
     """Layer and stamp paths; the content digest in the name keeps every earlier layer (and the states saved
-    above it) intact when the change set evolves."""
+    above it) intact when the change set evolves. A name that would make the path too long for Windows tools
+    uses the short adaptation codes of SHORT_NAMES (the stamp lists the full names)."""
     stem = f'{LAYER_PREFIX}{tag(selected)}-{content_sha256[:8]}-on-{Path(backing).stem}'
+    if len(str(LAYERS / f'{stem}.qcow2')) > MAX_LAYER_PATH:
+        short = '+'.join(SHORT_NAMES[name] for name in selected)
+        stem = f'{LAYER_PREFIX}{short}-{content_sha256[:8]}-on-{Path(backing).stem}'
     return LAYERS / f'{stem}.qcow2', LAYERS / f'{stem}.json'
 
 
@@ -790,8 +919,8 @@ def verify(layer, runs, new_meta, record, expected_before, expected_after):
             checks[item['path']] = state
             if not all(state.get(service) == (True, True) for service in item['services']):
                 problems.append(f"{item['path']}: services not disabled and oneshot {state}")
-    if 'watchdog-scale' in record['changes']:
-        for item in record['changes']['watchdog-scale']:
+    for name in ('watchdog-scale', 'permctrl-timeout'):
+        for item in record['changes'].get(name, ()):
             data = readback[item['path']]
             words = {}
             for site in item['sites']:
@@ -800,7 +929,7 @@ def verify(layer, runs, new_meta, record, expected_before, expected_after):
                 if f'{word:#010x}' != site['word_after']:
                     problems.append(f"{item['path']}: {site['method']} reads back {word:#010x}")
             checks[item['path']] = words
-    for name in ('init-sockbuf', 'touch-bridge'):
+    for name in ('init-sockbuf', 'touch-bridge', 'bootanim-off'):
         for item in record['changes'].get(name, ()):
             entry = after.get(item['path'][len('/vendor'):])
             checks[item['path']] = entry and {'mode': entry[0], 'uid': entry[1], 'gid': entry[2],
@@ -874,7 +1003,7 @@ def baseline():
     start, length = afbc.swiftshader.stored_member(emmc.LOCAL / 'Firmware.zip', 'raw/system.img')
     system = ext4edit.Ext4(ext4edit.FileBlocks([(emmc.LOCAL / 'Firmware.zip', start, length)]))
     try:
-        for path in sorted(WATCHDOG_ORIGINALS) + ['/system/bin/init']:
+        for path in sorted(WATCHDOG_ORIGINALS) + sorted(PERMCTRL_ORIGINALS) + ['/system/bin/init']:
             derived['system:' + path] = sha256(system.read(system.inode(system.lookup(path))))
     finally:
         system.source.close()
@@ -923,6 +1052,9 @@ def main(argv=None):
     layer.add_argument('--force', action='store_true')
     layer.add_argument('--watchdog-multiplier', type=float, default=WATCHDOG_MULTIPLIER,
                        help='watchdog-scale: Watchdog timeout = 60 s x this, rounded up to one MOVZ (default 5)')
+    layer.add_argument('--permctrl-multiplier', type=float, default=PERMCTRL_MULTIPLIER,
+                       help='permctrl-timeout: PermissionController request timeout = 30 s x this, rounded up to one '
+                            'MOVZ (default 20)')
     snapshot = commands.add_parser('baseline', help='SHA-256 manifest of the STOCK inputs')
     snapshot.add_argument('--output', type=Path, required=True)
     snapshot.add_argument('--compare', type=Path, help='earlier manifest to compare with')
@@ -934,7 +1066,8 @@ def main(argv=None):
         return 0
     if options.command == 'build':
         selected = parse(options.adapt)
-        settings = {'watchdog_multiplier': options.watchdog_multiplier}
+        settings = {'watchdog_multiplier': options.watchdog_multiplier,
+                    'permctrl_multiplier': options.permctrl_multiplier}
         result = layer_on_state(selected, options.state, options.force, settings) if options.state else \
             layer_cold(selected, options.userdata, options.force, settings)
         receipt('layer', result)
