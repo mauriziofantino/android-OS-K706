@@ -10,8 +10,10 @@
 
 **Corsa 8 in corso** (`Local/tmp/launch_a10emu_run8.py a10emu-demo-2 bin-next 20 18000`, avviata alle 20:30 del 20 dicembre, 18.000 s, snapshot demo `a10emu-demo-2` automatico a fine avvio). Prima istanza: nessun crash dei permessi, prime app avviate; `hwservicemanager` morto per SIGPIPE a 1.980 s → `class_restart main` → nuova istanza (KI 55, `E-A10-BOOT8`). Lettura dello stato: `py -3.11 -B Local/tmp/peek_run8.py` (copia dell'overlay, lettore tollerante), registro console `Local/k706-qemu/runs/a10emu-demo-2.console.log`.
 
+**Automatico durante la notte del 20 dicembre:** `Local/tmp/watch_run9.py` attende la fine della corsa 8 e, se non esiste uno snapshot demo valido `a10emu-demo-2`, avvia la corsa 9 (`Local/tmp/launch_a10emu_run9.py a10emu-demo-3 bin-next 60 18000`: moltiplicatori 60, `-m 4096`); registro in `Local/tmp/a10emu-logs/watch-run9.log`. Seconda istanza della corsa 8: Watchdog a 20× dopo oltre 1.245 s di blocco mentre SurfaceFlinger componeva l'interfaccia con SwiftShader al ~250 % delle vCPU; terza istanza già nella fase dell'interfaccia.
+
 **Prossimi passi per "continua":**
-1. Esito della corsa 8 (ricevuta in `Local/S3.zip`). Se lo snapshot `a10emu-demo-2` esiste: sessione headless (`Emulation/demo.py start a10emu-demo-2 --headless`, `screenshot`, `tap`, `console "dumpsys input"`), finestra SDL, tempo di avvio, sezione «Verifiche» di `Documentation/DEMO.md`; S9–S11 con evidenze.
+1. Esito delle corse 8 e 9 (ricevuta in `Local/S3.zip`). Se lo snapshot `a10emu-demo-2` esiste: sessione headless (`Emulation/demo.py start a10emu-demo-2 --headless`, `screenshot`, `tap`, `console "dumpsys input"`), finestra SDL, tempo di avvio, sezione «Verifiche» di `Documentation/DEMO.md`; S9–S11 con evidenze.
 2. Se `hwservicemanager` muore ancora prima del launcher: analisi del SIGPIPE (richieste `ctl.interface_start` del keymaster disattivato) e proposta all'utente; nessuna estensione autonoma della lista dei servizi.
 3. Test W-39 C dedicati: `py -3.11 -B Local/tmp/launch_a10emu_w39c.py` (l'ondata naturale della corsa 8 è già un'evidenza positiva).
 4. Benchmark Windows TCG: `py -3.11 -B Emulation/bench.py run --state a10emu-start-a2d954a5 --qemu-stage bin-next --label win-tcg` (e `--no-el3` con lo stadio `bin-el1`).
