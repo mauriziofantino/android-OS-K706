@@ -320,6 +320,8 @@ class StockRun:
             from Emulation import adaptations
             self.ramdisk, self.ramdisk_record = adaptations.ramdisk_with_sockbuf(self.ramdisk, portable=self.kvm3)
             self.extra_bootargs = (adaptations.SOCKBUF_BOOTARG,)
+        if self.kvm3:
+            self.extra_bootargs += (kvm3.ENTROPY_BOOTARG,)
         # W-46 touch-bridge: the testbench input UART of the machine and its device-tree node come with it
         self.touch_bridge = 'touch-bridge' in self.adaptations
         self.symbols = Kallsyms.from_image(self.image)
