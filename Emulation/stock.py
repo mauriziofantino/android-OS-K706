@@ -382,7 +382,8 @@ class StockRun:
                 machine += f',el3=off,kernel-entry={K706_KERNEL:#x},dtb-addr={K706_DTB:#x}'
                 firmware = []
             pin = ['taskset', '-c', self.host_cpus] if self.kvm3 else []
-            remote = ['-vnc', self.vnc] if self.kvm3 and self.vnc else []
+            # -L: the staged keymaps/en-us (a build without xkbcommon has no other keymap source).
+            remote = ['-L', str(K706_QEMU.parent), '-vnc', self.vnc] if self.kvm3 and self.vnc else []
             return [*pin, K706_QEMU, '-machine', machine, *common, *firmware,
                     *handoff, *remote,
                     '-device', f'loader,file=Image,addr={K706_KERNEL:#x},force-raw=on',

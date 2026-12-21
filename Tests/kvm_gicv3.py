@@ -109,8 +109,23 @@ class KvmContracts(unittest.TestCase):
                 self.assertEqual('STOCK', run.configuration)
                 self.assertNotIn('taskset', argv)
                 self.assertNotIn('-vnc', argv)
+                self.assertNotIn('-L', argv)
                 self.assertEqual(accel == 'tcg', '-bios' in argv)
                 self.assertEqual('host' if accel == 'hvf' else 'cortex-a55', run.cpu)
+
+    def test_dpu_scanout_is_coherent_under_kvm_only(self):
+        source = (ROOT / 'Emulation/QEMU/src/hw/display/sprd_dpu.c').read_text()
+        reader = source.split('static MemTxResult sprd_dpu_read(', 1)[1].split('\n}\n', 1)[0]
+        self.assertIn('if (kvm_enabled())', reader)
+        self.assertIn('dc civac', reader)
+        self.assertIn('return address_space_read(&s->dma_as, pa, MEMTXATTRS_UNSPECIFIED, buf, len);', reader)
+        self.assertEqual(1, source.count('address_space_read('))        # only the fallback
+        self.assertEqual(2, source.count('sprd_dpu_read(s,'))              # IOMMU entry and layer data
+
+    def test_vnc_stage_has_its_keymap(self):
+        script = (ROOT / 'Emulation/QEMU/build-unix.sh').read_text()
+        self.assertIn('cp -f "$TREE/pc-bios/keymaps/en-us" "$OUT/keymaps/en-us"', script)
+        self.assertIn('"keymap_en_us_sha256"', script)
 
     def test_no_gic_switch_and_kvm_only_ram_exception(self):
         code = (ROOT / 'Emulation/QEMU/src/hw/arm/k706.c').read_text()
@@ -268,6 +283,7 @@ class ExportTests(unittest.TestCase):
         self.assertEqual('6144', args[args.index('-m') + 1])
         self.assertEqual('A10_EMU', run.configuration)
         self.assertEqual('127.0.0.1:0', args[args.index('-vnc') + 1])
+        self.assertEqual(str(stock.K706_QEMU.parent), args[args.index('-L') + 1])
         self.assertIn('el3=off', args[args.index('-machine') + 1])
         self.assertNotIn('-bios', args)
         self.assertNotIn('-incoming', args)

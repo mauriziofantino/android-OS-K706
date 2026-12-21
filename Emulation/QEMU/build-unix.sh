@@ -117,6 +117,13 @@ ninja -j "$K706_JOBS" qemu-system-aarch64 qemu-img
 # qemu-system-aarch64 is signed by the build on macOS with the hypervisor entitlement HVF needs; cp keeps it.
 cp -f qemu-system-aarch64 "$OUT/qemu-k706-system-aarch64"
 cp -f qemu-img "$OUT/qemu-img"
+# Without xkbcommon the VNC server reads QEMU's pre-generated keymaps; stock.py passes -L $OUT with --vnc.
+KEYMAP=none
+if [ "$K706_VNC" = 1 ]; then
+  mkdir -p "$OUT/keymaps"
+  cp -f "$TREE/pc-bios/keymaps/en-us" "$OUT/keymaps/en-us"
+  KEYMAP="$(sha "$OUT/keymaps/en-us")"
+fi
 if [ "$OS" = "Darwin" ]; then
   codesign -d --entitlements - "$OUT/qemu-k706-system-aarch64" 2>/dev/null | grep -q hypervisor \
     || echo "warning: the staged binary has no com.apple.security.hypervisor entitlement (HVF will refuse)" >&2
@@ -139,6 +146,7 @@ cat > "$OUT/build-receipt.json" <<EOF
  "exe": "$OUT/qemu-k706-system-aarch64",
  "exe_sha256": "$(sha "$OUT/qemu-k706-system-aarch64")",
  "qemu_img_sha256": "$(sha "$OUT/qemu-img")",
+ "keymap_en_us_sha256": "$KEYMAP",
  "accelerators": "$ACCELS",
  "options": "jobs=$K706_JOBS $DISPLAY_OPTS $VNC_OPTS",
  "machine": "$MACHINE",

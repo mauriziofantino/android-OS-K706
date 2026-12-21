@@ -71,6 +71,7 @@
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
+#include "system/kvm.h"
 #include "system/memory.h"
 #include "ui/console.h"
 
@@ -334,6 +335,46 @@ static const MemoryRegionOps sprd_dpu_ops = {
 
 /* ---------------------------------------------------------------- scan-out */
 
+/*
+ * Under KVM the guest can write a layer or the IOMMU table through a non-cacheable mapping (ION
+ * write-combine buffers) straight to memory, while this model reads guest RAM through QEMU's
+ * cacheable mapping. Without FEAT_S2FWB (RK3588: Cortex-A76/A55) a line read for an earlier frame
+ * can still be cached and stale, so clean and invalidate the host lines to the point of coherency
+ * first (EL0 may: Linux sets SCTLR_EL1.UCI). The model never writes these buffers. TCG: unchanged.
+ */
+static MemTxResult sprd_dpu_read(SPRDDPUState *s, hwaddr pa, void *buf, hwaddr len)
+{
+#if defined(__aarch64__) && defined(__linux__)
+    if (kvm_enabled()) {
+        hwaddr mapped = len;
+        uint8_t *host = address_space_map(&s->dma_as, pa, &mapped, false, MEMTXATTRS_UNSPECIFIED);
+
+        if (host && mapped == len) {
+            static uintptr_t line;
+            uintptr_t p, end = (uintptr_t)host + len;
+
+            if (!line) {
+                uint64_t ctr;
+
+                asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
+                line = 4u << ((ctr >> 16) & 0xf);     /* DminLine, in words */
+            }
+            for (p = (uintptr_t)host & ~(line - 1); p < end; p += line) {
+                asm volatile("dc civac, %0" : : "r"(p) : "memory");
+            }
+            asm volatile("dsb sy" : : : "memory");
+            memcpy(buf, host, len);
+            address_space_unmap(&s->dma_as, host, mapped, false, len);
+            return MEMTX_OK;
+        }
+        if (host) {
+            address_space_unmap(&s->dma_as, host, mapped, false, 0);
+        }
+    }
+#endif
+    return address_space_read(&s->dma_as, pa, MEMTXATTRS_UNSPECIFIED, buf, len);
+}
+
 static bool sprd_dpu_translate(SPRDDPUState *s, uint32_t iova, hwaddr *pa)
 {
     uint32_t en = MMU(s, SPRD_MMU_EN);
@@ -352,10 +393,8 @@ static bool sprd_dpu_translate(SPRDDPUState *s, uint32_t iova, hwaddr *pa)
         }
         return false;
     }
-    if (address_space_read(&s->dma_as,
-                           ((hwaddr)MMU(s, SPRD_MMU_FIRST_PPN) << 12) +
-                           (hwaddr)(vpn - first) * 4, MEMTXATTRS_UNSPECIFIED,
-                           &pte, sizeof(pte)) != MEMTX_OK) {
+    if (sprd_dpu_read(s, ((hwaddr)MMU(s, SPRD_MMU_FIRST_PPN) << 12) +
+                      (hwaddr)(vpn - first) * 4, &pte, sizeof(pte)) != MEMTX_OK) {
         return false;
     }
     *pa = ((hwaddr)le32_to_cpu(pte) << 12) | (iova & 0xfff);
@@ -371,8 +410,7 @@ static void sprd_dpu_fetch(SPRDDPUState *s, uint32_t iova, uint8_t *buf,
         hwaddr pa;
 
         if (!sprd_dpu_translate(s, iova, &pa) ||
-            address_space_read(&s->dma_as, pa, MEMTXATTRS_UNSPECIFIED,
-                               buf, chunk) != MEMTX_OK) {
+            sprd_dpu_read(s, pa, buf, chunk) != MEMTX_OK) {
             sprd_dpu_warn(s, WARN_TRANSLATE, "layer address 0x%08x cannot be "
                           "translated or read; drawn as black", iova);
             memset(buf, 0, chunk);
