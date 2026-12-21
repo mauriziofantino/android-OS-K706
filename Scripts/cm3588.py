@@ -288,7 +288,8 @@ def run_phase(args, folder):
     report = evaluate(args.phase, args.smp, result, console, screens)
     report.update(wall_s=wall, receipt=str(path), console=result.get('console_mirror'),
                   kvm_timing=result.get('kvm_timing'), saved_state=result.get('saved_state'),
-                  nisv=result.get('nisv'), last_guest_sample=result.get('samples', [])[-1:])
+                  nisv=result.get('nisv'), nisv_emulated=result.get('nisv_emulated'),
+                  last_guest_sample=result.get('samples', [])[-1:])
     return report
 
 

@@ -122,6 +122,24 @@ class KvmContracts(unittest.TestCase):
         self.assertEqual(1, source.count('address_space_read('))        # only the fallback
         self.assertEqual(2, source.count('sprd_dpu_dma_read(s,'))          # IOMMU entry and layer data
 
+    def test_nisv_pairs_are_emulated_and_everything_else_aborts(self):
+        patch = (ROOT / 'Emulation/QEMU/patches/0008-arm-kvm-emulate-nisv-load-store-pairs.patch').read_text()
+        added = '\n'.join(line[1:] for line in patch.splitlines() if line.startswith('+'))
+        for needle in ('extract32(insn, 27, 3) != 5 || extract32(insn, 26, 1)', 'opc == 1 && (!load || mode == 0)',
+                       'sextract32(insn, 15, 7)', '(va & 0xfff) + 2 * size > 0x1000',
+                       'memory_region_is_ram(mr) || memory_region_is_romd(mr)', 'env->xregs[rn] = base + offset;',
+                       'env->pc += 4;', 'CPU(cpu)->vcpu_dirty = false;', 'RCU_READ_LOCK_GUARD();'):
+            self.assertIn(needle, added)
+        log = (b'arm-kvm: NISV cpu=1 ipa=0x20300020 iss=0x45 pc=0xffffff80084e7c08 insn=0x29000c02 emulated STP 2x32\n'
+               b'sprd-dpu: register 0x000c (dpu) has no model\n'
+               b'arm-kvm: NISV cpu=2 ipa=0x20300040 iss=0x45 pc=0xffffff8008000000 insn=0xf9000000 not a pair: '
+               b'external abort\n')
+        aborted, emulated = stock.kvm_nisv(log)
+        self.assertEqual(1, len(emulated))
+        self.assertEqual(['arm-kvm: NISV cpu=2 ipa=0x20300040 iss=0x45 pc=0xffffff8008000000 insn=0xf9000000 '
+                          'not a pair: external abort'], aborted)
+        self.assertEqual(([], []), stock.kvm_nisv(b''))
+
     def test_vnc_stage_has_its_keymap(self):
         script = (ROOT / 'Emulation/QEMU/build-unix.sh').read_text()
         self.assertIn('cp -f "$TREE/pc-bios/keymaps/en-us" "$OUT/keymaps/en-us"', script)

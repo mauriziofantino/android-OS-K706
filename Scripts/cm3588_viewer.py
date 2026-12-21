@@ -66,6 +66,7 @@ PHASES = {
     'p2': 'eMMC e init Android, senza display',
     'p3': 'display DPU e SurfaceFlinger',
     'p4': 'framework Android completo',
+    'watch': 'osservazione con display, fuori dai gate',
 }
 MAX_LINES = 3000
 
@@ -735,7 +736,10 @@ class Viewer:
                 return None
         except OSError:
             return None
-        steps = re.findall(r'\[(\d+)/(\d+)\]', tail(build))
+        recent = tail(build)
+        if '"utc":' in recent:                  # build-unix.sh prints its receipt last
+            return 'build QEMU completata'
+        steps = re.findall(r'\[(\d+)/(\d+)\]', recent)
         return f'build QEMU in corso [{steps[-1][0]}/{steps[-1][1]}]' if steps else f'build QEMU: {build.name}'
 
     def host_line(self, folder):

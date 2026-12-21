@@ -712,8 +712,7 @@ class StockRun:
                 logs['console.log'] = bytes(self.console_tap.data)
             if self.kvm3:
                 logs['qemu.stderr'] = b''.join(vm.errors)
-                result['nisv'] = [line.decode('ascii', 'replace') for line in logs.get('mmio.log', b'').splitlines()
-                                  if b'arm-kvm: NISV' in line][:64]
+                result['nisv'], result['nisv_emulated'] = kvm_nisv(logs.get('mmio.log', b''))
                 if result['nisv'] and not result['error']:
                     result['error'] = 'KVM MMIO without valid syndrome, see nisv/mmio.log'
         if self.profile == 'k706' and self.userdata != 'blank':
@@ -806,6 +805,13 @@ K706_BOOTARGS = ('earlycon', 'console', 'init', 'root', 'rw', 'androidboot.hardw
 def k706_bootargs(original, extra=()):
     kept = [arg for arg in original.split() if arg.split('=', 1)[0] in K706_BOOTARGS]
     return ' '.join(kept + ['loglevel=8'] + list(extra))
+
+
+def kvm_nisv(mmio_log):
+    """(aborted NISV lines, emulated pair lines) from mmio.log; patch 0008 logs the first 16 emulated pairs."""
+    lines = [line.decode('ascii', 'replace') for line in mmio_log.splitlines() if b'arm-kvm: NISV' in line]
+    emulated = [line for line in lines if re.search(r' emulated (STP|LDP|LDPSW) 2x(32|64)$', line)]
+    return [line for line in lines if line not in emulated][:64], emulated[:16]
 
 
 def derive_k706_dtb(original, ram_bytes, smp, initrd_size, display='dpu', extra_args=(), touch_bridge=False,

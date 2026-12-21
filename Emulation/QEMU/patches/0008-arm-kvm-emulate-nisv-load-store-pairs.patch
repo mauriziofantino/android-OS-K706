@@ -1,0 +1,177 @@
+From: K706 NEXT Engineering <k706-engineering@localhost.invalid>
+Subject: [PATCH] target/arm: emulate NISV load/store pairs to MMIO under KVM
+SPDX-License-Identifier: GPL-2.0-or-later
+
+The original UMS512 kernel writes DPU registers with STP (dpu_init, PANEL_SIZE and
+BLEND_SIZE at 0x20/0x24). KVM cannot decode pairs (no ISV) and the external abort
+left SurfaceFlinger's first display commit stuck. Decode STP/LDP/LDPSW/STNP/LDNP on
+general registers, perform the two MMIO accesses in order with writeback, step the
+PC. Everything else keeps the logged external abort of 0007, without letting the
+register copy read for the decision overwrite the injected abort.
+
+diff --git a/target/arm/kvm.c b/target/arm/kvm.c
+--- a/target/arm/kvm.c
++++ b/target/arm/kvm.c
+@@ -1427,6 +1427,120 @@
+     }
+ }
+ 
++/*
++ * K706 testbench (A10_EMU_KVM_GICV3): the original UMS512 kernel accesses some
++ * device registers with load/store pair instructions (DPU dpu_init writes
++ * PANEL_SIZE and BLEND_SIZE with one STP of two 32-bit registers). The SoC
++ * interconnect accepts them and TCG splits them, but a pair has no instruction
++ * syndrome, so KVM exits with NISV. Emulate exactly these encodings (general
++ * registers: STP, LDP, LDPSW, STNP, LDNP; offset, pre- and post-index) as two
++ * MMIO accesses in program order, with base writeback, and step over the
++ * instruction. Anything else, RAM, or a pair crossing a page keeps the abort.
++ */
++static bool kvm_arm_emulate_nisv_pair(ARMCPU *cpu, uint64_t fault_ipa,
++                                      uint32_t *insn_out, const char **what)
++{
++    CPUState *cs = CPU(cpu);
++    CPUARMState *env = &cpu->env;
++    uint64_t loaded[2] = { 0, 0 };
++    uint64_t base, va, ipa;
++    int64_t offset;
++    unsigned opc, mode, rt, rt2, rn, size, i;
++    uint8_t data[8];
++    uint32_t insn;
++    bool load;
++
++    kvm_cpu_synchronize_state(cs);
++    *what = "not a pair";
++    if (!is_a64(env) || arm_current_el(env) > 1 ||
++        cpu_memory_rw_debug(cs, env->pc, data, 4, false)) {
++        *what = "instruction not readable";
++        return false;
++    }
++    insn = ldl_le_p(data);
++    *insn_out = insn;
++    /* opc:2 101 V:1 mode:3 L:1 imm7 Rt2 Rn Rt, V = 0 (general registers) */
++    if (extract32(insn, 27, 3) != 5 || extract32(insn, 26, 1)) {
++        return false;
++    }
++    opc = extract32(insn, 30, 2);
++    mode = extract32(insn, 23, 3);          /* 0 non-temporal, 1 post, 2 offset, 3 pre */
++    load = extract32(insn, 22, 1);
++    if (mode > 3 || opc == 3 || (opc == 1 && (!load || mode == 0))) {
++        *what = "reserved, STGP or LDNP-SW";
++        return false;
++    }
++    size = opc == 2 ? 8 : 4;
++    rt = extract32(insn, 0, 5);
++    rn = extract32(insn, 5, 5);
++    rt2 = extract32(insn, 10, 5);
++    offset = (int64_t)sextract32(insn, 15, 7) * (opc == 2 ? 8 : 4);
++    base = env->xregs[rn];                  /* 31 = SP: QEMU keeps the current SP there */
++    va = mode == 1 ? base : base + offset;
++    if ((va & 0xfff) + 2 * size > 0x1000 ||
++        ((fault_ipa & 0xfff) != (va & 0xfff) &&
++         (fault_ipa & 0xfff) != ((va + size) & 0xfff))) {
++        *what = "pair crosses a page or does not match the fault";
++        return false;
++    }
++    ipa = (fault_ipa & ~(uint64_t)0xfff) | (va & 0xfff);
++    {
++        hwaddr xlat, len = 2 * size;
++        MemoryRegion *mr;
++
++        RCU_READ_LOCK_GUARD();
++        mr = address_space_translate(&address_space_memory, ipa, &xlat, &len,
++                                     !load, MEMTXATTRS_UNSPECIFIED);
++        if (memory_region_is_ram(mr) || memory_region_is_romd(mr)) {
++            *what = "RAM, not MMIO";
++            return false;
++        }
++    }
++    for (i = 0; i < 2; i++) {
++        unsigned reg = i ? rt2 : rt;
++        MemTxResult r;
++
++        if (load) {
++            memset(data, 0, sizeof(data));
++            r = address_space_read(&address_space_memory, ipa + i * size,
++                                   MEMTXATTRS_UNSPECIFIED, data, size);
++            loaded[i] = size == 8 ? ldq_le_p(data) : ldl_le_p(data);
++            if (opc == 1) {
++                loaded[i] = (uint64_t)(int64_t)(int32_t)loaded[i];
++            }
++        } else {
++            uint64_t value = reg == 31 ? 0 : env->xregs[reg];
++
++            if (size == 8) {
++                stq_le_p(data, value);
++            } else {
++                stl_le_p(data, value);
++            }
++            r = address_space_write(&address_space_memory, ipa + i * size,
++                                    MEMTXATTRS_UNSPECIFIED, data, size);
++        }
++        if (r != MEMTX_OK) {
++            *what = i ? "second access failed after the first" : "MMIO access failed";
++            return false;
++        }
++    }
++    if (load) {
++        if (rt != 31) {
++            env->xregs[rt] = loaded[0];
++        }
++        if (rt2 != 31) {
++            env->xregs[rt2] = loaded[1];
++        }
++    }
++    if (mode == 1 || mode == 3) {
++        env->xregs[rn] = base + offset;
++    }
++    env->pc += 4;                           /* written back before the next KVM_RUN */
++    *what = load ? (size == 8 ? "emulated LDP 2x64" : opc == 1 ? "emulated LDPSW 2x32" : "emulated LDP 2x32")
++                 : (size == 8 ? "emulated STP 2x64" : "emulated STP 2x32");
++    return true;
++}
++
+ /**
+  * kvm_arm_handle_dabt_nisv:
+  * @cpu: ARMCPU
+@@ -1440,21 +1554,28 @@
+                                     uint64_t fault_ipa)
+ {
+     CPUARMState *env = &cpu->env;
+-
+-    /* Log the actual trap before the ordinary external abort or error path.
+-     * The QEMU copy of env->pc can be stale under KVM. Read just the PC;
+-     * do not change guest registers, advance the instruction or fake I/O. */
+-    if (qemu_loglevel_mask(LOG_GUEST_ERROR)) {
+-        uint64_t pc = 0;
+-        uint64_t reg = KVM_REG_ARM64 | KVM_REG_SIZE_U64 | KVM_REG_ARM_CORE |
+-                       KVM_REG_ARM_CORE_REG(regs.pc);
+-        int rc = kvm_get_one_reg(CPU(cpu), reg, &pc);
+-
++    static unsigned emulated_logged;
++    const char *what = "";
++    uint32_t insn = 0;
++    bool emulated = kvm_arm_emulate_nisv_pair(cpu, fault_ipa, &insn, &what);
++
++    /* Log every trap that is not emulated and the first emulated ones (the
++     * DPU interrupt handler repeats its pair on every frame). */
++    if (qemu_loglevel_mask(LOG_GUEST_ERROR) && (!emulated || emulated_logged < 16)) {
++        emulated_logged += emulated;
+         qemu_log_mask(LOG_GUEST_ERROR,
+                       "arm-kvm: NISV cpu=%d ipa=0x%" PRIx64
+-                      " iss=0x%" PRIx64 " pc=0x%" PRIx64 " pc_rc=%d\n",
+-                      CPU(cpu)->cpu_index, fault_ipa, esr_iss, pc, rc);
+-    }
++                      " iss=0x%" PRIx64 " pc=0x%" PRIx64 " insn=0x%08x %s%s\n",
++                      CPU(cpu)->cpu_index, fault_ipa, esr_iss,
++                      emulated ? env->pc - 4 : env->pc, insn, what,
++                      emulated ? "" : ": external abort");
++    }
++    if (emulated) {
++        return 0;
++    }
++    /* Registers were read but not changed: keep KVM's copy authoritative, or
++     * the next put would undo the abort that KVM_SET_VCPU_EVENTS injects. */
++    CPU(cpu)->vcpu_dirty = false;
+ 
+     /*
+      * Request KVM to inject the external data abort into the guest
