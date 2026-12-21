@@ -1,0 +1,33 @@
+From: K706 NEXT Engineering <k706-engineering@localhost.invalid>
+Subject: [PATCH] target/arm: log NISV exits with IPA and current PC
+SPDX-License-Identifier: GPL-2.0-or-later
+
+Collect diagnostics with -d guest_errors before the existing error path.
+No instruction decoding, emulation or synthetic completion.
+
+diff --git a/target/arm/kvm.c b/target/arm/kvm.c
+--- a/target/arm/kvm.c
++++ b/target/arm/kvm.c
+@@ -1440,6 +1440,22 @@
+                                     uint64_t fault_ipa)
+ {
+     CPUARMState *env = &cpu->env;
++
++    /* Log the actual trap before the ordinary external abort or error path.
++     * The QEMU copy of env->pc can be stale under KVM. Read just the PC;
++     * do not change guest registers, advance the instruction or fake I/O. */
++    if (qemu_loglevel_mask(LOG_GUEST_ERROR)) {
++        uint64_t pc = 0;
++        uint64_t reg = KVM_REG_ARM64 | KVM_REG_SIZE_U64 | KVM_REG_ARM_CORE |
++                       KVM_REG_ARM_CORE_REG(regs.pc);
++        int rc = kvm_get_one_reg(CPU(cpu), reg, &pc);
++
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "arm-kvm: NISV cpu=%d ipa=0x%" PRIx64
++                      " iss=0x%" PRIx64 " pc=0x%" PRIx64 " pc_rc=%d\n",
++                      CPU(cpu)->cpu_index, fault_ipa, esr_iss, pc, rc);
++    }
++
+     /*
+      * Request KVM to inject the external data abort into the guest
+      */

@@ -38,6 +38,7 @@ from pathlib import Path
 BASE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BASE))
 from Kernel import fdt  # noqa: E402
+from Emulation import kvm_gicv3 as kvm3  # noqa: E402
 from Kernel.kallsyms import Kallsyms, image_header, printk_records  # noqa: E402
 
 LOCAL = BASE / 'Local'
@@ -202,7 +203,23 @@ class StockRun:
                  mcu='none', userdata='ext4', mttcg=False, console_commands=(), console_trigger='console:/',
                  display='dpu', graphics='mali', screendumps=(), from_state=None, save_state=None, adapt=(),
                  adapt_settings=None, demo_snapshot=None, demo_snapshot_at=None, run_overlay=None,
-                 accel='tcg', el3=True, stop_marker=None, dpu_refresh_hz=0):
+                 accel='tcg', el3=True, stop_marker=None, dpu_refresh_hz=0, host_cpus=None, vnc=None):
+        self.kvm3 = profile == kvm3.PROFILE
+        if self.kvm3:
+            if accel != 'kvm' or icount or mttcg or demo_snapshot or demo_snapshot_at or adapt or not from_state:
+                raise ValueError('A10_EMU_KVM_GICV3 requires KVM and an approved disk: no TCG, demo or new layer')
+            if mcu != 'firmware' or not (1 <= smp <= 8) or not (0 <= dpu_refresh_hz <= 120):
+                raise ValueError('KVM requires QF05 firmware, 1..8 CPUs and a supported DPU rate')
+            self.host_cpus = host_cpus or kvm3.MASK
+            if len(kvm3.cpuset(self.host_cpus)) < smp:
+                raise ValueError('too few host CPUs for the requested vCPUs')
+            kvm3.memory_bytes(mem)
+            if vnc is not None and (not re.fullmatch(r'127\.0\.0\.1:\d{1,2}', vnc) or display == 'none'):
+                raise ValueError('VNC requires DPU and loopback 127.0.0.1:N')
+            self.vnc = vnc
+            profile = 'k706'
+        elif host_cpus or vnc:
+            raise ValueError('CPU pinning and VNC here require A10_EMU_KVM_GICV3')
         if profile not in ('vsm', 'no-monitor', 'k706'):
             raise ValueError(profile)
         if accel not in ACCELERATORS:
@@ -212,7 +229,9 @@ class StockRun:
                 raise ValueError('hardware acceleration needs --profile k706')
             if icount:
                 raise ValueError('-icount needs TCG')
-            el3, cpu = False, 'host'
+            if accel == 'kvm' and not self.kvm3:
+                raise ValueError('use the explicit A10_EMU_KVM_GICV3 disk profile for KVM')
+            el3, cpu = False, kvm3.CPU if self.kvm3 else 'host'
         if not el3 and profile != 'k706':
             raise ValueError('el3=off needs --profile k706')
         self.accel, self.el3 = accel, bool(el3)
@@ -233,6 +252,13 @@ class StockRun:
         self.run_started = None
         if run_overlay is not None and not re.fullmatch(r'[a-z0-9][a-z0-9-]*\.qcow2', run_overlay):
             raise ValueError('--run-overlay must be a file name like run-name.qcow2')
+        if self.kvm3:
+            run_overlay = run_overlay or f'kvm3-{time.time_ns()}.qcow2'
+            if not run_overlay.startswith('kvm3-'):
+                raise ValueError('independent kvm3- overlay required')
+            if firmware != FIRMWARE:
+                raise ValueError('KVM requires the verified portable firmware')
+            self.bundle = kvm3.verify_bundle(BASE, full=False)  # load_state hashes the portable chain below
         self.run_overlay = run_overlay                  # another overlay name, e.g. while a run uses the default
         self.from_state, self.save_state, self.state = from_state, save_state, None
         state_adaptations = ()
@@ -252,6 +278,14 @@ class StockRun:
         self.adapt = adapt if not state_adaptations else ()           # layer still to be built for this run
         self.adaptations = tuple(sorted(set(adapt) | set(state_adaptations)))
         self.configuration = 'A10_EMU' if self.adaptations else 'STOCK'
+        if self.kvm3:
+            from Emulation import kvm_timing
+            if self.adaptations != kvm3.ADAPTATIONS:
+                raise ValueError('KVM requires the approved A10_EMU adaptations, never STOCK')
+            self.inherited = kvm3.inherited_policy(self.state)
+            adapt_settings = kvm_timing.policy(adapt_settings)
+            if vault == VAULT:
+                vault = K706_RUNS / Path(run_overlay).with_suffix('.zip')
         if self.dpu_refresh_hz and not self.adaptations:
             raise ValueError('--dpu-refresh-hz is an A10_EMU bench setting; STOCK keeps the panel timing')
         self.mttcg = mttcg
@@ -280,7 +314,7 @@ class StockRun:
         self.extra_bootargs, self.ramdisk_record = (), None
         if 'init-sockbuf' in self.adaptations:
             from Emulation import adaptations
-            self.ramdisk, self.ramdisk_record = adaptations.ramdisk_with_sockbuf(self.ramdisk)
+            self.ramdisk, self.ramdisk_record = adaptations.ramdisk_with_sockbuf(self.ramdisk, portable=self.kvm3)
             self.extra_bootargs = (adaptations.SOCKBUF_BOOTARG,)
         # W-46 touch-bridge: the testbench input UART of the machine and its device-tree node come with it
         self.touch_bridge = 'touch-bridge' in self.adaptations
@@ -325,7 +359,7 @@ class StockRun:
         if self.accel == 'tcg':
             accel = 'tcg,thread=multi' if self.mttcg else 'tcg,thread=single'
         else:
-            accel = self.accel
+            accel = kvm3.ACCEL if self.kvm3 else self.accel
         common = [*timing, '-cpu', self.cpu, '-smp', str(self.smp), '-m', str(self.mem), '-accel', accel,
                   '-display', 'none', '-no-reboot', '-no-shutdown', '-nodefaults', '-nic', 'none',
                   '-monitor', 'none', '-S', '-qmp', 'stdio', '-d', 'guest_errors,unimp,invalid_mem', '-D', 'mmio.log']
@@ -343,8 +377,10 @@ class StockRun:
             if not self.el3:
                 machine += f',el3=off,kernel-entry={K706_KERNEL:#x},dtb-addr={K706_DTB:#x}'
                 firmware = []
-            return [K706_QEMU, '-machine', machine, *common, *firmware,
-                    *handoff,
+            pin = ['taskset', '-c', self.host_cpus] if self.kvm3 else []
+            remote = ['-vnc', self.vnc] if self.kvm3 and self.vnc else []
+            return [*pin, K706_QEMU, '-machine', machine, *common, *firmware,
+                    *handoff, *remote,
                     '-device', f'loader,file=Image,addr={K706_KERNEL:#x},force-raw=on',
                     '-device', f'loader,file=rd.gz,addr={K706_INITRD:#x},force-raw=on',
                     '-device', f'loader,file=board.dtb,addr={K706_DTB:#x},force-raw=on',
@@ -472,6 +508,11 @@ class StockRun:
         # A10_EMU runs (any adaptation in the chain) are kept apart from STOCK: own receipt prefix and run overlay
         prefix, overlay_name = ('a10emu', 'last-a10emu.qcow2') if self.adaptations else ('stock', 'last-stock.qcow2')
         overlay_name = self.run_overlay or overlay_name
+        if self.kvm3:
+            prefix = 'a10emu-kvm-gicv3'
+            kvm3.check_host(self.host_cpus, self.smp, self.mem)
+            if (K706_RUNS / overlay_name).exists() or (self.vault and Path(self.vault).exists()):
+                raise FileExistsError('KVM run already exists; choose a fresh overlay/receipt')
         token = f'{prefix}/{self.profile}-{time.time_ns()}/'
         result = {'test': 'T-A10EMU-BOOT' if self.adaptations else 'T-STOCK-A', 'configuration': self.configuration,
                   'strategy': 'A (original kernel binary)' + (' with A10_EMU adaptations: not STOCK'
@@ -488,17 +529,25 @@ class StockRun:
             if self.profile == 'k706':
                 from Emulation import emmc
                 result['accel'] = self.accel
-                if self.el3:
+                if self.kvm3:
+                    result.update(profile_variant=kvm3.PROFILE, bundle=self.bundle, host_cpus=self.host_cpus,
+                                  gic_version=3, dpu_refresh_hz=self.dpu_refresh_hz)
+                    result['el3'] = 'none: CPU 0 at EL1, KVM PSCI via HVC, no VSM'
+                elif self.el3:
                     result['el3'] = 'authored VSM (EL3) provides PSCI'
                     binary, result['vsm_build'] = build_vsm(folder)
                     (folder / 'vsm.bin').write_bytes(patch_vsm(binary, K706_KERNEL, K706_DTB, **K706_PLATFORM))
                 else:
                     result['el3'] = ('none (-machine k706,el3=off): PSCI from QEMU or the hypervisor on the SMC '
                                      'conduit; CPU 0 enters the kernel at EL1')
-                dtb, result['dtb_edits'] = derive_k706_dtb(load_runtime_dtb(self.firmware), self.mem << 20,
+                original = load_runtime_dtb(self.firmware)
+                size = kvm3.memory_bytes(self.mem) if self.kvm3 else self.mem << 20
+                dtb, result['dtb_edits'] = derive_k706_dtb(original, size,
                                                            self.smp, len(self.ramdisk), self.display,
                                                            extra_args=self.extra_bootargs,
-                                                           touch_bridge=self.touch_bridge)
+                                                           touch_bridge=self.touch_bridge, kvm=self.kvm3)
+                if self.kvm3:
+                    result['dtb_contract'] = kvm3.validate_tree(dtb, original, self.smp, self.mem)
                 result['display'] = self.display
                 if self.ramdisk_record:
                     result['ramdisk'] = self.ramdisk_record
@@ -515,6 +564,15 @@ class StockRun:
                                                                   settings=self.adapt_settings)
                     self.overlay = emmc.overlay_on(K706_RUNS / overlay_name, adaptation_layer['layer'])
                     result['adaptations'] = adaptations.summary(adaptation_layer)
+                elif self.kvm3:
+                    from Emulation import kvm_timing
+                    # load_state already verified all backing layers. Never re-use a writable overlay.
+                    self.overlay = K706_RUNS / overlay_name
+                    emmc.qemu_img('create', '-f', 'qcow2', '-F', 'qcow2', '-b', self.state['image'], self.overlay)
+                    result['kvm_timing'] = kvm_timing.apply(self.overlay, self.adapt_settings,
+                                                           self.inherited, root=K706_RUNS)
+                    result['adaptations'] = {'configuration': self.configuration,
+                                             'adaptations': list(self.adaptations), 'via_state': self.state['name']}
                 elif self.from_state:
                     self.overlay, self.state = emmc.state_overlay(K706_RUNS / overlay_name, self.from_state)
                     if self.adaptations:
@@ -581,6 +639,8 @@ class StockRun:
             try:
                 vm.receive()
                 vm.request('qmp_capabilities')
+                if self.kvm3:
+                    result['kvm_prestart'] = kvm3.check_paused(vm, self.smp, self.host_cpus)
                 vm.request('cont')
                 start = time.monotonic()
                 self.run_started = start
@@ -590,7 +650,9 @@ class StockRun:
                     watching = self.demo_snapshot is not None or self.stop_marker is not None
                     while time.monotonic() < start + boundary and not (watching and self.marker_ready()):
                         remaining = start + boundary - time.monotonic()
-                        time.sleep(max(0.0, min(1.0, remaining) if watching else remaining))
+                        if self.kvm3 and vm.proc.poll() is not None:
+                            raise RuntimeError(f'KVM process exited early (rc={vm.proc.returncode})')
+                        time.sleep(max(0.0, min(1.0, remaining) if watching or self.kvm3 else remaining))
                     if watching and self.marker_ready():
                         if self.demo_snapshot is not None:
                             result['demo_snapshot'] = self.take_demo_snapshot(vm, folder, start)
@@ -600,6 +662,10 @@ class StockRun:
                                                            'seconds': round(time.monotonic() - start, 1)}
                         info = vm.hmp('info registers')            # the guest stays stopped from here on
                         break
+                    if self.kvm3:
+                        status = vm.request('query-status')
+                        if not status['running']:
+                            raise RuntimeError(f'KVM stopped before checkpoint: {status}')
                     vm.request('stop')
                     info = vm.hmp('info registers')
                     regs = registers(info)
@@ -638,6 +704,12 @@ class StockRun:
                 logs[dump.name] = dump.read_bytes()
             if self.console_tap is not None:
                 logs['console.log'] = bytes(self.console_tap.data)
+            if self.kvm3:
+                logs['qemu.stderr'] = b''.join(vm.errors)
+                result['nisv'] = [line.decode('ascii', 'replace') for line in logs.get('mmio.log', b'').splitlines()
+                                  if b'arm-kvm: NISV' in line][:64]
+                if result['nisv'] and not result['error']:
+                    result['error'] = 'KVM MMIO without valid syndrome, see nisv/mmio.log'
         if self.profile == 'k706' and self.userdata != 'blank':
             try:                                   # read-only, after QEMU has exited
                 from Emulation import datafs
@@ -662,6 +734,8 @@ class StockRun:
                       'graphics': result.get('graphics'), 'from_state': self.from_state,
                       'packages_xml': result.get('data', {}).get('packages_xml'),
                       'configuration': self.configuration, 'adaptations': result.get('adaptations')}
+            if self.kvm3:
+                source.update(profile_variant=kvm3.PROFILE, kvm_timing=result['kvm_timing'])
             try:
                 saved = emmc.save_state(self.save_state, overlay, source)
                 result['saved_state'] = {key: saved[key] for key in ('name', 'image', 'sha256', 'bytes', 'utc')}
@@ -728,7 +802,8 @@ def k706_bootargs(original, extra=()):
     return ' '.join(kept + ['loglevel=8'] + list(extra))
 
 
-def derive_k706_dtb(original, ram_bytes, smp, initrd_size, display='dpu', extra_args=(), touch_bridge=False):
+def derive_k706_dtb(original, ram_bytes, smp, initrd_size, display='dpu', extra_args=(), touch_bridge=False,
+                    *, kvm=False):
     """Original runtime DT adapted to the k706 machine; returns (blob, edits). Private: stays under Local/."""
     tree = fdt.Tree.parse(original)
     edits = []
@@ -828,6 +903,8 @@ def derive_k706_dtb(original, ram_bytes, smp, initrd_size, display='dpu', extra_
             node.set('status', 'disabled')
             disabled += 1
     edits.append(f'{disabled} other compatible nodes set status = "disabled" (no model)')
+    if kvm:
+        kvm3.adapt_tree(tree, smp, edits)
     return tree.serialize(), edits
 
 
@@ -1016,15 +1093,17 @@ def determinism(seconds=20.0, vault=VAULT):
 
 def main():
     parser = argparse.ArgumentParser(description='Run the original K706 kernel + ramdisk (STOCK, Strategy A)')
-    parser.add_argument('--profile', choices=('vsm', 'no-monitor', 'k706'), default='vsm')
+    parser.add_argument('--profile', choices=('vsm', 'no-monitor', 'k706', kvm3.PROFILE), default='vsm')
     parser.add_argument('--seconds', type=float, default=25.0)
-    parser.add_argument('--smp', type=int, default=1)
-    parser.add_argument('--mem', type=int, default=1024)
+    parser.add_argument('--smp', type=int)
+    parser.add_argument('--mem', type=int)
+    parser.add_argument('--host-cpus', help='KVM host taskset CPU list (default 4-7)')
+    parser.add_argument('--vnc', help='KVM only: 127.0.0.1:N over an SSH tunnel')
     parser.add_argument('--icount', action='store_true',
                         help='deterministic instruction counting (virtual time, idle skipped)')
     parser.add_argument('--determinism', action='store_true',
                         help='run the VSM profile twice under -icount and compare guest output')
-    parser.add_argument('--mcu', choices=('none', 'firmware'), default='none',
+    parser.add_argument('--mcu', choices=('none', 'firmware'),
                         help='k706: connect ttyS0 to the original QF05 firmware through the raw relay')
     parser.add_argument('--userdata', choices=('ext4', 'ext4-logcat', 'ext4-gfxtest', 'ext4-silent', 'blank'),
                         default='ext4',
@@ -1066,16 +1145,16 @@ def main():
     parser.add_argument('--permctrl-multiplier', type=float, default=None,
                         help='permctrl-timeout: PermissionController request timeout = 30 s x this, rounded up to '
                              'one MOVZ (default 20: 655.36 s)')
-    parser.add_argument('--accel', choices=ACCELERATORS, default='tcg',
+    parser.add_argument('--accel', choices=ACCELERATORS,
                         help='k706: tcg (any host, default), hvf (macOS on Apple Silicon) or kvm (Linux on ARM64); '
                              'hvf and kvm imply --no-el3 and the host CPU (Documentation/MACOS_ARM64.md)')
     parser.add_argument('--no-el3', action='store_true',
-                        help='k706: no EL3 firmware (-machine k706,el3=off): PSCI from QEMU on the SMC conduit, the '
+                        help='k706: no EL3 firmware (-machine k706,el3=off): PSCI via HVC on KVM or SMC otherwise, the '
                              'kernel entered at EL1; the path hardware acceleration takes, usable with TCG')
     parser.add_argument('--keep-awake', action='store_true',
                         help='Windows: ask the host not to enter idle standby during the run (a power '
                              'request released at exit; no setting is changed)')
-    parser.add_argument('--dpu-refresh-hz', type=int, default=0,
+    parser.add_argument('--dpu-refresh-hz', type=int,
                         help='A10_EMU only: fixed VSYNC rate of the DPU model (for example 15) so that the software '
                              'renderer composes fewer frames; 0 (default) keeps the original panel timing (~60 Hz)')
     parser.add_argument('--stop-marker', metavar='TEXT',
@@ -1087,7 +1166,7 @@ def main():
     parser.add_argument('--run-overlay', metavar='FILE',
                         help='k706: name of the run overlay under Local/k706-qemu/runs (default last-stock.qcow2 or '
                              'last-a10emu.qcow2); use another one while a run is using the default')
-    parser.add_argument('--qemu-stage', metavar='FOLDER', default='bin',
+    parser.add_argument('--qemu-stage', metavar='FOLDER',
                         help='k706: staging folder of the custom QEMU under Local/k706-qemu (default bin; e.g. '
                              'bin-next, built with k706qemu.py build --stage bin-next while bin is in use)')
     parser.add_argument('--demo-snapshot', metavar='NAME',
@@ -1096,10 +1175,29 @@ def main():
                              'disk of the snapshot); Emulation/demo.py resumes it')
     parser.add_argument('--no-vault', action='store_true', help='do not append evidence to Local/S3.zip')
     options = parser.parse_args()
+    on_kvm = options.profile == kvm3.PROFILE
+    options.qemu_stage = options.qemu_stage or (kvm3.STAGE if on_kvm else 'bin')
+    options.accel = options.accel or ('kvm' if on_kvm else 'tcg')
+    options.mcu = options.mcu or ('firmware' if on_kvm else 'none')
+    if options.smp is None:
+        options.smp = kvm3.SMP if on_kvm else 1
+    if options.mem is None:
+        options.mem = kvm3.RAM_MIB if on_kvm else 1024
+    if options.dpu_refresh_hz is None:
+        options.dpu_refresh_hz = kvm3.DPU_HZ if on_kvm else 0
+    if on_kvm:
+        if options.determinism or options.no_vault:
+            parser.error('KVM cannot use a TCG determinism run or disable its receipt')
+        options.from_state = options.from_state or kvm3.STATE
+        kvm3.check_host(options.host_cpus or kvm3.MASK, options.smp, options.mem)
     global K706_QEMU
     if not re.fullmatch(r'bin[-\w]*', options.qemu_stage):
         parser.error('--qemu-stage must be bin or start with bin-')
     K706_QEMU = LOCAL / 'k706-qemu' / options.qemu_stage / K706_QEMU.name
+    if on_kvm:
+        from Emulation import emmc
+        emmc.QEMU_IMG = K706_QEMU.with_name('qemu-img')
+        (LOCAL / 'tmp').mkdir(exist_ok=True, parents=True)
     if options.from_state:
         explicit = [flag for flag in ('--userdata', '--graphics') if any(a.startswith(flag) for a in sys.argv[1:])]
         if explicit:
@@ -1122,7 +1220,8 @@ def main():
                                    'permctrl_multiplier': options.permctrl_multiplier},
                    demo_snapshot=options.demo_snapshot, demo_snapshot_at=options.demo_snapshot_at,
                    run_overlay=options.run_overlay, accel=options.accel, el3=not options.no_el3,
-                   stop_marker=options.stop_marker, dpu_refresh_hz=options.dpu_refresh_hz)
+                   stop_marker=options.stop_marker, dpu_refresh_hz=options.dpu_refresh_hz,
+                   host_cpus=options.host_cpus, vnc=options.vnc)
     with KeepAwake(options.keep_awake) as awake:
         run.keep_awake = awake.active
         result = run.run()
@@ -1130,6 +1229,8 @@ def main():
                                                  'failure_class', 'smc_calls', 'smc_unmodelled_fids',
                                                  'userspace_reboot', 'error', 'saved_state', 'demo_snapshot',
                                                  'demo_descriptor')}
+    if on_kvm:
+        summary.update(profile_variant=kvm3.PROFILE, receipt=str(run.vault), nisv=result.get('nisv'))
     print(json.dumps(summary, indent=1))
     for line in result.get('dmesg', [])[-6:]:
         print(line)

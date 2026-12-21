@@ -1,0 +1,222 @@
+"""A10_EMU_KVM_GICV3 contracts, not a new SoC or a stock hardware description."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import struct
+import zipfile
+
+from Kernel import fdt
+
+PROFILE = 'A10_EMU_KVM_GICV3'
+STATE = 'a10emu-start-a2d954a5'  # disk only, first-boot scan + seven A10_EMU adaptations
+STAGE = 'bin-kvm3'
+MASK = '4-7'                  # CM3588 A76 cluster, not a guest MPIDR list
+CPU = 'host,pmu=off'
+ACCEL = 'kvm,kernel-irqchip=on'
+SMP = 4
+RAM_MIB = 6144
+DPU_HZ = 10
+DRAM_BYTES = 0x17ffff000      # exact size of the original /memory node
+GIC = '/interrupt-controller@12000000'
+GIC_REG = [0, 0x12000000, 0, 0x20000, 0, 0x12040000, 0, 0x100000]
+TIMER_PPI = [1, 13, 4, 1, 14, 4, 1, 11, 4, 1, 10, 4]
+ADAPTATIONS = ('bootanim-off', 'gralloc-linear', 'init-sockbuf', 'permctrl-timeout', 'quiet-services',
+               'touch-bridge', 'watchdog-scale')
+BOOT = {
+    'boot/Image': '2c944a86efafb124e56d15bf912525f23dacf4acdbbaf51e55877bf9651f0776',
+    'boot/ramdisk.cpio.gz': '3ce187bfbc24d987cec9b5d465c44d36c6a218f9e4b5b9fefa03c0aa70916c42',
+    'boot/runtime.dtb': '3cef2c55c458edb2e7972c765577fd465660ab9e63e3b98a9f5c45a86c400629',
+}
+DHCPCD_SHA256 = 'eb38200ff768c79006d7c9c9daf5cfb3b1c4a6ad411419a7d49d99d509781e9a'
+
+
+def require(ok, why):
+    if not ok:
+        raise ValueError(why)
+
+
+def cpuset(mask):
+    require(isinstance(mask, str) and re.fullmatch(r'\d{1,4}(-\d{1,4})?(,\d{1,4}(-\d{1,4})?)*', mask),
+            'invalid taskset CPU list')
+    ids = set()
+    for interval in mask.split(','):
+        limits = list(map(int, interval.split('-')))
+        require(limits[0] <= limits[-1], 'invalid CPU interval')
+        ids.update(range(limits[0], limits[-1] + 1))
+    return ids
+
+
+def memory_bytes(mib):
+    require(isinstance(mib, int) and 1024 <= mib <= RAM_MIB, 'KVM RAM must be 1024..6144 MiB')
+    return min(mib << 20, DRAM_BYTES)
+
+
+def check_host(mask, smp, mib):
+    require(platform.system() == 'Linux' and platform.machine() in ('aarch64', 'arm64'), 'Linux ARM64 required')
+    require(os.access('/dev/kvm', os.R_OK | os.W_OK), 'KVM is not accessible')
+    ids = cpuset(mask)
+    require(ids <= os.sched_getaffinity(0), 'requested CPUs not all available to the process')
+    require(1 <= smp <= min(8, len(ids)), 'need one allowed host CPU per vCPU, maximum 8')
+    require(memory_bytes(mib) % os.sysconf('SC_PAGE_SIZE') == 0,
+            'DRAM window not host-page aligned: try 4096 MiB')
+
+
+def adapt_tree(tree, smp, edits):
+    """KVM uses Aff0 for the first eight vCPUs. Keep original CPU properties/phandles and all SPI/PPI IDs."""
+    cpus = tree.find('/cpus')
+    require(1 <= smp <= 8 and len(cpus.children) == smp, 'missing or excess K706 CPU nodes')
+    for cpu in cpus.children:
+        old = cpu.cells('reg')
+        require(old and len(old) == 2 and not old[0] and not (old[1] & 255) and
+                cpu.name == f'cpu@{old[1]:x}' and (old[1] >> 8) < smp, 'unexpected original CPU address')
+        index = old[1] >> 8
+        cpu.name = f'cpu@{index:x}'
+        cpu.set('reg', [0, index])
+    psci = tree.find('/psci')
+    require(psci.text('method') == 'smc', 'unexpected original PSCI method')
+    psci.set('method', 'hvc')
+    edits.append('/cpus: KVM Aff0 = vCPU index; preserve CPU phandles, compatible and capacity')
+    edits.append('/psci: smc -> hvc (KVM, no guest EL2/EL3); vendor SiP instructions unchanged')
+
+
+def validate_tree(blob, original, smp, mib):
+    tree = fdt.Tree.parse(blob)
+    before = fdt.Tree.parse(original)
+    gic = tree.find(GIC)
+    require(gic is not None and gic.text('compatible') == 'arm,gic-v3' and gic.cells('reg') == GIC_REG
+            and gic.cells('#redistributor-regions') == [1] and gic.cells('redistributor-stride') == [0, 0x20000]
+            and gic.cells('interrupts') == [1, 9, 4] and gic.cells('#interrupt-cells') == [3]
+            and gic.has('interrupt-controller') and gic.has('phandle') and gic.text('status') != 'disabled'
+            and tree.root.cells('interrupt-parent') == gic.cells('phandle')
+            and gic.props == before.find(GIC).props, 'GICv3 contract differs from the original')
+    timer = tree.find('/timer')
+    require(timer.cells('interrupts') == TIMER_PPI and not timer.has('clock-frequency') and
+            timer.text('status') != 'disabled', 'architectural timer must use CNTFRQ and original PPIs')
+    require(tree.find('/pmu').text('status') == 'disabled', 'DT PMU must be disabled')
+    psci = tree.find('/psci')
+    require(psci.text('method') == 'hvc' and psci.get('compatible') == before.find('/psci').get('compatible')
+            and psci.text('status') != 'disabled', 'expected KVM PSCI via HVC')
+    cpus = tree.find('/cpus')
+    require(cpus.cells('#address-cells') == [2] and 1 <= smp <= 8 and len(cpus.children) == smp,
+            'unexpected CPU topology')
+    for i in range(smp):
+        cpu = tree.find(f'/cpus/cpu@{i:x}')
+        old = before.find(f'/cpus/cpu@{i << 8:x}')
+        require(cpu is not None and cpu.cells('reg') == [0, i] and cpu.text('enable-method') == 'psci'
+                and cpu.text('status') != 'disabled' and not cpu.has('cpu-idle-states')
+                and all(cpu.get(prop) == old.get(prop) for prop in ('phandle', 'compatible', 'capacity-dmips-mhz')),
+                f'MPIDR or identity mismatch for vCPU {i}')
+    size = memory_bytes(mib)
+    require(tree.find('/memory').cells('reg') == [0, 0x80000000, size >> 32, size & 0xffffffff],
+            'DRAM window mismatch')
+    for path, node in tree.root.walk():
+        if path.startswith('/soc/') and node.has('interrupts') and node.text('status') != 'disabled':
+            if path == '/soc/ap-apb/serial@70f00000':
+                require(node.cells('interrupts') == [0, 9, 4], 'unexpected touch IRQ')
+            else:
+                old = before.find(path)
+                require(old and old.get('interrupts') == node.get('interrupts'), f'unexpected IRQ change: {path}')
+    return {'profile': PROFILE, 'gic_version': 3, 'psci': 'hvc', 'pmu': False,
+            'mpidr': list(range(smp)), 'memory_bytes': size, 'counter': 'CNTFRQ_EL0 (measure on guest)'}
+
+
+def check_paused(vm, smp, mask, affinity=getattr(os, 'sched_getaffinity', None)):
+    """No KVM_RUN here: this is configuration evidence, not CPU execution evidence."""
+    require(vm.request('query-kvm').get('enabled') is True, 'KVM not active')
+    require(not vm.request('query-status')['running'], 'unexpected vCPU execution before checks')
+    require('kvm-arm-gicv3' in vm.hmp('info qom-tree'), 'in-kernel VGICv3 missing')
+    observed = []
+    for record in vm.request('query-cpus-fast'):
+        path = record['qom-path']
+        tid = record['thread-id']
+        index = record['cpu-index']
+        allowed = affinity(tid)
+        mpidr = vm.request('qom-get', path=path, property='mp-affinity')
+        pmu = vm.request('qom-get', path=path, property='pmu')
+        require(mpidr == index and pmu is False, f'wrong MPIDR/PMU state on vCPU {index}')
+        require(allowed == cpuset(mask), f'vCPU {index} outside requested taskset mask')
+        observed.append({'index': index, 'mpidr': mpidr, 'tid': tid, 'host_cpus': sorted(allowed), 'pmu': pmu})
+    require(sorted(row['index'] for row in observed) == list(range(smp)), 'unexpected vCPU count')
+    return {'accelerator': 'kvm', 'irqchip': 'kvm-arm-gicv3', 'paused': True, 'cpus': observed}
+
+
+# Pin the private export by digest rather than shipping it. A different disk
+# export must be reviewed before it can be used with the timing transformations.
+MANIFEST_SHA256 = 'b43536d2e812b89a5f553860d94bc0fec75b582064099558eee38dbfbb6a443a'
+METADATA_SHA256 = '0052ba1d4b850222a5260a32d7040e25892fb2b414448ddea3311974349a2eab'
+
+
+def file_hash(path):
+    with Path(path).open('rb') as handle:
+        return hashlib.file_digest(handle, 'sha256').hexdigest()
+
+
+def verify_bundle(root, *, full=True):
+    """Require exactly the approved disk, no snapshots. emmc.load_state also hashes every portable layer."""
+    root = Path(root).resolve()
+    manifest = root / 'k706-bundle.json'
+    require(file_hash(manifest) == MANIFEST_SHA256, 'unexpected bundle manifest')
+    data = json.loads(manifest.read_bytes())
+    require(data['state'] == STATE and data['configuration'] == 'A10_EMU' and not data.get('demo')
+            and tuple(data['adaptations']) == ADAPTATIONS and data['boot_files'] == BOOT,
+            'not the approved A10_EMU disk-only bundle')
+    local = root / 'Local'
+
+    def owned(rel):
+        path = local / rel
+        require(path.resolve() == path and path.resolve().is_relative_to(local) and path.is_file(),
+                f'non-local or missing bundle input: {rel}')
+        return path
+
+    layers = data['layers']
+    stamps = {}
+    for i, layer in enumerate(layers):
+        path = owned(layer['relpath'])
+        require(path.stat().st_size == layer['bytes'], f'{path.name}: size mismatch')
+        if full:
+            require(file_hash(path) == layer['bundle_sha256'], f'{path.name}: SHA-256 mismatch')
+        with path.open('rb') as stream:
+            head = stream.read(72)
+            require(head[:4] == b'QFI\xfb' and not struct.unpack_from('>I', head, 60)[0],
+                    'not qcow2 or includes internal snapshots')
+            at, count = struct.unpack_from('>QI', head, 8)
+            require(count <= 1023 and bool(at) == bool(count), 'invalid backing field')
+            stream.seek(at)
+            backing = stream.read(count).decode('utf-8')
+        if i + 1 == len(layers):
+            require(not backing, 'unlisted backing below base')
+        else:
+            require(backing and not Path(backing).is_absolute() and '\\' not in backing
+                    and (path.parent / backing).resolve() == owned(layers[i + 1]['relpath']),
+                    f'{path.name}: backing outside approved chain')
+            stamp = Path(layer['relpath']).with_suffix('.json').as_posix()
+            stamps[stamp] = file_hash(owned(stamp))
+    require(hashlib.sha256(json.dumps(stamps, sort_keys=True).encode()).hexdigest() == METADATA_SHA256,
+            'unexpected layer or state metadata')
+    for rel, digest in data['gpt_sectors'].items():  # includes the original QF05 archive
+        require(file_hash(owned(rel)) == digest, f'{rel}: hash mismatch')
+    for name, digest in data['guest_programs'].items():
+        require(file_hash(owned('k706-qemu/guest/' + name)) == digest, f'{name}: hash mismatch')
+    with zipfile.ZipFile(owned('Firmware.zip')) as archive:
+        for name, digest in BOOT.items():
+            require(hashlib.sha256(archive.read(name)).hexdigest() == digest, f'{name}: SHA-256 mismatch')
+    return {'state': STATE, 'layers': len(layers), 'disk_file_bytes': sum(item['bytes'] for item in layers),
+            'manifest': MANIFEST_SHA256, 'hashed_all_layers': full, 'snapshots': 0}
+
+
+def inherited_policy(state):
+    require(state['configuration'] == 'A10_EMU' and state['graphics'] == 'swiftshader' and
+            state['userdata'] == 'ext4-silent', 'incompatible persistent state')
+    source = state['source']
+    if state['name'] == STATE:
+        require(source['settings'] == {'watchdog_multiplier': 20, 'permctrl_multiplier': 20},
+                'unexpected input TCG policy')
+        return source['settings']
+    require(source.get('profile_variant') == PROFILE and source.get('kvm_timing', {}).get('verified'),
+            'only the approved export or a verified KVM disk may be reused')
+    return source['kvm_timing']['settings']

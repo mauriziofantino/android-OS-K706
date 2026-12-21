@@ -874,11 +874,12 @@ class StockToolTests(unittest.TestCase):
             stock.StockRun('k706', mcu='none', stop_marker='X', save_state='s', demo_snapshot='d-unused-name')
 
     def test_k706_el3_off_contract(self):
-        """k706.c: el3=off drops the secure world, uses QEMU PSCI on the SMC conduit, powers secondaries off,
+        """k706.c: el3=off drops the secure world, uses SMC except under KVM, powers secondaries off,
         sets CNTFRQ only under TCG and builds the GIC without security extensions; el3=on stays the default."""
         machine = (DEV / 'Emulation/QEMU/src/hw/arm/k706.c').read_text(encoding='utf-8')
         self.assertIn('kms->el3 = true;', machine)
-        self.assertIn('"psci-conduit",\n                                    QEMU_PSCI_CONDUIT_SMC', machine)
+        self.assertRegex(machine, r'"psci-conduit",\s*kvm_enabled\(\) \? QEMU_PSCI_CONDUIT_HVC :\s*'
+                                  r'QEMU_PSCI_CONDUIT_SMC, &error_abort')
         self.assertIn('"start-powered-off", n > 0', machine)
         self.assertRegex(machine, r'if \(tcg_enabled\(\)\) \{\s*object_property_set_int\(cpuobj, "cntfrq"')
         self.assertIn('"has-security-extensions", kms->el3', machine)
@@ -1779,8 +1780,8 @@ class GraphicsLabTests(unittest.TestCase):
                           '/lib64/egl/libGLESv1_CM_swiftshader.so', '/lib64/egl/libGLESv2_swiftshader.so'],
                          verification['added'])
         lp = result['changes']['lp_metadata']
-        self.assertEqual([[2983328, 5299128]], lp['after']['system'])                  # = system ext4 size
-        self.assertEqual([[2372352, 610976], [8282456, 114344]], lp['after']['vendor'])
+        self.assertEqual([[2983328, 5299128]], [list(extent) for extent in lp['after']['system']])                  # = system ext4 size
+        self.assertEqual([[2372352, 610976], [8282456, 114344]], [list(extent) for extent in lp['after']['vendor']])
         self.assertEqual(lp['before']['product'], lp['after']['product'])
         self.assertEqual(1, lp['untouched'][0]['slot'])
         self.assertEqual((75147, 90665), (result['changes']['blocks_before'], result['changes']['blocks_after']))

@@ -604,12 +604,13 @@ def newc(name, data, mode, inode):
     return entry + data + b'\0' * (-len(data) % 4)
 
 
-def ramdisk_with_sockbuf(ramdisk):
+def ramdisk_with_sockbuf(ramdisk, *, portable=False):
     """(ramdisk, record): the original gzip cpio unchanged, zero padding to 4 bytes, then a second gzip cpio
     holding /k706-sockbuf (0755). The kernel unpacks concatenated archives in order (zero bytes between them are
     skipped); the boot argument SOCKBUF_BOOTARG makes it the first process."""
     require(ramdisk[:2] == b'\x1f\x8b', 'the original ramdisk is not gzip')
-    binary, stamp = guest.program(SOCKBUF_PROGRAM)
+    load = guest.portable_program if portable else guest.program
+    binary, stamp = load(SOCKBUF_PROGRAM)
     archive = newc(SOCKBUF_VENDOR_BINARY.rsplit('/', 1)[1], binary, 0o100755, 1) + newc('TRAILER!!!', b'', 0, 0)
     compressed = gzip.compress(archive, compresslevel=9, mtime=0)
     require(gzip.decompress(compressed) == archive, 'appended archive does not round-trip')

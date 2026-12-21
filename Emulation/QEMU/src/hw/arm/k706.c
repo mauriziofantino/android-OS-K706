@@ -38,8 +38,8 @@
  *
  * el3=off (needed for HVF and KVM, which run no EL3; also usable with TCG):
  * no secure ROM/RAM/UART/GPIO and no EL3 firmware; QEMU (or the hypervisor)
- * answers PSCI on the SMC conduit of the original DT and returns -1 to other
- * SMCCC calls, as the authored monitor does; CPU 0 enters the kernel at EL1
+ * uses HVC for KVM PSCI; TCG/HVF keep the original SMC conduit. Vendor
+ * SiP calls remain SMCs, not PSCI. CPU 0 enters the kernel at EL1
  * (kernel-entry, x0 = dtb-addr) and the others stay off until PSCI CPU_ON;
  * the GIC has no security extensions; CNTFRQ is set to 26 MHz only under TCG
  * (a hardware accelerator uses the host counter).
@@ -73,6 +73,7 @@
 #include "hw/timer/sprd_systimer.h"
 #include "qobject/qlist.h"
 #include "qom/object.h"
+#include "system/kvm.h"
 #include "system/reset.h"
 #include "system/tcg.h"
 #include "target/arm/cpu.h"
@@ -85,6 +86,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(K706MachineState, K706_MACHINE)
 struct K706MachineState {
     MachineState parent_obj;
     DeviceState *gic;
+    MemoryRegion dram_window;  /* KVM: bounded view of a 6144 MiB allocation */
     bool touch_bridge;
     bool el3;                   /* authored EL3 firmware (-bios); off for HVF/KVM */
     uint64_t kernel_entry;      /* el3=off: PC of CPU 0 at reset */
@@ -137,6 +139,7 @@ struct K706MachineState {
 #define K706_SDHC_VENDOR        (K706_SDHC_EMMC + 0x200)
 #define K706_DRAM               0x80000000ULL
 #define K706_DRAM_MAX           (0x17ffff000ULL)    /* original memory node */
+#define K706_KVM_RAM_ALLOC      (6144ULL * MiB)
 
 #define K706_NUM_SPIS           256
 #define K706_SPI_UART0          2
@@ -162,12 +165,16 @@ static void k706_create_gic(K706MachineState *kms, MemoryRegion *sysmem)
     qdev_prop_set_uint32(kms->gic, "revision", 3);
     qdev_prop_set_uint32(kms->gic, "num-cpu", smp_cpus);
     qdev_prop_set_uint32(kms->gic, "num-irq", K706_NUM_SPIS + GIC_INTERNAL);
-    qdev_prop_set_bit(kms->gic, "has-security-extensions", kms->el3);
+    if (!kvm_irqchip_in_kernel()) {
+        qdev_prop_set_bit(kms->gic, "has-security-extensions", kms->el3);
+    }
     redist_region_count = qlist_new();
     qlist_append_int(redist_region_count, smp_cpus);
     qdev_prop_set_array(kms->gic, "redist-region-count", redist_region_count);
-    object_property_set_link(OBJECT(kms->gic), "sysmem", OBJECT(sysmem),
-                             &error_fatal);
+    if (!kvm_irqchip_in_kernel()) {
+        object_property_set_link(OBJECT(kms->gic), "sysmem", OBJECT(sysmem),
+                                 &error_fatal);
+    }
     gicbus = SYS_BUS_DEVICE(kms->gic);
     sysbus_realize_and_unref(gicbus, &error_fatal);
     sysbus_mmio_map(gicbus, 0, K706_GICD);
@@ -391,7 +398,20 @@ static void k706_init(MachineState *machine)
     MemoryRegion *secure_sysmem = g_new(MemoryRegion, 1);
     unsigned int n;
 
-    if (machine->ram_size > K706_DRAM_MAX) {
+    /* The original DRAM node ends one page short of 6 GiB. Only KVM may
+     * allocate the round number requested by -m 6144M; the final 4 KiB must
+     * never be exposed to a CPU or DMA master, even outside the DTB. */
+    bool limited = kvm_enabled() && machine->ram_size == K706_KVM_RAM_ALLOC;
+
+    if (kvm_enabled() && !kvm_irqchip_in_kernel()) {
+        error_report("k706: KVM requires an in-kernel VGICv3");
+        exit(1);
+    }
+    if (limited && K706_DRAM_MAX % qemu_real_host_page_size()) {
+        error_report("k706: 6144M requires 4 KiB host pages; try -m 4096M");
+        exit(1);
+    }
+    if (machine->ram_size > K706_DRAM_MAX && !limited) {
         error_report("k706: at most 0x%llx bytes of DRAM (original memory node)",
                      (unsigned long long)K706_DRAM_MAX);
         exit(1);
@@ -414,8 +434,11 @@ static void k706_init(MachineState *machine)
     for (n = 0; n < machine->smp.cpus; n++) {
         Object *cpuobj = object_new(machine->cpu_type);
 
-        object_property_set_int(cpuobj, "mp-affinity", (uint64_t)n << 8,
-                                &error_abort);
+        /* KVM reads back MPIDR during realize. The corresponding derived
+         * DTB uses Aff0, not the physical SoC's Aff1, for these 1..8 vCPUs. */
+        uint64_t affinity = kvm_enabled() ? n : (uint64_t)n << 8;
+
+        object_property_set_int(cpuobj, "mp-affinity", affinity, &error_abort);
         if (object_property_find(cpuobj, "has_el3")) {
             object_property_set_bool(cpuobj, "has_el3", kms->el3, &error_fatal);
         }
@@ -426,21 +449,41 @@ static void k706_init(MachineState *machine)
             object_property_set_int(cpuobj, "cntfrq", K706_CNTFRQ_HZ,
                                     &error_abort);
         }
+        if (kvm_enabled() && object_property_find(cpuobj, "pmu")) {
+            /* No PMU device is initialised by this machine. /pmu is disabled. */
+            object_property_set_bool(cpuobj, "pmu", false, &error_fatal);
+        }
         object_property_set_link(cpuobj, "memory", OBJECT(sysmem), &error_abort);
         if (kms->el3) {
             object_property_set_link(cpuobj, "secure-memory",
                                      OBJECT(secure_sysmem), &error_abort);
         } else {
+            /* Like virt without guest EL2. In particular Linux 6.1 KVM
+             * need not implement PSCI over a trapped SMC. */
             object_property_set_int(cpuobj, "psci-conduit",
+                                    kvm_enabled() ? QEMU_PSCI_CONDUIT_HVC :
                                     QEMU_PSCI_CONDUIT_SMC, &error_abort);
             object_property_set_bool(cpuobj, "start-powered-off", n > 0,
                                      &error_abort);
         }
         qdev_realize(DEVICE(cpuobj), NULL, &error_fatal);
+        if (kvm_enabled() && arm_cpu_mp_affinity(ARM_CPU(cpuobj)) != affinity) {
+            error_report("k706: vCPU %u KVM affinity 0x%" PRIx64
+                         " does not match DTB (0x%" PRIx64 ")", n,
+                         arm_cpu_mp_affinity(ARM_CPU(cpuobj)), affinity);
+            exit(1);
+        }
         object_unref(cpuobj);
     }
 
-    memory_region_add_subregion(sysmem, K706_DRAM, machine->ram);
+    if (limited) {
+        memory_region_init_alias(&kms->dram_window, OBJECT(machine),
+                                 "k706.dram-window", machine->ram, 0,
+                                 K706_DRAM_MAX);
+        memory_region_add_subregion(sysmem, K706_DRAM, &kms->dram_window);
+    } else {
+        memory_region_add_subregion(sysmem, K706_DRAM, machine->ram);
+    }
     if (kms->el3) {
         k706_create_secure_devices(secure_sysmem, machine->firmware);
     } else {
@@ -531,7 +574,7 @@ static void k706_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_bool(oc, "el3", k706_get_el3, k706_set_el3);
     object_class_property_set_description(oc, "el3",
         "on (default): authored EL3 firmware from -bios provides PSCI; off: no "
-        "EL3, PSCI from QEMU/the hypervisor on the SMC conduit, kernel entered "
+        "EL3, PSCI via HVC under KVM or SMC otherwise, kernel entered "
         "at EL1 (required by HVF and KVM)");
 }
 

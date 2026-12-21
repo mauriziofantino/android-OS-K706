@@ -81,11 +81,17 @@ def host_identity():
 
 
 def run(options):
-    argv = [sys.executable, '-B', str(DEV / 'Emulation' / 'stock.py'), '--profile', 'k706',
+    is_kvm = options.accel == 'kvm'
+    profile = 'A10_EMU_KVM_GICV3' if is_kvm else 'k706'
+    name = f'kvm3-bench-{time.time_ns()}' if is_kvm else 'bench'
+    archive = DEV / 'Local/k706-qemu/runs' / f'{name}.zip' if is_kvm else VAULT
+    argv = [sys.executable, '-B', str(DEV / 'Emulation' / 'stock.py'), '--profile', profile,
             '--from-state', options.state, '--mcu', 'firmware', '--seconds', str(options.seconds),
             '--smp', str(options.smp), '--mem', str(options.mem), '--display', 'dpu', '--keep-awake',
             '--accel', options.accel, '--qemu-stage', options.qemu_stage, '--stop-marker', DONE_MARKER,
-            '--run-overlay', 'bench.qcow2']
+            '--run-overlay', f'{name}.qcow2']
+    if is_kvm:
+        argv.extend(['--host-cpus', options.host_cpus])
     if options.accel == 'tcg':
         argv.append('--mttcg')
     if options.no_el3:
@@ -102,7 +108,8 @@ def run(options):
               'token': match.group(1) if match else None, 'stdout_tail': child.stdout[-1500:],
               'stderr_tail': child.stderr[-1500:]}
     if record['token']:
-        record['measures'] = measures(record['token'])
+        record['archive'] = str(archive)
+        record['measures'] = measures(record['token'], archive)
     OUT.mkdir(parents=True, exist_ok=True)
     name = f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{platform.system().lower()}-{options.accel}.json"
     (OUT / name).write_text(json.dumps(record, indent=1), encoding='utf-8')
@@ -110,8 +117,8 @@ def run(options):
     return 0 if child.returncode == 0 else 1
 
 
-def measures(token):
-    with zipfile.ZipFile(VAULT) as archive:
+def measures(token, vault=VAULT):
+    with zipfile.ZipFile(vault) as archive:
         def read(member):
             try:
                 return archive.read(token + member).decode('utf-8', 'replace')
@@ -137,7 +144,7 @@ def measures(token):
         timings['emmc-read-16M-MiB-per-s'] = round(16 / timings['emmc-read-16M'], 2)
     boot = {}
     for name, text in DMESG_MARKS.items():
-        for line in result.get('dmesg', []) + read_console_lines(token, text):
+        for line in result.get('dmesg', []) + read_console_lines(token, text, vault):
             found = re.search(r'\[\s*([0-9.]+)\]', line)
             if text in line and found:
                 boot[name] = float(found.group(1))
@@ -154,8 +161,8 @@ def measures(token):
             'el3': result.get('el3')}
 
 
-def read_console_lines(token, text):
-    with zipfile.ZipFile(VAULT) as archive:
+def read_console_lines(token, text, vault=VAULT):
+    with zipfile.ZipFile(vault) as archive:
         try:
             data = archive.read(token + 'console.log').decode('utf-8', 'replace')
         except KeyError:
@@ -188,12 +195,18 @@ def main(argv=None):
     go.add_argument('--no-el3', action='store_true', help='TCG without the EL3 firmware (the HVF/KVM boot path)')
     go.add_argument('--seconds', type=float, default=9000)
     go.add_argument('--smp', type=int, default=4)
-    go.add_argument('--mem', type=int, default=2048)
-    go.add_argument('--qemu-stage', default='bin')
+    go.add_argument('--mem', type=int)
+    go.add_argument('--qemu-stage')
+    go.add_argument('--host-cpus', default='4-7', help='KVM taskset CPU list')
     go.add_argument('--label', default='')
     show = commands.add_parser('report')
     show.add_argument('tokens', nargs='*')
     options = parser.parse_args(argv)
+    if options.command == 'run':
+        is_kvm = options.accel == 'kvm'
+        options.qemu_stage = options.qemu_stage or ('bin-kvm3' if is_kvm else 'bin')
+        if options.mem is None:
+            options.mem = 6144 if is_kvm else 2048
     return run(options) if options.command == 'run' else report(options.tokens)
 
 

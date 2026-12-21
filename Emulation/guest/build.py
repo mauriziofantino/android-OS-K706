@@ -108,10 +108,23 @@ def build(name, force=False):
     return stamp
 
 
+def portable_program(name):
+    """The path in a Windows build receipt is not a path on the receiving host."""
+    if name not in PROGRAMS:
+        raise BuildError(f'unknown guest program {name}')
+    path = OUTPUT / name
+    stamp = json.loads(path.with_suffix('.json').read_text(encoding='utf-8'))
+    data = path.read_bytes()
+    if (stamp.get('program') != name or stamp.get('source_sha256') != sha256((HERE / PROGRAMS[name]).read_bytes())
+            or stamp.get('sha256') != sha256(data) or stamp.get('bytes') != len(data)):
+        raise BuildError(f'{name}: exported source or binary differs from receipt')
+    return data, dict(stamp, path=str(path))
+
+
 def program(name):
     """(bytes, stamp) of a built program, building it when needed."""
     stamp = build(name)
-    data = Path(stamp['path']).read_bytes()
+    data = (OUTPUT / name).read_bytes()
     if sha256(data) != stamp['sha256']:
         raise BuildError(f'{name}: program changed after its stamp')
     return data, stamp
