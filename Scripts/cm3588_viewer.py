@@ -16,7 +16,12 @@ threads pinned on 4-7. Standard library and tkinter; Pillow when present.
 From SSH on the CM3588:
     python3 Scripts/cm3588_viewer.py --launch     find the desktop session, start detached
     python3 Scripts/cm3588_viewer.py --stop
-Keys: F11 full screen, Esc window, R replay at guest-time pace, + / - replay speed, L live, Q quit.
+Keys: F11 full screen, Esc window, R replay at guest-time pace, + / - replay speed, L live, O rotation, Q quit.
+
+The K706 panel is a 720x1280 portrait panel mounted turned: QF composes the UI already rotated
+(persist.sys.qf.sf.hwrotation=90). A portrait scan-out is therefore shown turned 90 degrees
+counter-clockwise, as the radio shows it (1280x720); a run with sprd-dpu console-rotation=90 is
+already landscape and is shown as it is. Clicks are mapped back to panel coordinates.
 """
 from __future__ import annotations
 
@@ -69,6 +74,18 @@ PHASES = {
     'watch': 'osservazione con display, fuori dai gate',
 }
 MAX_LINES = 3000
+ROTATIONS = ('auto', 0, 90)                 # degrees counter-clockwise; auto = 90 for a portrait scan-out
+
+
+def view_rotation(setting, width, height):
+    return (90 if height > width else 0) if setting == 'auto' else setting
+
+
+def to_panel(rotation, width, height, x, y):
+    """Panel pixel under point (x, y) of the shown image (rotation counter-clockwise, panel width x height)."""
+    if rotation == 90:
+        x, y = width - 1 - y, x
+    return min(width - 1, max(0, int(x))), min(height - 1, max(0, int(y)))
 
 BACKGROUND = '#101418'
 PANEL = '#181d23'
@@ -466,6 +483,7 @@ class Viewer:
         self.photo = None
         self.shown_version = -1
         self.scale, self.offset = 1.0, (0, 0)
+        self.rotation_setting, self.rotation = 'auto', 0
         self.last_render = self.last_slow = self.last_status = 0.0
         self.problem = None
         self.closing = False
@@ -494,7 +512,8 @@ class Viewer:
                             ('<q>', self.quit), ('<Q>', self.quit), ('<r>', self.start_replay),
                             ('<R>', self.start_replay), ('<l>', self.go_live), ('<L>', self.go_live),
                             ('<plus>', self.faster), ('<KP_Add>', self.faster),
-                            ('<minus>', self.slower), ('<KP_Subtract>', self.slower)):
+                            ('<minus>', self.slower), ('<KP_Subtract>', self.slower),
+                            ('<o>', self.cycle_rotation), ('<O>', self.cycle_rotation)):
             self.root.bind(key, action)
         self.root.protocol('WM_DELETE_WINDOW', self.quit)
         signal.signal(signal.SIGTERM, self.on_signal)
@@ -682,11 +701,15 @@ class Viewer:
         area_w, area_h = self.screen.winfo_width(), self.screen.winfo_height()
         if area_w < 16 or area_h < 16:
             return
-        scale = min(area_w / width, area_h / height)
+        self.rotation = view_rotation(self.rotation_setting, width, height) if self.Image is not None else 0
+        shown_w, shown_h = (height, width) if self.rotation == 90 else (width, height)
+        scale = min(area_w / shown_w, area_h / shown_h)
         if self.Image is not None:
-            target = (max(1, round(width * scale)), max(1, round(height * scale)))
+            target = (max(1, round(shown_w * scale)), max(1, round(shown_h * scale)))
             image = self.Image.frombuffer('RGB', (width, height), data, 'raw', 'BGRX', 0, 1)
-            if target != (width, height):
+            if self.rotation == 90:
+                image = image.transpose(getattr(self.Image, 'Transpose', self.Image).ROTATE_90)
+            if target != (shown_w, shown_h):
                 resample = getattr(self.Image, 'Resampling', self.Image).BILINEAR
                 image = image.resize(target, resample)
             self.photo = self.ImageTk.PhotoImage(image)
@@ -707,9 +730,13 @@ class Viewer:
         if self.frame is None or self.vnc is None:
             return
         width, height, _ = self.frame
-        x = min(width - 1, max(0, int((event.x - self.offset[0]) / self.scale)))
-        y = min(height - 1, max(0, int((event.y - self.offset[1]) / self.scale)))
+        x, y = to_panel(self.rotation, width, height, (event.x - self.offset[0]) / self.scale,
+                        (event.y - self.offset[1]) / self.scale)
         self.vnc.pointer(x, y, buttons)
+
+    def cycle_rotation(self, event=None):
+        self.rotation_setting = ROTATIONS[(ROTATIONS.index(self.rotation_setting) + 1) % len(ROTATIONS)]
+        self.render()
 
     # ---- panels ----------------------------------------------------------------------------------------
     def run_folder(self):
@@ -790,6 +817,8 @@ class Viewer:
             parts.append('schermo radio: VNC disattivato')
         else:
             size = f' {self.vnc.width}×{self.vnc.height}' if self.vnc.connected else ''
+            if self.vnc.connected and self.rotation:
+                size += f', mostrato ruotato di {self.rotation}° come sulla radio (O)'
             parts.append(f'schermo radio (VNC {self.vnc.host}:{self.vnc.port}): {self.vnc.state}{size}')
         newest_folder, newest = self.newest_report()
         if newest and newest_folder != folder:

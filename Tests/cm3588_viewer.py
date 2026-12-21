@@ -63,6 +63,32 @@ class BootLogTest(unittest.TestCase):
         self.assertEqual('01:05', viewer.wall_time(65.9))
 
 
+class RotationTest(unittest.TestCase):
+    def test_portrait_panel_is_shown_like_the_radio(self):
+        self.assertEqual(90, viewer.view_rotation('auto', 720, 1280))
+        self.assertEqual(0, viewer.view_rotation('auto', 1280, 720))     # console-rotation=90 already
+        self.assertEqual(0, viewer.view_rotation(0, 720, 1280))
+        # Shown image 1280x720 (panel turned counter-clockwise): its top-left corner is the panel's
+        # top-right pixel and its bottom-left corner the panel's top-left one.
+        self.assertEqual((719, 0), viewer.to_panel(90, 720, 1280, 0, 0))
+        self.assertEqual((0, 0), viewer.to_panel(90, 720, 1280, 0, 719))
+        self.assertEqual((0, 1279), viewer.to_panel(90, 720, 1280, 1279, 719))
+        self.assertEqual((10, 20), viewer.to_panel(0, 720, 1280, 10.7, 20.2))
+        self.assertEqual((719, 1279), viewer.to_panel(0, 720, 1280, 5000, 5000))
+
+    def test_rotation_matches_pillow(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest('Pillow not installed')
+        panel = Image.new('RGB', (4, 6))
+        panel.putpixel((3, 0), (255, 0, 0))                              # panel top-right
+        shown = panel.transpose(getattr(Image, 'Transpose', Image).ROTATE_90)
+        self.assertEqual((6, 4), shown.size)
+        self.assertEqual((255, 0, 0), shown.getpixel((0, 0)))
+        self.assertEqual((3, 0), viewer.to_panel(90, 4, 6, 0, 0))
+
+
 class FollowerReplayTest(unittest.TestCase):
     def test_follows_newest_run_and_growth(self):
         with tempfile.TemporaryDirectory() as folder:
