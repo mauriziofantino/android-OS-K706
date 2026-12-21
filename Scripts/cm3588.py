@@ -54,6 +54,8 @@ FRAMEWORK = (
     r'dumpsys SurfaceFlinger --list | head -25; cat /proc/uptime'
 )
 
+BOOTANIM = r'echo K3_BOOTANIM $(getprop init.svc.bootanim) nobootanimation=$(getprop debug.sf.nobootanimation)'
+
 
 def commands(phase):
     probes = [IRQ + '; sleep 3; ' + IRQ]
@@ -61,8 +63,8 @@ def commands(phase):
         probes += [ELF32, 'cat /proc/mounts | grep -E "dm-|mmcblk0"; ' + SERVICES]
     if phase in ('p3', 'p4'):
         probes.append('until [ "$(getprop init.svc.surfaceflinger)" = running ]; do sleep 2; done; '
-                      'sleep 5; ' + SERVICES + '; ' + IRQ)
-        probes.append('sleep 10; ' + SERVICES + '; dumpsys SurfaceFlinger --list | head -25')
+                      'sleep 5; ' + SERVICES + '; ' + BOOTANIM + '; ' + IRQ)
+        probes.append('sleep 10; ' + SERVICES + '; ' + BOOTANIM + '; dumpsys SurfaceFlinger --list | head -25')
     if phase == 'p4':
         probes.append('until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 5; done; ' + FRAMEWORK)
         probes.append('sleep 10; ' + FRAMEWORK)
@@ -79,14 +81,14 @@ def make_command(args, overlay):
            '--mcu', 'firmware', '--smp', str(args.smp), '--mem', str(args.mem), '--from-state', args.state,
            '--run-overlay', overlay, '--seconds', str(seconds), '--display', 'dpu' if screen else 'none',
            '--dpu-refresh-hz', str(args.hz if screen else 0), '--watchdog-multiplier', str(args.watchdog),
-           '--permctrl-multiplier', str(args.permission)]
+           '--permctrl-multiplier', str(args.permission), '--kvm-bootanimation', args.bootanimation]
     for text in commands(phase):
         cmd.extend(['--console-cmd', text])
     if screen:
         for instant in sorted({seconds // 3, seconds // 2, max(1, seconds - 10)}):
             cmd.extend(['--screendump-at', str(instant)])
-    if phase == 'p4':
-        cmd.extend(['--vnc', f'127.0.0.1:{args.vnc_display}'])
+    if screen:
+        cmd.extend(['--vnc', f'127.0.0.1:{args.vnc_display}'])     # loopback only: Scripts/cm3588_viewer.py
     if args.save_state:
         kvm.require(phase == 'p4' and re.fullmatch('kvm3-[a-z0-9-]{1,40}', args.save_state), 'p4 disk names: kvm3-...')
         cmd.extend(['--save-state', args.save_state])
@@ -165,6 +167,11 @@ def evaluate(phase, smp, result, console, screens):
         checks['DPU INTID 59'] = any(sum(row) for row in irqs.get('59', []))
         checks['SurfaceFlinger PID'] = bool(re.search(r'^K3_PIDS [1-9]\d* [1-9]\d* [1-9]\d*$', transcript, re.M))
         checks['32-bit zygote process'] = bool(re.search(r'^K3_ZYGOTE \S*/app_process32$', transcript, re.M))
+        boot = (result.get('kvm_timing') or {}).get('bootanimation') or {}
+        states = re.findall(r'^K3_BOOTANIM (\w*) nobootanimation=(\S*)\s*$', transcript, re.M)
+        checks['bootanimation as configured'] = bool(states) and (
+            all(flag == '' for _, flag in states) and any(state == 'running' for state, _ in states)
+            if boot.get('enabled') else all(flag == '1' for _, flag in states))
     if phase == 'p4':
         for key in ['SYSTEM_SERVER', 'SYSUI']:
             pids = re.findall(r'^K3_' + key + r' ([1-9]\d*)$', transcript, re.M)
@@ -288,6 +295,7 @@ def run_phase(args, folder):
 def parameters(args):
     return {'host_cpus': args.host_cpus, 'smp': args.smp, 'memory_mib': args.mem, 'dpu_hz': args.hz,
             'state': args.state, 'watchdog': args.watchdog, 'permission': args.permission,
+            'bootanimation': args.bootanimation,
             'kernel_host': platform.release(), 'qemu': kvm.file_hash(QEMU), 'qemu_img': kvm.file_hash(IMG),
             'commit': subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()}
 
@@ -325,6 +333,8 @@ def cli(argv=None):
     parser.add_argument('--watchdog', type=float, default=1.0)
     parser.add_argument('--permission', type=float, default=1.0)
     parser.add_argument('--vnc-display', type=int, default=0)
+    parser.add_argument('--bootanimation', choices=('on', 'off'), default='on',
+                        help='original bootanimation (default) or W-47 B debug.sf.nobootanimation=1')
     parser.add_argument('--save-state', help='optional KVM-only disk, not a RAM snapshot')
     return parser.parse_args(argv)
 

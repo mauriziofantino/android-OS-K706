@@ -52,6 +52,12 @@ class KvmContracts(unittest.TestCase):
         self.assertEqual('hvc', report['psci'])
         self.assertEqual('smc', fdt.Tree.parse(original).find('/psci').text('method'))
         self.assertEqual(tree.find(kvm.GIC).props, fdt.Tree.parse(original).find(kvm.GIC).props)
+        self.assertEqual('/soc', report['dma_coherent'])
+        self.assertTrue(tree.find('/soc').has('dma-coherent'))
+        self.assertFalse(fdt.Tree.parse(original).find('/soc').has('dma-coherent'))
+        tree.find('/soc').delete('dma-coherent')
+        with self.assertRaisesRegex(ValueError, 'dma-coherent'):
+            kvm.validate_tree(tree.serialize(), original, 4, 6144)
 
     def test_invalid_topology_controller_timer_or_clock(self):
         for path, field, value in [('/cpus/cpu@1', 'reg', [1, 1]), ('/cpus/cpu@3', 'reg', [0, 0x300]),
@@ -158,11 +164,43 @@ class KvmContracts(unittest.TestCase):
             cmd = ctl.make_command(ctl.cli([p]), 'kvm3-test.qcow2')
             for key, value in [('--host-cpus', '4-7'), ('--mem', '6143'), ('--smp', '4'),
                                ('--accel', 'kvm'), ('--watchdog-multiplier', '1.0'),
-                               ('--permctrl-multiplier', '1.0'), ('--qemu-stage', 'bin-kvm3')]:
+                               ('--permctrl-multiplier', '1.0'), ('--qemu-stage', 'bin-kvm3'),
+                               ('--kvm-bootanimation', 'on')]:
                 self.assertEqual(value, cmd[cmd.index(key) + 1])
             self.assertEqual(p in ('p3', 'p4'), 'dpu' in cmd)
-            self.assertEqual(p == 'p4', '--vnc' in cmd)
+            self.assertEqual(p in ('p3', 'p4'), '--vnc' in cmd)
+            if '--vnc' in cmd:
+                self.assertEqual('127.0.0.1:0', cmd[cmd.index('--vnc') + 1])
             self.assertNotIn('--demo-snapshot', cmd)
+            off = ctl.make_command(ctl.cli([p, '--bootanimation', 'off']), 'kvm3-test.qcow2')
+            self.assertEqual('off', off[off.index('--kvm-bootanimation') + 1])
+
+    def test_bootanimation_is_the_original_unless_requested(self):
+        on = kvm_timing.plan_bootanimation(kvm_timing.BOOTANIM_OFF, True)
+        self.assertEqual(kvm_timing.BOOTANIM_ON, on)
+        self.assertEqual(1, sum(a != b for a, b in zip(kvm_timing.BOOTANIM_OFF, on)))
+        self.assertIn(b'\n#   setprop debug.sf.nobootanimation 1\n', on)
+        self.assertNotIn(b'\n    setprop', on)
+        self.assertEqual(on, kvm_timing.plan_bootanimation(on, True))
+        self.assertEqual(kvm_timing.BOOTANIM_OFF, kvm_timing.plan_bootanimation(on, False))
+        with self.assertRaisesRegex(ValueError, 'bootanim-off rc'):
+            kvm_timing.plan_bootanimation(b'on early-init\n', True)
+
+    def test_bootanimation_check_follows_the_setting(self):
+        enabled = {'kvm_timing': {'bootanimation': {'enabled': True}}}
+        disabled = {'kvm_timing': {'bootanimation': {'enabled': False}}}
+        running = 'K3_BOOTANIM running nobootanimation=\nK3_BOOTANIM stopped nobootanimation=\n'
+        off = 'K3_BOOTANIM stopped nobootanimation=1\n'
+
+        def check(result, transcript):
+            return ctl.evaluate('p3', 4, result, transcript, {})['checks']['bootanimation as configured']
+
+        self.assertTrue(check(enabled, running))
+        self.assertFalse(check(disabled, running))
+        self.assertTrue(check(disabled, off))
+        self.assertFalse(check(enabled, off))
+        self.assertFalse(check(enabled, '\n'.join(ctl.commands('p3'))))
+        self.assertFalse(check(enabled, 'K3_BOOTANIM stopped nobootanimation=\n'))
 
     def test_gate_invalidates_new_failed_attempt(self):
         def result(phase, ok):
@@ -264,9 +302,14 @@ class ExportTests(unittest.TestCase):
                 emmc.overlay_on(disk, self.top)
                 old = dict.fromkeys(kvm_timing.SITES, 20)
                 opts = {} if factor == 1 else dict.fromkeys(kvm_timing.SITES, factor)
-                result = kvm_timing.apply(disk, opts, old, root=base)
-                self.assertEqual(0 if factor == 20 else 3, result['written_blocks'])
+                # Bootanimation on only at 1x: at 20x the overlay must stay fresh for the refusal below.
+                result = kvm_timing.apply(disk, opts, old, root=base, bootanimation=factor == 1)
+                self.assertEqual((0 if factor == 20 else 3) + (factor == 1), result['written_blocks'])
                 self.assertEqual(expected, [v['effective_ms'] for v in result['files'].values()])
+                boot = result['bootanimation']
+                self.assertEqual((factor == 1, int(factor == 1)), (boot['enabled'], boot['changed_bytes']))
+                wanted = kvm_timing.BOOTANIM_ON if factor == 1 else kvm_timing.BOOTANIM_OFF
+                self.assertEqual(kvm_timing.digest(wanted), boot['after_sha256'])
                 if factor == 1:
                     for item in result['files'].values():
                         self.assertEqual(item['original_sha256'], item['after_sha256'])

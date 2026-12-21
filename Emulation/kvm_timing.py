@@ -2,7 +2,9 @@
 
 Recognise the existing W-43 and W-47 A sites using the original file digests, undo the
 TCG-specific MOVZ immediates, then apply the explicitly selected factors in a fresh
-run overlay. Only the three verified ext4 blocks may differ; no host LLVM needed.
+run overlay. W-47 B (bootanim-off) was a TCG measure too: with bootanimation on, its
+testbench rc line becomes a comment of the same length and the original bootanimation
+runs. Only these verified ext4 blocks (at most four) may differ; no host LLVM needed.
 """
 from __future__ import annotations
 
@@ -28,6 +30,20 @@ SITES = {
 }
 
 
+# W-47 B: the rc exists only in the A10_EMU layer. Commenting its one line leaves
+# debug.sf.nobootanimation unset, as in the original firmware.
+BOOTANIM_PATH = a.BOOTANIM_VENDOR_RC
+BOOTANIM_OFF = a.BOOTANIM_RC.encode('ascii')
+BOOTANIM_LINE = f'    setprop {a.BOOTANIM_PROPERTY} 1\n'.encode('ascii')
+BOOTANIM_ON = BOOTANIM_OFF.replace(BOOTANIM_LINE, b'#' + BOOTANIM_LINE[1:])
+require(BOOTANIM_OFF.count(BOOTANIM_LINE) == 1 and len(BOOTANIM_ON) == len(BOOTANIM_OFF), 'unexpected W-47 B rc')
+
+
+def plan_bootanimation(content, enabled):
+    require(content in (BOOTANIM_OFF, BOOTANIM_ON), f'{BOOTANIM_PATH}: not the A10_EMU bootanim-off rc')
+    return BOOTANIM_ON if enabled else BOOTANIM_OFF
+
+
 def policy(settings=None):
     settings = settings or {}
     require(not (settings.keys() - SITES.keys()), 'unexpected KVM timing setting')
@@ -40,10 +56,10 @@ def policy(settings=None):
     return result
 
 
-def system_view(disk):
-    """Use the actual GPT + both LP slot-0 copies, not Windows paths or offsets from a stamp."""
+def logical_view(disk, name):
+    """One logical partition of super from the actual GPT + both LP slot-0 copies, not Windows paths or offsets."""
     _, partitions = emmc.layout()
-    first, last = next((i, j) for i, j, name in partitions if name == 'super')
+    first, last = next((i, j) for i, j, label in partitions if label == 'super')
     base = 2 * emmc.BOOT_PART + first * 512
     geometry = lpmeta.read_geometry(disk.read(base, lpmeta.RESERVED + 2 * lpmeta.GEOMETRY_SIZE))
     offsets = lpmeta.slot_offsets(geometry)
@@ -51,17 +67,23 @@ def system_view(disk):
     meta = lpmeta.parse(head, offsets[0])
     require(meta == lpmeta.parse(head, offsets[geometry['metadata_slot_count']]), 'LP copies disagree')
     lpmeta.validate(meta)
-    extents = lpmeta.partition_extents(meta, 'system')
-    require(extents == [(2983328, 5299128)], 'unexpected A10_EMU system extent')
+    extents = lpmeta.partition_extents(meta, name)
+    require(len(extents) == 1, f'unexpected A10_EMU {name} extents')
     sector, count = extents[0]
-    require(sector + count <= last - first + 1, 'system outside super')
+    require(sector + count <= last - first + 1, f'{name} outside super')
     origin = base + sector * 512
 
     def read_block(index):
-        require(0 <= index < count // 8, 'system block out of bounds')
+        require(0 <= index < count // 8, f'{name} block out of bounds')
         return disk.read(origin + index * a.BLOCK, a.BLOCK)
 
-    return ext4edit.Ext4(read_block), origin
+    return ext4edit.Ext4(read_block), origin, extents
+
+
+def system_view(disk):
+    system, origin, extents = logical_view(disk, 'system')
+    require(extents == [(2983328, 5299128)], 'unexpected A10_EMU system extent')
+    return system, origin
 
 
 def digest(data):
@@ -85,7 +107,7 @@ def plan_file(content, key, factor, inherited):
                       'offsets': [offset for offset, _ in sites]}
 
 
-def apply(overlay, settings, inherited, *, root):
+def apply(overlay, settings, inherited, *, root, bootanimation=True):
     """Only write newly created run overlays, never a backing or a reusable state."""
     overlay = Path(overlay).resolve()
     require(overlay.parent == Path(root).resolve() and overlay.name.startswith('kvm3-') and
@@ -112,6 +134,22 @@ def apply(overlay, settings, inherited, *, root):
                 block[within:within + 4] = tuned[offset:offset + 4]
                 if block != system.block(index):
                     writes[pos] = block
+        vendor, vendor_origin, _ = logical_view(disk, 'vendor')
+        content = vendor.read(vendor.inode(vendor.lookup(BOOTANIM_PATH)))
+        wanted = plan_bootanimation(content, bootanimation)
+        changed = [i for i in range(len(content)) if content[i] != wanted[i]]
+        if changed:
+            index = a.file_block(vendor, BOOTANIM_PATH, changed[0])
+            require(all(a.file_block(vendor, BOOTANIM_PATH, i) == index for i in changed), 'unexpected rc layout')
+            pos = vendor_origin + index * a.BLOCK
+            require(pos not in writes, 'rc block overlaps a timing block')
+            block = bytearray(vendor.block(index))
+            for i in changed:
+                block[i % a.BLOCK] = wanted[i]
+            writes[pos] = block
+        boot = {'path': '/vendor' + BOOTANIM_PATH, 'enabled': bool(bootanimation),
+                'property': f'{a.BOOTANIM_PROPERTY} ' + ('unset (original)' if bootanimation else '= 1 (W-47 B)'),
+                'before_sha256': digest(content), 'after_sha256': digest(wanted), 'changed_bytes': len(changed)}
     with tempfile.TemporaryDirectory(dir=overlay.parent) as tmp:
         raw = Path(tmp) / 'timing.raw'
         for pos, block in sorted(writes.items()):
@@ -123,6 +161,9 @@ def apply(overlay, settings, inherited, *, root):
         for record in files.values():
             actual = system.read(system.inode(system.lookup(record['path'])))
             require(digest(actual) == record['after_sha256'], 'AOT read-back mismatch')
+        vendor, _, _ = logical_view(disk, 'vendor')
+        require(digest(vendor.read(vendor.inode(vendor.lookup(BOOTANIM_PATH)))) == boot['after_sha256'],
+                'bootanimation rc read-back mismatch')
         # A partial write may allocate a full qcow2 cluster. Verify every
         # allocated guest byte outside the intended blocks against its parent.
         seen = set()
@@ -138,4 +179,5 @@ def apply(overlay, settings, inherited, *, root):
                     seen.add(pos)
             require(disk.read(start, size) == expected, 'unexpected change next to timing data')
         require(seen == writes.keys(), 'qemu-img map differs from intended timing changes')
-    return {'settings': chosen, 'files': files, 'written_blocks': len(writes), 'verified': True}
+    return {'settings': chosen, 'files': files, 'bootanimation': boot, 'written_blocks': len(writes),
+            'verified': True}

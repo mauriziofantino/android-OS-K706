@@ -81,8 +81,15 @@ def adapt_tree(tree, smp, edits):
     psci = tree.find('/psci')
     require(psci.text('method') == 'smc', 'unexpected original PSCI method')
     psci.set('method', 'hvc')
+    soc = tree.find('/soc')
+    require(soc is not None, 'missing /soc')
+    soc.set('dma-coherent', b'')
     edits.append('/cpus: KVM Aff0 = vCPU index; preserve CPU phandles, compatible and capacity')
     edits.append('/psci: smc -> hvc (KVM, no guest EL2/EL3); vendor SiP instructions unchanged')
+    edits.append('/soc: dma-coherent (KVM): every bus master below /soc is a QEMU model that reads and writes guest '
+                 'RAM through a cacheable host mapping, and the A76/A55 host has no FEAT_S2FWB, so a non-cacheable '
+                 'guest DMA mapping can see stale lines (eMMC ADMA2 descriptors: no partition table, p1 '
+                 '1797866483021437125). Kernel and drivers unchanged; they keep their mappings cacheable')
 
 
 def validate_tree(blob, original, smp, mib):
@@ -99,6 +106,8 @@ def validate_tree(blob, original, smp, mib):
     require(timer.cells('interrupts') == TIMER_PPI and not timer.has('clock-frequency') and
             timer.text('status') != 'disabled', 'architectural timer must use CNTFRQ and original PPIs')
     require(tree.find('/pmu').text('status') == 'disabled', 'DT PMU must be disabled')
+    require(tree.find('/soc').has('dma-coherent') and not before.find('/soc').has('dma-coherent'),
+            'KVM DMA masters below /soc must be dma-coherent')
     psci = tree.find('/psci')
     require(psci.text('method') == 'hvc' and psci.get('compatible') == before.find('/psci').get('compatible')
             and psci.text('status') != 'disabled', 'expected KVM PSCI via HVC')
@@ -122,7 +131,7 @@ def validate_tree(blob, original, smp, mib):
             else:
                 old = before.find(path)
                 require(old and old.get('interrupts') == node.get('interrupts'), f'unexpected IRQ change: {path}')
-    return {'profile': PROFILE, 'gic_version': 3, 'psci': 'hvc', 'pmu': False,
+    return {'profile': PROFILE, 'gic_version': 3, 'psci': 'hvc', 'pmu': False, 'dma_coherent': '/soc',
             'mpidr': list(range(smp)), 'memory_bytes': size, 'counter': 'CNTFRQ_EL0 (measure on guest)'}
 
 

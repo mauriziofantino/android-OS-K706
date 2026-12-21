@@ -203,8 +203,12 @@ class StockRun:
                  mcu='none', userdata='ext4', mttcg=False, console_commands=(), console_trigger='console:/',
                  display='dpu', graphics='mali', screendumps=(), from_state=None, save_state=None, adapt=(),
                  adapt_settings=None, demo_snapshot=None, demo_snapshot_at=None, run_overlay=None,
-                 accel='tcg', el3=True, stop_marker=None, dpu_refresh_hz=0, host_cpus=None, vnc=None):
+                 accel='tcg', el3=True, stop_marker=None, dpu_refresh_hz=0, host_cpus=None, vnc=None,
+                 kvm_bootanimation=True):
         self.kvm3 = profile == kvm3.PROFILE
+        self.kvm_bootanimation = bool(kvm_bootanimation)
+        if not self.kvm3 and not self.kvm_bootanimation:
+            raise ValueError('--kvm-bootanimation off applies only to A10_EMU_KVM_GICV3')
         if self.kvm3:
             if accel != 'kvm' or icount or mttcg or demo_snapshot or demo_snapshot_at or adapt or not from_state:
                 raise ValueError('A10_EMU_KVM_GICV3 requires KVM and an approved disk: no TCG, demo or new layer')
@@ -570,7 +574,8 @@ class StockRun:
                     self.overlay = K706_RUNS / overlay_name
                     emmc.qemu_img('create', '-f', 'qcow2', '-F', 'qcow2', '-b', self.state['image'], self.overlay)
                     result['kvm_timing'] = kvm_timing.apply(self.overlay, self.adapt_settings,
-                                                           self.inherited, root=K706_RUNS)
+                                                           self.inherited, root=K706_RUNS,
+                                                           bootanimation=self.kvm_bootanimation)
                     result['adaptations'] = {'configuration': self.configuration,
                                              'adaptations': list(self.adaptations), 'via_state': self.state['name']}
                 elif self.from_state:
@@ -1099,6 +1104,9 @@ def main():
     parser.add_argument('--mem', type=int)
     parser.add_argument('--host-cpus', help='KVM host taskset CPU list (default 4-7)')
     parser.add_argument('--vnc', help='KVM only: 127.0.0.1:N over an SSH tunnel')
+    parser.add_argument('--kvm-bootanimation', choices=('on', 'off'), default='on',
+                        help='KVM only: on (default) runs the original bootanimation by commenting the W-47 B rc '
+                             'line in the fresh run overlay; off keeps debug.sf.nobootanimation=1')
     parser.add_argument('--icount', action='store_true',
                         help='deterministic instruction counting (virtual time, idle skipped)')
     parser.add_argument('--determinism', action='store_true',
@@ -1221,7 +1229,8 @@ def main():
                    demo_snapshot=options.demo_snapshot, demo_snapshot_at=options.demo_snapshot_at,
                    run_overlay=options.run_overlay, accel=options.accel, el3=not options.no_el3,
                    stop_marker=options.stop_marker, dpu_refresh_hz=options.dpu_refresh_hz,
-                   host_cpus=options.host_cpus, vnc=options.vnc)
+                   host_cpus=options.host_cpus, vnc=options.vnc,
+                   kvm_bootanimation=options.kvm_bootanimation == 'on' or not on_kvm)
     with KeepAwake(options.keep_awake) as awake:
         run.keep_awake = awake.active
         result = run.run()
