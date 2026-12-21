@@ -202,7 +202,7 @@ class StockRun:
                  mcu='none', userdata='ext4', mttcg=False, console_commands=(), console_trigger='console:/',
                  display='dpu', graphics='mali', screendumps=(), from_state=None, save_state=None, adapt=(),
                  adapt_settings=None, demo_snapshot=None, demo_snapshot_at=None, run_overlay=None,
-                 accel='tcg', el3=True, stop_marker=None, dpu_refresh_hz=0):
+                 accel='tcg', el3=True, stop_marker=None, dpu_refresh_hz=0, gic_version=3, vnc=None):
         if profile not in ('vsm', 'no-monitor', 'k706'):
             raise ValueError(profile)
         if accel not in ACCELERATORS:
@@ -216,6 +216,19 @@ class StockRun:
         if not el3 and profile != 'k706':
             raise ValueError('el3=off needs --profile k706')
         self.accel, self.el3 = accel, bool(el3)
+        if gic_version not in (2, 3):
+            raise ValueError('--gic-version must be 3 (default, original) or 2 (experimental)')
+        if gic_version == 2 and (profile != 'k706' or self.el3):
+            raise ValueError('--gic-version 2 needs --profile k706 with --no-el3 or a hardware accelerator')
+        if gic_version == 2 and smp > 8:
+            raise ValueError('--gic-version 2 supports at most 8 CPUs')
+        self.gic_version = gic_version                  # 2: EXPERIMENTAL GICv2 (Raspberry Pi 4 KVM), A10_EMU only
+        if gic_version == 2 and demo_snapshot:
+            raise ValueError('demo snapshots of the GICv2 profile are not supported (Emulation/demo.py resumes '
+                             'the GICv3 machine with EL3 under TCG)')
+        if vnc is not None and not re.fullmatch(r'(127\.0\.0\.1|localhost):\d{1,2}', vnc):
+            raise ValueError('--vnc takes 127.0.0.1:N (reach it through an SSH tunnel; never a public address)')
+        self.vnc = vnc
         if stop_marker is not None and demo_snapshot:
             raise ValueError('--stop-marker and --demo-snapshot both end the run at a console marker; choose one')
         self.stop_marker = stop_marker                  # ends the run when the console prints it (benchmarks)
@@ -254,6 +267,11 @@ class StockRun:
         self.configuration = 'A10_EMU' if self.adaptations else 'STOCK'
         if self.dpu_refresh_hz and not self.adaptations:
             raise ValueError('--dpu-refresh-hz is an A10_EMU bench setting; STOCK keeps the panel timing')
+        if self.gic_version == 2 and not self.adaptations:
+            raise ValueError('--gic-version 2 is an experimental A10_EMU profile; STOCK keeps the original GICv3')
+        self.profile_variant = None
+        if self.gic_version == 2:
+            self.profile_variant = 'A10_EMU_PI4_KVM_GICV2' if accel == 'kvm' else f'A10_EMU_GICV2_{accel.upper()}'
         self.mttcg = mttcg
         self.console_commands, self.console_trigger, self.console_tap = tuple(console_commands), console_trigger, None
         self.profile, self.seconds, self.smp, self.mem, self.cpu = profile, seconds, smp, mem, cpu
@@ -320,6 +338,12 @@ class StockRun:
         edits.append('/chosen: bootargs and linux,initrd-start/end')
         return tree.serialize(), edits
 
+    def dtb_profile(self):
+        """Name of the DTB contract of this run (check_k706_dtb)."""
+        if self.gic_version == 2:
+            return 'A10_EMU/KVM/GICv2' if self.accel == 'kvm' else 'A10_EMU/TCG/GICv2'
+        return 'A10_EMU/GICv3' if self.adaptations else 'STOCK/GICv3'
+
     def argv(self):
         timing = ['-icount', 'shift=0,align=off,sleep=off'] if self.icount else []
         if self.accel == 'tcg':
@@ -339,12 +363,15 @@ class StockRun:
             if self.dpu_refresh_hz:
                 handoff += ['-global', f'sprd-dpu-r4p0.refresh-hz={self.dpu_refresh_hz}']
             machine = 'k706,touch-bridge=on' if self.touch_bridge else 'k706'
+            if self.gic_version == 2:
+                machine += ',gic-version=2'
             firmware = ['-bios', 'vsm.bin']
             if not self.el3:
                 machine += f',el3=off,kernel-entry={K706_KERNEL:#x},dtb-addr={K706_DTB:#x}'
                 firmware = []
+            remote = ['-vnc', self.vnc] if self.vnc else []      # display of the DPU console for an SSH tunnel
             return [K706_QEMU, '-machine', machine, *common, *firmware,
-                    *handoff,
+                    *handoff, *remote,
                     '-device', f'loader,file=Image,addr={K706_KERNEL:#x},force-raw=on',
                     '-device', f'loader,file=rd.gz,addr={K706_INITRD:#x},force-raw=on',
                     '-device', f'loader,file=board.dtb,addr={K706_DTB:#x},force-raw=on',
@@ -457,7 +484,8 @@ class StockRun:
             'qemu': result.get('qemu'),
             'machine': {'profile': self.profile, 'smp': self.smp, 'mem_mib': self.mem, 'cpu': self.cpu,
                         'mttcg': self.mttcg, 'display': self.display, 'touch_bridge': self.touch_bridge,
-                        'dpu_refresh_hz': self.dpu_refresh_hz,
+                        'dpu_refresh_hz': self.dpu_refresh_hz, 'gic_version': self.gic_version,
+                        'accel': self.accel,
                         'mcu': self.mcu},
             'source': {'token': result.get('token'), 'from_state': self.from_state,
                        'marker_seconds': snapshot.get('marker_seconds'),
@@ -498,7 +526,13 @@ class StockRun:
                 dtb, result['dtb_edits'] = derive_k706_dtb(load_runtime_dtb(self.firmware), self.mem << 20,
                                                            self.smp, len(self.ramdisk), self.display,
                                                            extra_args=self.extra_bootargs,
-                                                           touch_bridge=self.touch_bridge)
+                                                           touch_bridge=self.touch_bridge,
+                                                           gic_version=self.gic_version,
+                                                           kvm_cpu_ids=self.accel == 'kvm')
+                result['dtb_profile'] = check_k706_dtb(dtb, self.dtb_profile(), kvm_cpu_ids=self.accel == 'kvm')
+                result['gic_version'] = self.gic_version
+                if self.profile_variant:
+                    result['profile_variant'] = self.profile_variant
                 result['display'] = self.display
                 if self.ramdisk_record:
                     result['ramdisk'] = self.ramdisk_record
@@ -728,8 +762,14 @@ def k706_bootargs(original, extra=()):
     return ' '.join(kept + ['loglevel=8'] + list(extra))
 
 
-def derive_k706_dtb(original, ram_bytes, smp, initrd_size, display='dpu', extra_args=(), touch_bridge=False):
-    """Original runtime DT adapted to the k706 machine; returns (blob, edits). Private: stays under Local/."""
+def derive_k706_dtb(original, ram_bytes, smp, initrd_size, display='dpu', extra_args=(), touch_bridge=False,
+                    gic_version=3, kvm_cpu_ids=False):
+    """Original runtime DT adapted to the k706 machine; returns (blob, edits). Private: stays under Local/.
+
+    gic_version=2 (EXPERIMENTAL, A10_EMU on GICv2-only KVM hosts): the interrupt controller node becomes a
+    GICv2 at the k706 machine's gic-version=2 addresses (k706_gicv2_node). kvm_cpu_ids: the CPU nodes take the
+    MPIDR that KVM assigns (Aff0 = vCPU index) instead of the original Aff1 = core number (k706_kvm_cpu_ids).
+    The original blob is never modified."""
     tree = fdt.Tree.parse(original)
     edits = []
     root = tree.root
@@ -828,7 +868,120 @@ def derive_k706_dtb(original, ram_bytes, smp, initrd_size, display='dpu', extra_
             node.set('status', 'disabled')
             disabled += 1
     edits.append(f'{disabled} other compatible nodes set status = "disabled" (no model)')
+    if gic_version == 2:
+        k706_gicv2_node(tree, edits)
+    if kvm_cpu_ids:
+        k706_kvm_cpu_ids(tree, edits)
     return tree.serialize(), edits
+
+
+K706_GICD = 0x12000000
+K706_GICR = 0x12040000
+K706_GICC_V2 = 0x12010000          # k706 machine, gic-version=2 only (testbench; the SoC has no GICv2)
+K706_GIC_NODE = '/interrupt-controller@12000000'
+DTB_PROFILES = ('STOCK/GICv3', 'A10_EMU/GICv3', 'A10_EMU/KVM/GICv2', 'A10_EMU/TCG/GICv2')
+
+
+def k706_gicv2_node(tree, edits):
+    """EXPERIMENTAL GICv2 interrupt controller for the k706 machine's gic-version=2 (Linux 4.14 binding
+    arm,gic.txt): compatible arm,gic-400 (matched by the original kernel's GICv2 driver), reg = distributor
+    0x12000000 (4 KiB) + CPU interface 0x12010000 (8 KiB). Kept: node name, phandle, #interrupt-cells = 3 and
+    therefore every SPI/PPI specifier of the original tree (same numbering, same trigger flags; the 4.14 driver
+    ignores the PPI CPU-mask byte). Removed: the GICv3-only redistributor properties and the maintenance
+    interrupt (GICv2 has one only with GICH/GICV, which this machine does not provide). The disabled
+    v2m@0 child stays as it is: the original kernel has no GICv2m support (no gicv2m symbol)."""
+    gic = tree.find(K706_GIC_NODE)
+    if gic.text('compatible') != 'arm,gic-v3':
+        raise ValueError(f'{K706_GIC_NODE}: expected the original arm,gic-v3 node')
+    gic.set('compatible', 'arm,gic-400')
+    gic.set('reg', [0, K706_GICD, 0, 0x1000, 0, K706_GICC_V2, 0, 0x2000])
+    removed = [name for name in ('redistributor-stride', '#redistributor-regions', 'interrupts') if gic.delete(name)]
+    edits.append(f'{K706_GIC_NODE}: EXPERIMENTAL GICv2 (A10_EMU, gic-version=2): compatible arm,gic-v3 -> '
+                 f'arm,gic-400; reg -> GICD {K706_GICD:#x}+0x1000, GICC {K706_GICC_V2:#x}+0x2000 (original GICD '
+                 f'{K706_GICD:#x}+0x20000, GICR {K706_GICR:#x}+0x100000); removed {removed}; phandle, '
+                 '#interrupt-cells and all interrupt specifiers unchanged')
+
+
+def k706_kvm_cpu_ids(tree, edits):
+    """Under KVM the hypervisor gives vCPU n the MPIDR Aff0 = n (QEMU reads it back and cannot choose it), and
+    its in-kernel PSCI finds CPU_ON targets by that MPIDR. The kept CPU nodes cpu@N00 (original Aff1 = core)
+    become cpu@N with reg = N; phandles and properties are kept."""
+    renamed = []
+    for cpu in tree.find('/cpus').children:
+        if not cpu.name.startswith('cpu@'):
+            continue
+        original = int(cpu.name[4:], 16)
+        core = original >> 8
+        if original & 0xff or core > 7:
+            raise ValueError(f'/cpus/{cpu.name}: unexpected original MPIDR')
+        cpu.name = f'cpu@{core:x}'
+        cpu.set('reg', [0, core])
+        renamed.append(f'{original:#x}->{core:#x}')
+    edits.append('/cpus: KVM vCPU ids (MPIDR assigned by KVM, Aff0 = vCPU index): reg ' + ', '.join(renamed))
+
+
+def check_k706_dtb(blob, profile, kvm_cpu_ids=None):
+    """Validate a derived k706 DTB against one named testbench profile; raises ValueError listing every failed
+    check. The original-hardware contract (BSP/k706_board.c k706_preflight, GICv3 only) is separate and is not
+    relaxed by these profiles."""
+    if profile not in DTB_PROFILES:
+        raise ValueError(f'unknown DTB profile {profile}')
+    tree = fdt.Tree.parse(blob)
+    gic = tree.find(K706_GIC_NODE)
+    failures = []
+
+    def cells(node, name):
+        value = node.get(name) if node is not None and node.has(name) else b''
+        return list(struct.unpack('>%dI' % (len(value) // 4), value))
+
+    root_parent = cells(tree.root, 'interrupt-parent')
+    if not gic.has('phandle') or root_parent != cells(gic, 'phandle'):
+        failures.append('root interrupt-parent is not the GIC phandle')
+    if cells(gic, '#interrupt-cells') != [3]:
+        failures.append('#interrupt-cells != 3')
+    if not gic.has('interrupt-controller'):
+        failures.append('interrupt-controller property missing')
+    v2 = profile.endswith('GICv2')
+    if v2:
+        if gic.text('compatible') != 'arm,gic-400':
+            failures.append('compatible is not arm,gic-400')
+        if cells(gic, 'reg') != [0, K706_GICD, 0, 0x1000, 0, K706_GICC_V2, 0, 0x2000]:
+            failures.append('reg is not GICD 0x12000000+0x1000, GICC 0x12010000+0x2000')
+        for name in ('redistributor-stride', '#redistributor-regions', 'interrupts'):
+            if gic.has(name):
+                failures.append(f'GICv3/maintenance property {name} left on a GICv2 node')
+        for path, node in tree.root.walk():
+            if node is gic or path.startswith(K706_GIC_NODE + '/') or path in ('/', '/memory'):
+                continue
+            parent = tree.find(path.rpartition('/')[0] or '/')
+            if cells(parent, '#address-cells') != [2] or cells(parent, '#size-cells') != [2]:
+                continue                    # only nodes in the 64-bit CPU address map (root, /soc and its buses)
+            if node.has('reg') and node.text('status') != 'disabled':
+                values = cells(node, 'reg')
+                for i in range(0, len(values) - 3, 4):
+                    base, size = (values[i] << 32) | values[i + 1], (values[i + 2] << 32) | values[i + 3]
+                    if base < K706_GICC_V2 + 0x2000 and K706_GICC_V2 < base + size:
+                        failures.append(f'{path} overlaps the GICv2 CPU interface')
+    else:
+        if gic.text('compatible') != 'arm,gic-v3':
+            failures.append('compatible is not arm,gic-v3')
+        if cells(gic, 'reg')[:2] != [0, K706_GICD] or cells(gic, 'reg')[4:6] != [0, K706_GICR]:
+            failures.append('GICD/GICR are not at the original addresses')
+    timer = tree.find('/timer')
+    if cells(timer, 'interrupts') != [1, 13, 4, 1, 14, 4, 1, 11, 4, 1, 10, 4]:
+        failures.append('/timer interrupts differ from the original PPIs 13, 14, 11, 10')
+    cpu_regs = sorted(cells(c, 'reg')[-1] for c in tree.find('/cpus').children if c.name.startswith('cpu@'))
+    kvm = '/KVM/' in profile if kvm_cpu_ids is None else kvm_cpu_ids
+    expected = list(range(len(cpu_regs))) if kvm else [n << 8 for n in range(len(cpu_regs))]
+    if cpu_regs != expected:
+        failures.append(f'CPU reg {[hex(r) for r in cpu_regs]} != {[hex(r) for r in expected]} '
+                        f'({"KVM-assigned" if kvm else "original"} MPIDR)')
+    psci = tree.find('/psci')
+    if psci.text('method') != 'smc':
+        failures.append('/psci method is not the original smc')
+    if failures:
+        raise ValueError(f'derived DTB does not match profile {profile}: ' + '; '.join(failures))
+    return profile
 
 
 def derive_k706_display(tree, clk26m, edits, stop_state=False):
@@ -1078,6 +1231,13 @@ def main():
     parser.add_argument('--dpu-refresh-hz', type=int, default=0,
                         help='A10_EMU only: fixed VSYNC rate of the DPU model (for example 15) so that the software '
                              'renderer composes fewer frames; 0 (default) keeps the original panel timing (~60 Hz)')
+    parser.add_argument('--gic-version', type=int, choices=(2, 3), default=3,
+                        help='3 (default): the original GICv3. 2: EXPERIMENTAL A10_EMU profile for GICv2-only KVM '
+                             'hosts (Raspberry Pi 4): -machine k706,gic-version=2 and a GICv2 DTB; needs --no-el3 '
+                             'or --accel kvm')
+    parser.add_argument('--vnc', metavar='127.0.0.1:N',
+                        help='also serve the DPU console over VNC on the loopback address (reach it through an SSH '
+                             'tunnel); needs a QEMU built with VNC (K706_VNC=1 Emulation/QEMU/build-unix.sh)')
     parser.add_argument('--stop-marker', metavar='TEXT',
                         help='end the run (guest stopped, evidence collected) as soon as the console prints TEXT; '
                              'used by Emulation/bench.py')
@@ -1122,7 +1282,8 @@ def main():
                                    'permctrl_multiplier': options.permctrl_multiplier},
                    demo_snapshot=options.demo_snapshot, demo_snapshot_at=options.demo_snapshot_at,
                    run_overlay=options.run_overlay, accel=options.accel, el3=not options.no_el3,
-                   stop_marker=options.stop_marker, dpu_refresh_hz=options.dpu_refresh_hz)
+                   stop_marker=options.stop_marker, dpu_refresh_hz=options.dpu_refresh_hz,
+                   gic_version=options.gic_version, vnc=options.vnc)
     with KeepAwake(options.keep_awake) as awake:
         run.keep_awake = awake.active
         result = run.run()

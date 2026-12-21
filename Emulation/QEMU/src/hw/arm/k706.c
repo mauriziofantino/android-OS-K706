@@ -11,6 +11,11 @@
  *   0x0f000000  PL011, VSM log (serial 2)                                     secure
  *   0x0f010000  PL061 -> gpio-pwr (pin 0 power-off, pin 1 reset)              secure
  *   0x12000000  GICv3 distributor; 0x12040000 redistributors (0x20000 each)   original
+ *               gic-version=2 (EXPERIMENTAL, A10_EMU on GICv2-only KVM hosts
+ *               such as the Raspberry Pi 4): GICv2 distributor 0x12000000
+ *               (4 KiB) and CPU interface 0x12010000 (8 KiB, inside the
+ *               original GIC window, unused by any other node); no
+ *               redistributors. The original SoC has no GICv2.            TESTBENCH
  *   0x20100000  AP AHB global registers (syscon: DPU/DSI reset, D-PHY enable) original
  *   0x20300000  DPU r4p0 + DPU MMU (+0x800) + GSP r8p0 (+0x1000), SPI 27/26  original
  *   0x20400000  MIPI DSI host r3p1 + D-PHY window (storage), SPI 30/31       original
@@ -44,6 +49,11 @@
  * the GIC has no security extensions; CNTFRQ is set to 26 MHz only under TCG
  * (a hardware accelerator uses the host counter).
  *
+ * Under KVM the hypervisor assigns MPIDR (Aff0 = vCPU index) and answers PSCI
+ * itself, so the caller's DTB must use those CPU ids; the vCPU PMU is off (the
+ * derived DTB disables /pmu, and KVM refuses to run a vCPU whose PMU was
+ * requested but never initialised).
+ *
  * Copyright (c) 2026 K706 NEXT Engineering
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -53,6 +63,7 @@
 #include "qemu/datadir.h"
 #include "qemu/error-report.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
 #include "system/system.h"
 #include "system/blockdev.h"
 #include "hw/core/boards.h"
@@ -66,6 +77,7 @@
 #include "hw/char/sprd_uart.h"
 #include "hw/display/sprd_dpu.h"
 #include "hw/display/sprd_dsi.h"
+#include "hw/intc/arm_gic.h"
 #include "hw/intc/arm_gicv3_common.h"
 #include "hw/misc/sprd_glb.h"
 #include "hw/sd/sd.h"
@@ -74,6 +86,7 @@
 #include "qobject/qlist.h"
 #include "qom/object.h"
 #include "system/reset.h"
+#include "system/kvm.h"
 #include "system/tcg.h"
 #include "target/arm/cpu.h"
 #include "target/arm/cpu-qom.h"
@@ -87,6 +100,7 @@ struct K706MachineState {
     DeviceState *gic;
     bool touch_bridge;
     bool el3;                   /* authored EL3 firmware (-bios); off for HVF/KVM */
+    uint32_t gic_version;       /* 3 (default, original) or 2 (experimental) */
     uint64_t kernel_entry;      /* el3=off: PC of CPU 0 at reset */
     uint64_t dtb_addr;          /* el3=off: x0 of CPU 0 at reset */
 };
@@ -103,6 +117,8 @@ struct K706MachineState {
 #define K706_GICD               0x12000000
 #define K706_GICR               0x12040000
 #define K706_GICR_SIZE          0x100000
+#define K706_GICC_V2            0x12010000      /* gic-version=2 only, testbench */
+#define K706_GICV2_MAX_CPUS     8               /* GIC_NCPU: GICv2 CPU interfaces */
 #define K706_AP_AHB             0x20100000
 #define K706_AP_AHB_SIZE        0x10000
 #define K706_DPU                0x20300000
@@ -151,12 +167,38 @@ struct K706MachineState {
 #define K706_CNTFRQ_HZ          26000000
 #define K706_EMMC_BOOT_PART     (4 * MiB)
 
-static void k706_create_gic(K706MachineState *kms, MemoryRegion *sysmem)
+/*
+ * gic-version=2 (experimental): QEMU's GICv2 (arm_gic under TCG, the in-kernel
+ * vGIC through kvm-arm-gic under KVM), as the virt machine creates it: no
+ * security or virtualization extensions (EL3 and EL2 are absent in el3=off),
+ * distributor and CPU interface only; no maintenance interrupt.
+ */
+static SysBusDevice *k706_create_gicv2_device(K706MachineState *kms)
+{
+    unsigned int smp_cpus = MACHINE(kms)->smp.cpus;
+    SysBusDevice *gicbus;
+
+    kms->gic = qdev_new(gic_class_name());
+    qdev_prop_set_uint32(kms->gic, "revision", 2);
+    qdev_prop_set_uint32(kms->gic, "num-cpu", smp_cpus);
+    qdev_prop_set_uint32(kms->gic, "num-irq", K706_NUM_SPIS + GIC_INTERNAL);
+    if (!kvm_irqchip_in_kernel()) {
+        qdev_prop_set_bit(kms->gic, "has-security-extensions", false);
+        qdev_prop_set_bit(kms->gic, "has-virtualization-extensions", false);
+    }
+    gicbus = SYS_BUS_DEVICE(kms->gic);
+    sysbus_realize_and_unref(gicbus, &error_fatal);
+    sysbus_mmio_map(gicbus, 0, K706_GICD);
+    sysbus_mmio_map(gicbus, 1, K706_GICC_V2);
+    return gicbus;
+}
+
+static SysBusDevice *k706_create_gicv3_device(K706MachineState *kms,
+                                              MemoryRegion *sysmem)
 {
     unsigned int smp_cpus = MACHINE(kms)->smp.cpus;
     SysBusDevice *gicbus;
     QList *redist_region_count;
-    unsigned int i;
 
     kms->gic = qdev_new(gicv3_class_name());
     qdev_prop_set_uint32(kms->gic, "revision", 3);
@@ -172,6 +214,17 @@ static void k706_create_gic(K706MachineState *kms, MemoryRegion *sysmem)
     sysbus_realize_and_unref(gicbus, &error_fatal);
     sysbus_mmio_map(gicbus, 0, K706_GICD);
     sysbus_mmio_map(gicbus, 1, K706_GICR);
+    return gicbus;
+}
+
+static void k706_create_gic(K706MachineState *kms, MemoryRegion *sysmem)
+{
+    unsigned int smp_cpus = MACHINE(kms)->smp.cpus;
+    SysBusDevice *gicbus;
+    unsigned int i;
+
+    gicbus = kms->gic_version == 2 ? k706_create_gicv2_device(kms)
+                                   : k706_create_gicv3_device(kms, sysmem);
 
     for (i = 0; i < smp_cpus; i++) {
         DeviceState *cpudev = DEVICE(qemu_get_cpu(i));
@@ -192,9 +245,12 @@ static void k706_create_gic(K706MachineState *kms, MemoryRegion *sysmem)
                                   qdev_get_gpio_in(kms->gic,
                                                    intidbase + timer_irq[irq]));
         }
-        qdev_connect_gpio_out_named(cpudev, "gicv3-maintenance-interrupt", 0,
-                                    qdev_get_gpio_in(kms->gic,
-                                                     intidbase + ARCH_GIC_MAINT_IRQ));
+        if (kms->gic_version == 3) {
+            /* GICv3 CPU interface only: no such signal on a GICv2 */
+            qdev_connect_gpio_out_named(cpudev, "gicv3-maintenance-interrupt", 0,
+                                        qdev_get_gpio_in(kms->gic,
+                                                         intidbase + ARCH_GIC_MAINT_IRQ));
+        }
         qdev_connect_gpio_out_named(cpudev, "pmu-interrupt", 0,
                                     qdev_get_gpio_in(kms->gic,
                                                      intidbase + VIRTUAL_PMU_IRQ));
@@ -405,6 +461,16 @@ static void k706_init(MachineState *machine)
         error_report("k706: hardware acceleration has no EL3; use el3=off");
         exit(1);
     }
+    if (kms->gic_version == 2 && kms->el3) {
+        /* the authored EL3 monitor programs the GICv3 secure interface */
+        error_report("k706: gic-version=2 needs el3=off");
+        exit(1);
+    }
+    if (kms->gic_version == 2 && machine->smp.cpus > K706_GICV2_MAX_CPUS) {
+        error_report("k706: gic-version=2 supports at most %d CPUs",
+                     K706_GICV2_MAX_CPUS);
+        exit(1);
+    }
 
     /* Secure view: system memory at low priority plus secure-only devices. */
     memory_region_init(secure_sysmem, OBJECT(machine), "k706.secure-memory",
@@ -425,6 +491,10 @@ static void k706_init(MachineState *machine)
         if (tcg_enabled()) {
             object_property_set_int(cpuobj, "cntfrq", K706_CNTFRQ_HZ,
                                     &error_abort);
+        }
+        if (kvm_enabled() && object_property_find(cpuobj, "pmu")) {
+            /* /pmu is disabled in the derived DTB; an uninitialised KVM PMU stops KVM_RUN */
+            object_property_set_bool(cpuobj, "pmu", false, &error_fatal);
         }
         object_property_set_link(cpuobj, "memory", OBJECT(sysmem), &error_abort);
         if (kms->el3) {
@@ -482,11 +552,36 @@ static void k706_set_el3(Object *obj, bool value, Error **errp)
     K706_MACHINE(obj)->el3 = value;
 }
 
+static void k706_get_gic_version(Object *obj, Visitor *v, const char *name,
+                                 void *opaque, Error **errp)
+{
+    uint32_t value = K706_MACHINE(obj)->gic_version;
+
+    visit_type_uint32(v, name, &value, errp);
+}
+
+static void k706_set_gic_version(Object *obj, Visitor *v, const char *name,
+                                 void *opaque, Error **errp)
+{
+    uint32_t value;
+
+    if (!visit_type_uint32(v, name, &value, errp)) {
+        return;
+    }
+    if (value != 2 && value != 3) {
+        error_setg(errp, "k706: gic-version must be 3 (default, original) or 2 "
+                   "(experimental)");
+        return;
+    }
+    K706_MACHINE(obj)->gic_version = value;
+}
+
 static void k706_instance_init(Object *obj)
 {
     K706MachineState *kms = K706_MACHINE(obj);
 
     kms->el3 = true;
+    kms->gic_version = 3;
     kms->kernel_entry = K706_KERNEL_ENTRY;
     kms->dtb_addr = K706_DTB_ADDR;
     object_property_add_uint64_ptr(obj, "kernel-entry", &kms->kernel_entry,
@@ -533,6 +628,12 @@ static void k706_class_init(ObjectClass *oc, const void *data)
         "on (default): authored EL3 firmware from -bios provides PSCI; off: no "
         "EL3, PSCI from QEMU/the hypervisor on the SMC conduit, kernel entered "
         "at EL1 (required by HVF and KVM)");
+    object_class_property_add(oc, "gic-version", "uint32", k706_get_gic_version,
+                              k706_set_gic_version, NULL, NULL);
+    object_class_property_set_description(oc, "gic-version",
+        "3 (default): GICv3 at the original addresses; 2: EXPERIMENTAL GICv2 "
+        "(distributor 0x12000000, CPU interface 0x12010000) for GICv2-only KVM "
+        "hosts such as the Raspberry Pi 4; needs el3=off and a matching DTB");
 }
 
 static const TypeInfo k706_machine_info = {

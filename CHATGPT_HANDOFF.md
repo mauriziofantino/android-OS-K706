@@ -2,6 +2,13 @@
 
 [Guida pubblica](README.md) · [Roadmap](ROADMAP.md) · [Logbook](LOGBOOK.md) · [Stato](PROJECT_STATUS.md) · [Esiti](Documentation/TEST_RESULTS.md)
 
+## Branch sperimentale `experimental/pi4-kvm-gicv2` (21 dicembre 2026)
+
+Partito da `9f95007`; non unito a `main`. Variante GICv2 della macchina `k706` e profilo
+`A10_EMU_PI4_KVM_GICV2` per la Raspberry Pi 4 con KVM: vedi `Documentation/PI4_KVM_GICV2.md` (modifiche,
+rischi, trasferimento, compilazione, fasi P0–P4, matrice). Provato solo su Windows con TCG; le fasi KVM sulla Pi
+sono tutte da eseguire. GICv3 resta il predefinito; STOCK non può usare GICv2.
+
 ## Checkpoint 3p · frequenza DPU, GPU dell'host, ARM64, Android 16 (20 dicembre 2026, sera)
 
 **A10_EMU non è STOCK.** Nessuna operazione sull'autoradio fisica. Autorizzazioni dell'utente del 20 dicembre (sera): frequenza DPU ridotta in A10_EMU senza ulteriore conferma (30/15/10/5 Hz, STOCK invariato, 1280×720), RAM ospite 4 o 6 GiB, analisi GPU NVIDIA, preparazione Mac (AArch32, TCG/HVF), server ARM64 KVM (senza acquisti né trasferimenti), banco Android 16 in parallelo, demo appena c'è un launcher anche a 5–10 FPS.

@@ -4,6 +4,13 @@
 
 Diario in ordine cronologico inverso. Le date delle prove seguono i registri UTC del laboratorio. I riferimenti `E-…` rimandano al [registro delle evidenze](Documentation/EVIDENCE_REGISTER.csv). I dati grezzi restano locali: un riferimento a una traccia non indica che l’archivio sia distribuito da GitHub.
 
+## 2026-12-21 · Branch experimental/pi4-kvm-gicv2 — A10_EMU con KVM su Raspberry Pi 4 (GICv2)
+
+- Richiesta dell'utente: variante sperimentale GICv2 per la Pi 4 (BCM2711, GIC-400; KVM rifiuta GICv3), worktree e branch separati, nessuna interruzione della corsa TCG in esecuzione su Windows, nessun merge su `main`.
+- Analisi: kernel originale con driver GICv2 (`gic_of_init` ×2, `arm,gic-400`) e senza GICv2m; `/pmu` già disabilitato nel DTB derivato; sotto KVM l'MPIDR è assegnato dall'hypervisor (Aff0 = vCPU) e QEMU lo rilegge.
+- Implementato: `gic-version` della macchina, nodo GICv2 e ID CPU KVM nel DTB, contratti DTB, opzioni di avvio, build headless con VNC, script di avvio a fasi, test pubblici e di laboratorio, documentazione.
+- Verificato su Windows (TCG, QEMU `bin-gicv2`): registri GIC e rifiuti con qtest; kernel originale con GICv2: PSCI, 4 CPU, timer, eMMC, second-stage init, avvio degli HAL vendor.
+
 ## 2026-12-20 (sera) · Sessione 3p — frequenza DPU, GPU dell'host, ARM64, Android 16
 
 - Autorizzazioni dell'utente: riduzione della frequenza DPU in A10_EMU senza nuova conferma; RAM ospite 4/6 GiB; analisi GPU NVIDIA; preparazione Mac; server ARM64 KVM (nessun acquisto o trasferimento); banco Android 16 in parallelo; demo anche a 5–10 FPS.

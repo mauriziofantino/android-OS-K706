@@ -22,6 +22,7 @@ from BSP.contract import contract
 from verify import RAW, LOCAL, digest, layout
 import re
 import struct
+import subprocess
 import tempfile
 from Kernel import fdt
 from Kernel.kallsyms import Kallsyms, printk_records
@@ -1779,8 +1780,9 @@ class GraphicsLabTests(unittest.TestCase):
                           '/lib64/egl/libGLESv1_CM_swiftshader.so', '/lib64/egl/libGLESv2_swiftshader.so'],
                          verification['added'])
         lp = result['changes']['lp_metadata']
-        self.assertEqual([[2983328, 5299128]], lp['after']['system'])                  # = system ext4 size
-        self.assertEqual([[2372352, 610976], [8282456, 114344]], lp['after']['vendor'])
+        # lists from a cached stamp (JSON), tuples from a fresh build (e.g. in another work tree): compare as lists
+        self.assertEqual([[2983328, 5299128]], [list(extent) for extent in lp['after']['system']])  # = system ext4 size
+        self.assertEqual([[2372352, 610976], [8282456, 114344]], [list(extent) for extent in lp['after']['vendor']])
         self.assertEqual(lp['before']['product'], lp['after']['product'])
         self.assertEqual(1, lp['untouched'][0]['slot'])
         self.assertEqual((75147, 90665), (result['changes']['blocks_before'], result['changes']['blocks_after']))
@@ -3131,11 +3133,161 @@ class QemuReceiptTests(unittest.TestCase):
             self.assertTrue(all(case['outcome'] == 'running after 4 s' for case in postfix[0]['cases']))
 
 
+class Pi4GicV2SourceTests(unittest.TestCase):
+    """EXPERIMENTAL A10_EMU GICv2 profile for GICv2-only KVM hosts (Raspberry Pi 4), branch
+    experimental/pi4-kvm-gicv2. Public: sources and launch arguments only; separate from the STOCK checks."""
+
+    def runner(self, **options):
+        from unittest import mock
+        from Emulation import stock
+        for name, value in (('load_stock', lambda firmware=None: (b'Image', b'rd.gz')),
+                            ('Kallsyms', mock.Mock(from_image=lambda data: None))):
+            patcher = mock.patch.object(stock, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        run = stock.StockRun('k706', mcu='none', graphics='swiftshader', adapt=('quiet-services',), **options)
+        run.overlay, run.relay, run.console_tap = 'run.qcow2', None, None
+        return run, [str(item) for item in run.argv()]
+
+    def test_machine_keeps_gicv3_default(self):
+        machine = (DEV / 'Emulation/QEMU/src/hw/arm/k706.c').read_text(encoding='utf-8')
+        self.assertIn('kms->gic_version = 3;', machine)
+        self.assertIn('gicbus = kms->gic_version == 2 ? k706_create_gicv2_device(kms)', machine)
+        self.assertIn('kms->gic = qdev_new(gicv3_class_name());', machine)       # default path unchanged
+        self.assertIn('sysbus_mmio_map(gicbus, 1, K706_GICR);', machine)
+        self.assertIn('kms->gic = qdev_new(gic_class_name());', machine)         # QEMU's GICv2 (TCG or KVM vGIC)
+        self.assertIn('#define K706_GICC_V2            0x12010000', machine)
+        self.assertIn('"revision", 2', machine)
+        self.assertRegex(machine, r'if \(kms->gic_version == 3\) \{\s*/\* GICv3 CPU interface only[^}]*'
+                                  r'gicv3-maintenance-interrupt')
+        self.assertIn('error_report("k706: gic-version=2 needs el3=off");', machine)
+        self.assertIn('supports at most %d CPUs', machine)
+        self.assertIn('if (kvm_enabled() && object_property_find(cpuobj, "pmu"))', machine)
+        self.assertIn('"gic-version", "uint32"', machine)
+
+    def test_stock_refuses_gicv2_outside_a10emu(self):
+        from Emulation import stock
+        with self.assertRaisesRegex(ValueError, 'STOCK keeps the original GICv3'):
+            stock.StockRun('k706', mcu='none', el3=False, gic_version=2)
+        with self.assertRaisesRegex(ValueError, 'needs --profile k706 with --no-el3'):
+            stock.StockRun('k706', mcu='none', graphics='swiftshader', adapt=('quiet-services',), gic_version=2)
+        with self.assertRaisesRegex(ValueError, 'must be 3'):
+            stock.StockRun('k706', mcu='none', gic_version=4)
+        with self.assertRaisesRegex(ValueError, 'at most 8 CPUs'):
+            stock.StockRun('k706', mcu='none', smp=12, el3=False, gic_version=2)
+        with self.assertRaisesRegex(ValueError, 'demo snapshots of the GICv2 profile'):
+            stock.StockRun('k706', mcu='none', graphics='swiftshader', adapt=('quiet-services',), el3=False,
+                           gic_version=2, save_state='s', demo_snapshot='d-unused-name')
+        with self.assertRaisesRegex(ValueError, 'never a public address'):
+            stock.StockRun('k706', mcu='none', vnc='0.0.0.0:0')
+
+    def test_launch_arguments(self):
+        run, argv = self.runner(accel='kvm', gic_version=2, dpu_refresh_hz=10, vnc='127.0.0.1:0')
+        machine = argv[argv.index('-machine') + 1]
+        self.assertEqual('k706,gic-version=2,el3=off,kernel-entry=0x80080000,dtb-addr=0x83000000', machine)
+        self.assertEqual('kvm', argv[argv.index('-accel') + 1])                  # no silent TCG fallback
+        self.assertEqual(1, argv.count('-accel'))
+        self.assertEqual(('host', 'A10_EMU_PI4_KVM_GICV2', 'A10_EMU/KVM/GICv2'),
+                         (run.cpu, run.profile_variant, run.dtb_profile()))
+        self.assertEqual('127.0.0.1:0', argv[argv.index('-vnc') + 1])
+        self.assertIn('sprd-dpu-r4p0.refresh-hz=10', argv)
+        self.assertNotIn('-bios', argv)
+        tcg, argv = self.runner(el3=False, mttcg=True, gic_version=2)
+        self.assertEqual(('A10_EMU_GICV2_TCG', 'A10_EMU/TCG/GICv2'), (tcg.profile_variant, tcg.dtb_profile()))
+        self.assertIn('gic-version=2', argv[argv.index('-machine') + 1])
+        default, argv = self.runner()
+        self.assertEqual((3, None, 'A10_EMU/GICv3'), (default.gic_version, default.profile_variant,
+                                                      default.dtb_profile()))
+        self.assertNotIn('gic-version', ' '.join(argv))
+        self.assertNotIn('-vnc', argv)
+
+    def test_unix_build_script(self):
+        script = (DEV / 'Emulation/QEMU/build-unix.sh').read_text(encoding='utf-8')
+        self.assertIn('K706_VNC', script)
+        self.assertIn('--enable-vnc', script)
+        self.assertIn('K706_SDL', script)
+        self.assertIn('MemTotal', script)                                       # job cap on small hosts
+        self.assertNotIn('\r', script)
+        launcher = (DEV / 'Scripts/pi4_kvm.sh').read_text(encoding='utf-8')
+        self.assertIn('--accel kvm', launcher)
+        self.assertIn('--gic-version 2', launcher)
+        self.assertNotIn('\r', launcher)
+
+
+class Pi4GicV2LabTests(unittest.TestCase):
+    """Private: the derived GICv2 DTB from the original runtime DTB, and the staged experimental QEMU under qtest."""
+
+    STAGE = LOCAL / 'k706-qemu' / 'bin-gicv2' / 'qemu-k706-system-aarch64.exe'
+
+    def test_gicv2_dtb_is_derived_and_validated(self):
+        from Emulation import stock
+        blob = stock.load_runtime_dtb()
+        before = hashlib.sha256(blob).hexdigest()
+        base = stock.derive_k706_dtb(blob, 2 << 30, 4, 1000)[0]
+        self.assertEqual('A10_EMU/GICv3', stock.check_k706_dtb(base, 'A10_EMU/GICv3'))
+        v2, edits = stock.derive_k706_dtb(blob, 2 << 30, 4, 1000, gic_version=2, kvm_cpu_ids=True)
+        self.assertEqual('A10_EMU/KVM/GICv2', stock.check_k706_dtb(v2, 'A10_EMU/KVM/GICv2'))
+        with self.assertRaisesRegex(ValueError, 'compatible is not arm,gic-v3'):
+            stock.check_k706_dtb(v2, 'A10_EMU/GICv3', kvm_cpu_ids=True)
+        with self.assertRaisesRegex(ValueError, 'arm,gic-400'):
+            stock.check_k706_dtb(base, 'A10_EMU/TCG/GICv2')
+        tree, original = fdt.Tree.parse(v2), fdt.Tree.parse(base)
+        gic = tree.find('/interrupt-controller@12000000')
+        self.assertEqual(original.find('/interrupt-controller@12000000').get('phandle'), gic.get('phandle'))
+        self.assertEqual(original.find('/timer').get('interrupts'), tree.find('/timer').get('interrupts'))
+        self.assertEqual(['cpu@0', 'cpu@1', 'cpu@2', 'cpu@3'],
+                         [c.name for c in tree.find('/cpus').children if c.name.startswith('cpu@')])
+        self.assertTrue(any('EXPERIMENTAL GICv2' in edit for edit in edits))
+        for path, node in original.root.walk():                               # every other interrupt unchanged
+            if node.has('interrupts') and path.startswith('/soc'):
+                self.assertEqual(node.get('interrupts'), tree.find(path).get('interrupts'), path)
+        self.assertEqual(before, hashlib.sha256(stock.load_runtime_dtb()).hexdigest())
+
+    def qtest(self, machine, smp=4):
+        sys.path.insert(0, str(DEV / 'Emulation' / 'QEMU'))
+        import k706qemu
+        if not self.STAGE.is_file():
+            self.skipTest('experimental stage bin-gicv2 not built')
+        folder = Path(tempfile.mkdtemp(prefix='gicv2-', dir=LOCAL / 'tmp'))
+        port = k706qemu.free_ports(1)[0]
+        argv = [str(self.STAGE), '-machine', machine, '-smp', str(smp), '-m', '256M', '-accel', 'qtest', '-qtest',
+                f'tcp:127.0.0.1:{port},server=on,wait=on', '-qtest-log', 'none', '-display', 'none', '-nodefaults']
+        q = k706qemu.Qtest(argv, folder, port)
+        self.addCleanup(q.child.wait)
+        self.addCleanup(q.child.kill)
+        self.addCleanup(q.child.stdout.close)
+        self.addCleanup(q.close)
+        return q
+
+    def test_staged_qemu_gic_registers(self):
+        q = self.qtest('k706,el3=off,gic-version=2')
+        typer = int(q('readl 0x12000004'), 16)
+        self.assertEqual((288 // 32 - 1, 3), (typer & 0x1f, (typer >> 5) & 7))   # 288 interrupts, 4 CPU interfaces
+        self.assertEqual(0x0002043b, int(q('readl 0x120100fc'), 16))            # GICC_IIDR: architecture 2
+        q = self.qtest('k706,el3=off')                                            # default: GICv3
+        self.assertEqual(3, (int(q('readl 0x1200ffe8'), 16) >> 4) & 0xf)          # GICD_PIDR2.ArchRev
+
+    def test_staged_qemu_refuses_unsupported(self):
+        if not self.STAGE.is_file():
+            self.skipTest('experimental stage bin-gicv2 not built')
+        for machine, message in (('k706,gic-version=2', 'gic-version=2 needs el3=off'),
+                                 ('k706,el3=off,gic-version=4', 'gic-version must be 3')):
+            done = subprocess.run([str(self.STAGE), '-machine', machine, '-accel', 'tcg', '-display', 'none',
+                                   '-nodefaults', '-S'], capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(0, done.returncode)
+            self.assertIn(message, done.stderr)
+        done = subprocess.run([str(self.STAGE), '-machine', 'k706,el3=off,gic-version=2', '-smp', '9',
+                               '-accel', 'tcg', '-display', 'none', '-nodefaults', '-S'],
+                              capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(0, done.returncode)
+
+
 def public_suite():
     """Explicit allowlist: no MCU, reference archives, browser, VM or downloaded tools."""
     loader = unittest.defaultTestLoader
     suite = unittest.TestSuite()
-    for group in (ProtocolTests, ModelTests, StockToolTests, GraphicsToolTests, AdaptationToolTests):
+    for group in (ProtocolTests, ModelTests, StockToolTests, GraphicsToolTests, AdaptationToolTests,
+                  Pi4GicV2SourceTests):
         suite.addTests(loader.loadTestsFromTestCase(group))
     for name in ('test_physical_mode_unavailable', 'test_panel_packet_validation',
                  'test_static_source_filter'):

@@ -90,6 +90,10 @@ def run(options):
         argv.append('--mttcg')
     if options.no_el3:
         argv.append('--no-el3')
+    if options.gic_version != 3:                      # EXPERIMENTAL GICv2 profile (Raspberry Pi 4 KVM)
+        argv += ['--gic-version', str(options.gic_version)]
+    if options.dpu_refresh_hz:
+        argv += ['--dpu-refresh-hz', str(options.dpu_refresh_hz)]
     for command in COMMANDS:
         argv += ['--console-cmd', command]
     started = time.monotonic()
@@ -98,6 +102,7 @@ def run(options):
     match = re.search(r'"token": "([^"]+)"', child.stdout)
     record = {'label': options.label, 'host': host_identity(), 'accel': options.accel, 'el3': not options.no_el3
               and options.accel == 'tcg', 'state': options.state, 'smp': options.smp, 'mem_mib': options.mem,
+              'gic_version': options.gic_version, 'dpu_refresh_hz': options.dpu_refresh_hz,
               'qemu_stage': options.qemu_stage, 'wall_s': wall, 'returncode': child.returncode,
               'token': match.group(1) if match else None, 'stdout_tail': child.stdout[-1500:],
               'stderr_tail': child.stderr[-1500:]}
@@ -191,6 +196,9 @@ def main(argv=None):
     go.add_argument('--mem', type=int, default=2048)
     go.add_argument('--qemu-stage', default='bin')
     go.add_argument('--label', default='')
+    go.add_argument('--gic-version', type=int, choices=(2, 3), default=3,
+                    help='2: EXPERIMENTAL A10_EMU GICv2 profile (Raspberry Pi 4 KVM); 3: original (default)')
+    go.add_argument('--dpu-refresh-hz', type=int, default=0, help='A10_EMU DPU VSYNC rate (0 = panel timing)')
     show = commands.add_parser('report')
     show.add_argument('tokens', nargs='*')
     options = parser.parse_args(argv)

@@ -1,5 +1,15 @@
 # Change log
 
+## 0.3.16-pi4 · 2026-12-21 UTC · branch experimental/pi4-kvm-gicv2 (not merged)
+
+- EXPERIMENTAL `-machine k706,gic-version=2` (default stays 3): QEMU GICv2 (TCG or the in-kernel KVM vGIC) at
+  0x12000000/0x12010000 for GICv2-only KVM hosts (Raspberry Pi 4); refused with EL3, above 8 CPUs, for values
+  other than 2/3; KVM vCPUs without PMU.
+- Derived-DTB profiles with `check_k706_dtb` (`STOCK/GICv3`, `A10_EMU/GICv3`, `A10_EMU/KVM/GICv2`,
+  `A10_EMU/TCG/GICv2`), GICv2 interrupt-controller node and KVM CPU ids; the default DTB is unchanged.
+- `stock.py --gic-version`, `--vnc`; `bench.py --gic-version/--dpu-refresh-hz`; `build-unix.sh` `K706_SDL`,
+  `K706_VNC`, job cap on small hosts; `Scripts/pi4_kvm.sh`; `Documentation/PI4_KVM_GICV2.md`.
+
 ## 0.3.15 · 2026-12-20 UTC · checkpoint 3p (DPU rate, accelerated hosts, Android 16 plan)
 
 - QEMU `sprd-dpu-r4p0.refresh-hz` (0 = panel timing); `stock.py --dpu-refresh-hz N` for A10_EMU only (refused for

@@ -8,12 +8,17 @@
 #
 # usage: Emulation/QEMU/build-unix.sh [STAGE]        (default stage: bin)
 #   output: Local/k706-qemu/STAGE/qemu-k706-system-aarch64 and qemu-img, plus build-receipt.json
-#   env:    K706_JOBS (parallel jobs), K706_QEMU_TARBALL (an already downloaded qemu-11.1.4.tar.xz)
+#   env:    K706_JOBS (parallel jobs; default: all CPUs, at most 2 on hosts with less than 6 GiB of RAM such as a
+#           4 GB Raspberry Pi 4), K706_QEMU_TARBALL (an already downloaded qemu-11.1.4.tar.xz),
+#           K706_VNC=1 (VNC server for a headless host, reached through an SSH tunnel),
+#           K706_SDL=0 (no SDL window: headless hosts such as Raspberry Pi OS Lite)
 #
 # Dependencies
 #   macOS (Homebrew): brew install ninja meson pkg-config glib pixman dtc sdl2 python@3.12
 #   Debian/Ubuntu:    sudo apt install build-essential ninja-build meson pkg-config libglib2.0-dev \
 #                       libpixman-1-dev libfdt-dev libsdl2-dev python3-venv xz-utils curl
+#   Raspberry Pi OS Lite (headless, K706_SDL=0 K706_VNC=1): sudo apt install build-essential ninja-build \
+#                       pkg-config libglib2.0-dev libpixman-1-dev libfdt-dev python3-venv xz-utils curl patch
 #
 # No step needs administrator rights; nothing outside the project folder is changed.
 set -euo pipefail
@@ -45,6 +50,10 @@ else
 fi
 if [ -z "${K706_JOBS:-}" ]; then
   if [ "$OS" = "Darwin" ]; then K706_JOBS="$(sysctl -n hw.ncpu)"; else K706_JOBS="$(nproc)"; fi
+  if [ "$OS" = "Linux" ] && [ "$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)" -lt 6291456 ] \
+     && [ "$K706_JOBS" -gt 2 ]; then
+    K706_JOBS=2          # each compiler job of QEMU can take several hundred MiB; avoid swapping on small hosts
+  fi
 fi
 
 mkdir -p "$WORK/src" "$OUT"
@@ -79,6 +88,9 @@ done
 
 ACCEL=""
 DISPLAY_OPTS="--enable-sdl --disable-sdl-image --disable-gtk"
+if [ "${K706_SDL:-1}" = "0" ]; then DISPLAY_OPTS="--disable-sdl --disable-sdl-image --disable-gtk"; fi
+VNC_OPTS="--disable-vnc"
+if [ "${K706_VNC:-0}" = "1" ]; then VNC_OPTS="--enable-vnc --disable-vnc-sasl --disable-vnc-jpeg"; fi
 if [ "$OS" = "Darwin" ]; then
   ACCEL="--enable-hvf"
   DISPLAY_OPTS="$DISPLAY_OPTS --enable-cocoa"
@@ -88,9 +100,10 @@ fi
 
 mkdir -p "$BUILD"
 cd "$BUILD"
+echo "configure: jobs $K706_JOBS, display $DISPLAY_OPTS, $VNC_OPTS, $ACCEL"
 # shellcheck disable=SC2086
 "$TREE/configure" --target-list=aarch64-softmmu --disable-docs --disable-werror --disable-download \
-  $DISPLAY_OPTS $ACCEL --disable-vnc --disable-curses --disable-spice --disable-opengl --disable-virglrenderer \
+  $DISPLAY_OPTS $ACCEL $VNC_OPTS --disable-curses --disable-spice --disable-opengl --disable-virglrenderer \
   --disable-slirp --enable-fdt=system --disable-guest-agent --enable-tools --disable-plugins
 ninja -j "$K706_JOBS" qemu-system-aarch64 qemu-img
 
@@ -114,6 +127,7 @@ cat > "$OUT/build-receipt.json" <<EOF
  "exe_sha256": "$(sha "$OUT/qemu-k706-system-aarch64")",
  "qemu_img_sha256": "$(sha "$OUT/qemu-img")",
  "accelerators": "$ACCELS",
+ "options": "jobs=$K706_JOBS $DISPLAY_OPTS $VNC_OPTS",
  "machine": "$MACHINE",
  "utc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 }
