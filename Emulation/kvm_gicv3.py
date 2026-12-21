@@ -19,7 +19,8 @@ MASK = '4-7'                  # CM3588 A76 cluster, not a guest MPIDR list
 CPU = 'host,pmu=off'
 ACCEL = 'kvm,kernel-irqchip=on'
 SMP = 4
-RAM_MIB = 6144
+RAM_MIB = 6143               # avoid the partial last MiB at the end of DRAM
+MAX_RAM_MIB = 6144
 DPU_HZ = 10
 DRAM_BYTES = 0x17ffff000      # exact size of the original /memory node
 GIC = '/interrupt-controller@12000000'
@@ -52,7 +53,7 @@ def cpuset(mask):
 
 
 def memory_bytes(mib):
-    require(isinstance(mib, int) and 1024 <= mib <= RAM_MIB, 'KVM RAM must be 1024..6144 MiB')
+    require(isinstance(mib, int) and 1024 <= mib <= MAX_RAM_MIB, 'KVM RAM must be 1024..6144 MiB')
     return min(mib << 20, DRAM_BYTES)
 
 

@@ -21,6 +21,7 @@ export TMPDIR="$ROOT/Local/tmp"
 export PIP_CACHE_DIR="$ROOT/Local/pip-cache"
 export XDG_CACHE_HOME="$ROOT/Local/cache"
 export PYTHONDONTWRITEBYTECODE=1
+if [[ -d Local/py ]]; then export PYTHONPATH="$ROOT/Local/py"; fi
 export K706_QEMU_IMG="$ROOT/Local/k706-qemu/bin-kvm3/qemu-img"
 mkdir -p "$TMPDIR" Local/cm3588
 # Mutating operations must not overlap. No changes to the system's other QEMU.
@@ -30,9 +31,14 @@ if [[ "$PHASE" = build ]]; then
   [[ $(df -Pk . | awk 'END {print $4}') -gt 16777216 ]] || { echo 'need 16 GiB free' >&2; exit 1; }
   export K706_SDL=0 K706_VNC=1 K706_JOBS="${K706_JOBS:-4}"
   stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-  python3 -m venv Local/venv
-  Local/venv/bin/python -m pip install --only-binary=:all: unicorn==2.1.4 capstone==5.0.6 \
-    pyelftools==0.32 brotli==1.2.0 lz4==4.4.5 2>&1 | tee "Local/cm3588/deps-$stamp.log"
+  if [[ ! -x Local/venv/bin/python ]]; then python3 -m venv Local/venv; fi
+  if ! Local/venv/bin/python -c 'import unicorn, capstone, elftools, brotli, lz4'; then
+    Local/venv/bin/python -m pip install --only-binary=:all: unicorn==2.1.4 capstone==5.0.6 \
+      pyelftools==0.32 brotli==1.2.0 lz4==4.4.5 2>&1 | tee "Local/cm3588/deps-$stamp.log"
+  fi
+  if [[ -z "${K706_QEMU_TARBALL:-}" && -f Local/k706-qemu-unix/qemu-11.1.4.tar.xz ]]; then
+    export K706_QEMU_TARBALL="$ROOT/Local/k706-qemu-unix/qemu-11.1.4.tar.xz"
+  fi
   bash Emulation/QEMU/build-unix.sh bin-kvm3 2>&1 | tee "Local/cm3588/build-$stamp.log"
   exit 0
 fi

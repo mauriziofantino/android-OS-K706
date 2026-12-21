@@ -115,6 +115,16 @@ class KvmContracts(unittest.TestCase):
         self.assertIn('arm_cpu_mp_affinity(ARM_CPU(cpuobj)) != affinity', code)
         self.assertIn('object_property_set_bool(cpuobj, "pmu", false', code)
 
+    def test_real_reset_for_powered_off_secondary_cpus(self):
+        source = (ROOT / 'Emulation/QEMU/src/hw/arm/k706.c').read_text()
+        reset = source.split('static void k706_el1_reset(void *opaque)', 1)[1].split('\n}', 1)[0]
+        self.assertIn('if (kvm_enabled())', reset)
+        self.assertIn('i < MACHINE(kms)->smp.cpus', reset)
+        self.assertIn('cpu_reset(qemu_get_cpu(i));', reset)
+        self.assertIn('"start-powered-off", n > 0', source)
+        self.assertNotIn('icc_sre_el1', source)
+        self.assertEqual(kvm.memory_bytes(kvm.RAM_MIB), 6143 << 20)
+
     def test_default_timing_never_inherits(self):
         self.assertEqual({'watchdog_multiplier': 1, 'permctrl_multiplier': 1}, kvm_timing.policy())
         self.assertEqual(1, kvm_timing.policy({'watchdog_multiplier': None})['watchdog_multiplier'])
@@ -146,7 +156,7 @@ class KvmContracts(unittest.TestCase):
     def test_command_defaults_and_phase_separation(self):
         for p in ctl.SECONDS:
             cmd = ctl.make_command(ctl.cli([p]), 'kvm3-test.qcow2')
-            for key, value in [('--host-cpus', '4-7'), ('--mem', '6144'), ('--smp', '4'),
+            for key, value in [('--host-cpus', '4-7'), ('--mem', '6143'), ('--smp', '4'),
                                ('--accel', 'kvm'), ('--watchdog-multiplier', '1.0'),
                                ('--permctrl-multiplier', '1.0'), ('--qemu-stage', 'bin-kvm3')]:
                 self.assertEqual(value, cmd[cmd.index(key) + 1])

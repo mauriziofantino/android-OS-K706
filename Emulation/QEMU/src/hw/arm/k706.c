@@ -383,6 +383,15 @@ static void k706_el1_reset(void *opaque)
     CPUState *cs = qemu_get_cpu(0);
     ARMCPU *cpu = ARM_CPU(cs);
 
+    /* Like arm_load_kernel(), reset every KVM CPU after GIC realize,
+     * including powered-off secondaries. The VGIC's ICC reset callback
+     * initializes each CPU interface before kvm_arm_gicv3_put(). Only the
+     * boot CPU gets the kernel entry point and FDT. No secondary CPU_ON. */
+    if (kvm_enabled()) {
+        for (unsigned int i = 1; i < MACHINE(kms)->smp.cpus; ++i) {
+            cpu_reset(qemu_get_cpu(i));
+        }
+    }
     cpu_reset(cs);
     cpu->env.xregs[0] = kms->dtb_addr;
     cpu->env.xregs[1] = 0;
