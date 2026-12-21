@@ -68,22 +68,30 @@ def logical_view(disk, name):
     require(meta == lpmeta.parse(head, offsets[geometry['metadata_slot_count']]), 'LP copies disagree')
     lpmeta.validate(meta)
     extents = lpmeta.partition_extents(meta, name)
-    require(len(extents) == 1, f'unexpected A10_EMU {name} extents')
-    sector, count = extents[0]
-    require(sector + count <= last - first + 1, f'{name} outside super')
-    origin = base + sector * 512
+    require(extents and all(start + count <= last - first + 1 and not count % 8 for start, count in extents),
+            f'{name} outside super or not in whole 4 KiB blocks')
+    blocks = sum(count for _, count in extents) // 8
+
+    def position(index):
+        """eMMC image offset of ext4 block `index` across the LP extents."""
+        require(0 <= index < blocks, f'{name} block out of bounds')
+        sector, cursor = index * 8, 0
+        for start, count in extents:
+            if sector < cursor + count:
+                return base + (start + sector - cursor) * 512
+            cursor += count
+        raise ValueError(f'{name} block {index} beyond its extents')
 
     def read_block(index):
-        require(0 <= index < count // 8, f'{name} block out of bounds')
-        return disk.read(origin + index * a.BLOCK, a.BLOCK)
+        return disk.read(position(index), a.BLOCK)
 
-    return ext4edit.Ext4(read_block), origin, extents
+    return ext4edit.Ext4(read_block), position, extents
 
 
 def system_view(disk):
-    system, origin, extents = logical_view(disk, 'system')
+    system, position, extents = logical_view(disk, 'system')
     require(extents == [(2983328, 5299128)], 'unexpected A10_EMU system extent')
-    return system, origin
+    return system, position(0)
 
 
 def digest(data):
@@ -134,14 +142,14 @@ def apply(overlay, settings, inherited, *, root, bootanimation=True):
                 block[within:within + 4] = tuned[offset:offset + 4]
                 if block != system.block(index):
                     writes[pos] = block
-        vendor, vendor_origin, _ = logical_view(disk, 'vendor')
+        vendor, vendor_position, _ = logical_view(disk, 'vendor')
         content = vendor.read(vendor.inode(vendor.lookup(BOOTANIM_PATH)))
         wanted = plan_bootanimation(content, bootanimation)
         changed = [i for i in range(len(content)) if content[i] != wanted[i]]
         if changed:
             index = a.file_block(vendor, BOOTANIM_PATH, changed[0])
             require(all(a.file_block(vendor, BOOTANIM_PATH, i) == index for i in changed), 'unexpected rc layout')
-            pos = vendor_origin + index * a.BLOCK
+            pos = vendor_position(index)
             require(pos not in writes, 'rc block overlaps a timing block')
             block = bytearray(vendor.block(index))
             for i in changed:
