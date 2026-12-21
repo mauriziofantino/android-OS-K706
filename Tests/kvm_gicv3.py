@@ -115,12 +115,12 @@ class KvmContracts(unittest.TestCase):
 
     def test_dpu_scanout_is_coherent_under_kvm_only(self):
         source = (ROOT / 'Emulation/QEMU/src/hw/display/sprd_dpu.c').read_text()
-        reader = source.split('static MemTxResult sprd_dpu_read(', 1)[1].split('\n}\n', 1)[0]
+        reader = source.split('static MemTxResult sprd_dpu_dma_read(', 1)[1].split('\n}\n', 1)[0]
         self.assertIn('if (kvm_enabled())', reader)
         self.assertIn('dc civac', reader)
         self.assertIn('return address_space_read(&s->dma_as, pa, MEMTXATTRS_UNSPECIFIED, buf, len);', reader)
         self.assertEqual(1, source.count('address_space_read('))        # only the fallback
-        self.assertEqual(2, source.count('sprd_dpu_read(s,'))              # IOMMU entry and layer data
+        self.assertEqual(2, source.count('sprd_dpu_dma_read(s,'))          # IOMMU entry and layer data
 
     def test_vnc_stage_has_its_keymap(self):
         script = (ROOT / 'Emulation/QEMU/build-unix.sh').read_text()

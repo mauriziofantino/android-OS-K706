@@ -342,7 +342,7 @@ static const MemoryRegionOps sprd_dpu_ops = {
  * can still be cached and stale, so clean and invalidate the host lines to the point of coherency
  * first (EL0 may: Linux sets SCTLR_EL1.UCI). The model never writes these buffers. TCG: unchanged.
  */
-static MemTxResult sprd_dpu_read(SPRDDPUState *s, hwaddr pa, void *buf, hwaddr len)
+static MemTxResult sprd_dpu_dma_read(SPRDDPUState *s, hwaddr pa, void *buf, hwaddr len)
 {
 #if defined(__aarch64__) && defined(__linux__)
     if (kvm_enabled()) {
@@ -393,8 +393,8 @@ static bool sprd_dpu_translate(SPRDDPUState *s, uint32_t iova, hwaddr *pa)
         }
         return false;
     }
-    if (sprd_dpu_read(s, ((hwaddr)MMU(s, SPRD_MMU_FIRST_PPN) << 12) +
-                      (hwaddr)(vpn - first) * 4, &pte, sizeof(pte)) != MEMTX_OK) {
+    if (sprd_dpu_dma_read(s, ((hwaddr)MMU(s, SPRD_MMU_FIRST_PPN) << 12) +
+                          (hwaddr)(vpn - first) * 4, &pte, sizeof(pte)) != MEMTX_OK) {
         return false;
     }
     *pa = ((hwaddr)le32_to_cpu(pte) << 12) | (iova & 0xfff);
@@ -410,7 +410,7 @@ static void sprd_dpu_fetch(SPRDDPUState *s, uint32_t iova, uint8_t *buf,
         hwaddr pa;
 
         if (!sprd_dpu_translate(s, iova, &pa) ||
-            sprd_dpu_read(s, pa, buf, chunk) != MEMTX_OK) {
+            sprd_dpu_dma_read(s, pa, buf, chunk) != MEMTX_OK) {
             sprd_dpu_warn(s, WARN_TRANSLATE, "layer address 0x%08x cannot be "
                           "translated or read; drawn as black", iova);
             memset(buf, 0, chunk);
