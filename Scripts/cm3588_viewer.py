@@ -646,16 +646,17 @@ class Viewer:
         if self.replay is not None:
             lines, log = self.replay.poll(), self.replay.log
         else:
+            previous = self.follower.path
             switched, lines = self.follower.poll()
             log = self.follower.log
             if switched:
                 self.clear_console(f'— {self.follower.path} —' if self.follower.path else
                                    '— nessuna console kvm3 ancora: la run non è partita —')
-                # Only frames sent after the switch belong to this run.
-                self.frame, self.photo = None, None
-                self.shown_version = self.vnc.version if self.vnc is not None else -1
-                self.screen.delete('all')
-                self.arrange()
+                if previous is not None:        # another run: only its own frames from here on
+                    self.frame, self.photo = None, None
+                    self.shown_version = self.vnc.version if self.vnc is not None else -1
+                    self.screen.delete('all')
+                    self.arrange()
         if lines:
             self.append(lines, log)
 

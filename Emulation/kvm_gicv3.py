@@ -34,11 +34,8 @@ BOOT = {
     'boot/runtime.dtb': '3cef2c55c458edb2e7972c765577fd465660ab9e63e3b98a9f5c45a86c400629',
 }
 DHCPCD_SHA256 = 'eb38200ff768c79006d7c9c9daf5cfb3b1c4a6ad411419a7d49d99d509781e9a'
-# Bench boot argument (KVM only): the original kernel has no hardware RNG driver, rng-seed or
-# random.trust_cpu, and idle vCPUs without a periodic tick raise almost no interrupts, the only
-# entropy it credits. crng init came at 221 s (observation 1797868942951501440, TCG: 230 s) and
-# every getrandom() caller waited, e2fsck of userdata included. A periodic tick feeds it.
-ENTROPY_BOOTARG = 'nohz=off'
+# No entropy boot argument: nohz=off (b262533) did not move crng init (222 s vs 221 s). The original
+# kernel has no hw_random, rng-seed or trust_cpu, and per-CPU timer interrupts do not feed entropy.
 
 
 def require(ok, why):

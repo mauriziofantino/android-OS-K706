@@ -110,7 +110,7 @@ class KvmContracts(unittest.TestCase):
                 self.assertNotIn('taskset', argv)
                 self.assertNotIn('-vnc', argv)
                 self.assertNotIn('-L', argv)
-                self.assertNotIn(kvm.ENTROPY_BOOTARG, run.extra_bootargs)
+                self.assertNotIn('nohz=off', run.extra_bootargs)
                 self.assertEqual(accel == 'tcg', '-bios' in argv)
                 self.assertEqual('host' if accel == 'hvf' else 'cortex-a55', run.cpu)
 
@@ -303,8 +303,7 @@ class ExportTests(unittest.TestCase):
         self.assertEqual('A10_EMU', run.configuration)
         self.assertEqual('127.0.0.1:0', args[args.index('-vnc') + 1])
         self.assertEqual(str(stock.K706_QEMU.parent), args[args.index('-L') + 1])
-        self.assertEqual('nohz=off', run.extra_bootargs[-1])
-        self.assertIn('nohz=off', stock.k706_bootargs('console=ttyS1,115200n8', run.extra_bootargs).split())
+        self.assertNotIn('nohz=off', run.extra_bootargs)
         self.assertIn('el3=off', args[args.index('-machine') + 1])
         self.assertNotIn('-bios', args)
         self.assertNotIn('-incoming', args)
