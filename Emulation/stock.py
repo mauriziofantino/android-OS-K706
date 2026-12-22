@@ -200,7 +200,7 @@ def registers(text):
 class StockRun:
     def __init__(self, profile='vsm', seconds=25.0, smp=1, mem=1024, cpu='cortex-a55',
                  bootargs=DEFAULT_ARGS, samples=(3.0, 10.0), firmware=FIRMWARE, vault=VAULT, icount=False,
-                 mcu='none', userdata='ext4', mttcg=False, console_commands=(), console_trigger='console:/',
+                 mcu='none', userdata='ext4', mttcg=False, console_commands=(), console_trigger='console:/', console_done=None,
                  display='dpu', graphics='mali', screendumps=(), from_state=None, save_state=None, adapt=(),
                  adapt_settings=None, demo_snapshot=None, demo_snapshot_at=None, run_overlay=None,
                  accel='tcg', el3=True, stop_marker=None, dpu_refresh_hz=0, host_cpus=None, vnc=None,
@@ -302,6 +302,7 @@ class StockRun:
             raise ValueError('--dpu-refresh-hz is an A10_EMU bench setting; STOCK keeps the panel timing')
         self.mttcg = mttcg
         self.console_commands, self.console_trigger, self.console_tap = tuple(console_commands), console_trigger, None
+        self.console_done = console_done            # sequential console tap (KVM probes); None keeps the type-ahead
         self.profile, self.seconds, self.smp, self.mem, self.cpu = profile, seconds, smp, mem, cpu
         self.bootargs, self.samples, self.vault, self.icount = bootargs, samples, vault, icount
         if mcu not in ('none', 'firmware'):
@@ -662,7 +663,8 @@ class StockRun:
                 from Emulation.console_tap import ConsoleTap
                 mirror = K706_RUNS / (Path(self.overlay).stem + '.console.log')       # followed while the run goes
                 mirror.write_bytes(b'')
-                self.console_tap = ConsoleTap(self.console_commands, self.console_trigger, mirror=mirror)
+                self.console_tap = ConsoleTap(self.console_commands, self.console_trigger, mirror=mirror,
+                                              done=self.console_done)
                 self.console_tap.start()
                 result['console_mirror'] = str(mirror)
                 if self.mcu == 'firmware':
@@ -1222,6 +1224,9 @@ def main():
                              'appears on ttyS1 (e.g. the next kernel banner after a guest restart); repeatable')
     parser.add_argument('--console-trigger', default='console:/',
                         help='k706: text that must appear on ttyS1 before each --console-cmd is typed')
+    parser.add_argument('--console-done', metavar='TEXT',
+                        help='k706: sequential typing: after each --console-cmd wait for TEXT (printed last by the '
+                             'command) before the next trigger counts; default: one command typed ahead')
     parser.add_argument('--display', choices=('dpu', 'dpu-reset', 'none'), default='dpu',
                         help='k706: dpu = display path (DPU/DSI models, display nodes kept) with the boot-loader '
                              'handoff (DPU running at kernel entry, original DPU node); dpu-reset = the same with '
@@ -1319,6 +1324,7 @@ def main():
     run = StockRun(options.profile, options.seconds, options.smp, options.mem, vault=vault, icount=options.icount,
                    mcu=options.mcu, userdata=options.userdata, mttcg=options.mttcg,
                    console_commands=options.console_cmd, console_trigger=options.console_trigger,
+                   console_done=options.console_done,
                    display=options.display, graphics=options.graphics, screendumps=options.screendump_at,
                    from_state=options.from_state, save_state=options.save_state, adapt=selected,
                    adapt_settings={'watchdog_multiplier': options.watchdog_multiplier,

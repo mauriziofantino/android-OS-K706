@@ -1058,6 +1058,42 @@ class StockToolTests(unittest.TestCase):
         socket.create_connection(tuple([plain.endpoint.split(':')[1], int(plain.endpoint.split(':')[2])])).close()
         self.assertNotIn('awaited', plain.stop())                         # unchanged summary without a pause
 
+    def test_console_tap_sequential_waits_for_done(self):
+        import socket
+        from Emulation.console_tap import Await, ConsoleTap
+        tap = ConsoleTap(['first', 'second', 'reboot', Await('Booting Linux'), 'third'], trigger='console:/',
+                         done='K3_DONE')
+        tap.start()
+        host, port = tap.endpoint.split(':')[1:]
+        typed = bytearray()
+
+        def receive(until, seconds=5):
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline and until not in typed:
+                try:
+                    typed.extend(guest.recv(4096))
+                except socket.timeout:
+                    pass
+
+        with socket.create_connection((host, int(port)), timeout=10) as guest:
+            guest.settimeout(0.2)
+            guest.sendall(b'console:/ # ')
+            receive(b'first\n')
+            guest.sendall(b'\r\nconsole:/ # ')                          # the prompt of the typed empty line
+            receive(b'second', seconds=1.5)
+            self.assertEqual(b'\nfirst\n', bytes(typed))                  # still running: nothing typed ahead
+            guest.sendall(b'output\r\nK3_DONE\r\nconsole:/ # ')
+            receive(b'second\n')
+            guest.sendall(b'K3_DONE\r\nconsole:/ # ')
+            receive(b'reboot\n')
+            guest.sendall(b'\r\nconsole:/ # ')                          # reboot never prints K3_DONE
+            receive(b'third', seconds=1.5)
+            guest.sendall(b'[    0.000000] c0 Booting Linux on physical CPU 0x0\r\nconsole:/ # ')
+            receive(b'third\n')
+        summary = tap.stop()
+        self.assertEqual(b'\nfirst\n\nsecond\n\nreboot\n\nthird\n', bytes(typed))
+        self.assertEqual((0, 'K3_DONE'), (summary['commands_pending'], summary['done']))
+
     @unittest.skipUnless(sys.platform == 'win32', 'Windows 8.3 short names')
     def test_dexinfo_tables(self):
         """Scripts/dexinfo.py: LEB128 and Dalvik instruction lengths used to walk original bytecode."""

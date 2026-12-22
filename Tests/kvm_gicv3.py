@@ -26,6 +26,13 @@ from Scripts import cm3588 as ctl  # noqa: E402
 from Emulation.console_tap import Await as stock_await  # noqa: E402
 
 
+def console_typed(argv):
+    """The probes typed by a cm3588 command line, without the sequential-console suffix every one must carry."""
+    typed = [argv[i + 1] for i, arg in enumerate(argv) if arg == '--console-cmd']
+    assert all(text.endswith(ctl.DONE_SUFFIX) for text in typed), 'probe without the done marker'
+    return [text[:-len(ctl.DONE_SUFFIX)] for text in typed]
+
+
 def fixture():
     tree = fdt.Tree(fdt.Node())
     tree.root.set('interrupt-parent', 10)
@@ -423,7 +430,7 @@ class KvmContracts(unittest.TestCase):
             self.assertEqual('off', off[off.index('--kvm-bootanimation') + 1])
             self.assertEqual('reboot', cmd[cmd.index('--kvm-guest-reset') + 1])
             self.assertEqual(p != 'p1', '--stop-marker' in cmd)
-            typed = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == '--console-cmd']
+            typed = console_typed(cmd)
             self.assertTrue(typed and all(ctl.MARKER not in text for text in typed))
             if p != 'p1':
                 self.assertEqual(ctl.MARKER, cmd[cmd.index('--stop-marker') + 1])
@@ -434,13 +441,13 @@ class KvmContracts(unittest.TestCase):
             with self.subTest(argv=argv), self.assertRaises(ValueError):
                 ctl.make_command(ctl.cli(argv), 'kvm3-test.qcow2')
         saving = ctl.make_command(ctl.cli(['p4', '--save-state', 'kvm3-clean', '--guest-reset', 'stop']), 'x.qcow2')
-        typed = [saving[i + 1] for i, arg in enumerate(saving) if arg == '--console-cmd']
+        typed = console_typed(saving)
         self.assertEqual(('stop', 'kvm3-clean'), (saving[saving.index('--kvm-guest-reset') + 1],
                                                   saving[saving.index('--save-state') + 1]))
         self.assertNotIn('--stop-marker', saving)                   # the guest's own restart ends the run
         self.assertTrue(typed[-1].endswith('; reboot; sleep 3600'))
         repeated = ctl.make_command(ctl.cli(['p4', '--reboots', '2']), 'x.qcow2')
-        typed = [repeated[i + 1] for i, arg in enumerate(repeated) if arg == '--console-cmd']
+        typed = console_typed(repeated)
         self.assertEqual(2, sum(text.endswith('; reboot; sleep 3600') for text in typed))
         self.assertEqual(3, sum(text.startswith(ctl.BOOTED + '; ' + ctl.LAUNCHED) for text in typed))
         self.assertEqual(3, typed.count(ctl.SYSTEM_SERVER))
@@ -448,7 +455,8 @@ class KvmContracts(unittest.TestCase):
         self.assertLess(typed.index(ctl.DMA_WRITE), typed.index(ctl.DMA_READ))
         self.assertEqual(1, typed.count(ctl.quiet(ctl.HOMES)))
         # after each intermediate restart nothing is typed until the next kernel's banner
-        order = [(arg, repeated[i + 1]) for i, arg in enumerate(repeated) if arg in ('--console-cmd', '--console-await')]
+        order = [(arg, repeated[i + 1].removesuffix(ctl.DONE_SUFFIX)) for i, arg in enumerate(repeated)
+                 if arg in ('--console-cmd', '--console-await')]
         pauses = [i for i, (arg, _) in enumerate(order) if arg == '--console-await']
         self.assertEqual(2, len(pauses))
         for i in pauses:
@@ -457,7 +465,7 @@ class KvmContracts(unittest.TestCase):
             self.assertEqual(ctl.quiet(ctl.IRQ + '; sleep 3; ' + ctl.IRQ), order[i + 1][1])
         self.assertNotIn('--console-await', saving)                 # the final restart ends the run
         self.assertEqual([ctl.TOUCH, ctl.BACKTAP, ctl.quiet(ctl.IRQ), ctl.FINISHED], typed[-4:])
-        self.assertNotIn(ctl.TOUCH, [saving[i + 1] for i, arg in enumerate(saving) if arg == '--console-cmd'])
+        self.assertNotIn(ctl.TOUCH, console_typed(saving))
         self.assertEqual((12, 34), ctl.cli(['p4', '--tap', '12,34']).tap)
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             ctl.cli(['p4', '--tap', '1280,10'])
@@ -465,6 +473,9 @@ class KvmContracts(unittest.TestCase):
             self.assertFalse(any(marker in text for text in typed))  # only the output announces the wait
         # every evidence line starts a fresh line: the echo of a command typed ahead can stand before it
         self.assertEqual([], [text for text in typed if re.search(r'(?<!echo; )echo K3_', text)])
+        # sequential console: one probe at a time, each ends by printing DONE (never part of the typed text)
+        self.assertEqual(ctl.DONE, repeated[repeated.index('--console-done') + 1])
+        self.assertFalse(any(ctl.DONE in text for text in repeated if text != ctl.DONE))
 
     def test_console_await_keeps_its_place(self):
         parser = argparse.ArgumentParser()

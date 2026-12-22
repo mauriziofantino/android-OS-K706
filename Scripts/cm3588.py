@@ -33,6 +33,10 @@ SECONDS = {'p1': 60, 'p2': 600, 'p3': 1200, 'p4': 3000}
 PREVIOUS = {'p1': 'preflight', 'p2': 'p1', 'p3': 'p2', 'p4': 'p3'}
 MARKER = 'K3_FINISHED'
 FINISHED = 'echo "K3_FIN""ISHED"'      # the typed text never contains MARKER, only the output does
+# Sequential console (stock.py --console-done): every typed probe ends by printing DONE, and the tap types the next
+# one only after it. Typing ahead put the echo of the next probe inside the output of the running one.
+DONE = 'K3_DONE'
+DONE_SUFFIX = '; dmesg -n 1; echo; echo K3_D""ONE; dmesg -n 8'
 
 # Each line is sent to the original Android serial shell. Never use a string
 # merely echoed back by the terminal as proof of execution. No adb or network.
@@ -198,7 +202,11 @@ def make_command(args, overlay):
            '--kvm-guest-reset', args.guest_reset]
     kvm.require(args.guest_reset == 'reboot' or not args.reboots, 'guest restarts need --guest-reset reboot')
     for text in commands(phase, args.reboots, final_reboot):
-        cmd.extend(['--console-await' if isinstance(text, Await) else '--console-cmd', str(text)])
+        if isinstance(text, Await):
+            cmd.extend(['--console-await', str(text)])
+        else:
+            cmd.extend(['--console-cmd', text + DONE_SUFFIX])
+    cmd.extend(['--console-done', DONE])
     if phase != 'p1' and not final_reboot:
         cmd.extend(['--stop-marker', MARKER])
     if screen:

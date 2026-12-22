@@ -14,6 +14,10 @@ stops typing until its text has appeared after the previous command was typed, a
 the trigger after it. The tap types one command ahead of the shell (every prompt, including the one a typed empty
 line produces, is a trigger), so without a pause a command typed before a restart is lost with the old kernel's
 terminal buffer, or runs in the old system while it shuts down.
+
+With `done` (stock.py --console-done TEXT, opt-in) the tap is sequential: after typing a command it waits until
+TEXT appears (each command prints it last, as output only) before the next trigger counts, so nothing is typed while
+a command runs and the echo of typed text never lands inside command output. An Await item ends that wait too.
 """
 from __future__ import annotations
 
@@ -27,7 +31,7 @@ class Await(str):
 
 
 class ConsoleTap(threading.Thread):
-    def __init__(self, commands=(), trigger='console:/', mirror=None):
+    def __init__(self, commands=(), trigger='console:/', mirror=None, done=None):
         super().__init__(daemon=True)
         self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.server.bind(('127.0.0.1', 0))
@@ -36,6 +40,7 @@ class ConsoleTap(threading.Thread):
         self.endpoint = 'tcp:127.0.0.1:%d' % self.server.getsockname()[1]
         self.commands = [c if isinstance(c, Await) or c.endswith('\n') else c + '\n' for c in commands]
         self.trigger = trigger.encode()
+        self.done = done.encode() if done else None
         self.data = bytearray()
         self.sent = []                      # [(seconds since connection, command)]
         self.awaited = []                   # [(seconds since connection, text)] for Await items
@@ -57,6 +62,7 @@ class ConsoleTap(threading.Thread):
             link.settimeout(0.2)
             pending = list(self.commands)
             search_from = 0
+            running = False                 # sequential mode: the last typed command has not printed `done` yet
             while not self.stopping.is_set():
                 try:
                     chunk = link.recv(65536)
@@ -75,7 +81,13 @@ class ConsoleTap(threading.Thread):
                         break
                     self.awaited.append((round(time.monotonic() - started, 1), str(pending.pop(0))))
                     search_from = found + len(awaited)
-                if pending and not isinstance(pending[0], Await):
+                    running = False
+                if pending and not isinstance(pending[0], Await) and running:
+                    finished = self.data.find(self.done, search_from)
+                    if finished >= 0:
+                        search_from = finished + len(self.done)
+                        running = False
+                if pending and not isinstance(pending[0], Await) and not running:
                     found = self.data.find(self.trigger, search_from)
                     if found >= 0:
                         command = pending.pop(0)
@@ -88,6 +100,7 @@ class ConsoleTap(threading.Thread):
                             time.sleep(0.002)
                         self.sent.append((round(time.monotonic() - started, 1), command.strip()))
                         search_from = len(self.data)
+                        running = self.done is not None
         except Exception as exc:
             self.error = repr(exc)
         finally:
@@ -105,4 +118,6 @@ class ConsoleTap(threading.Thread):
                    'trigger': self.trigger.decode(), 'input_offset': self.input_offset, 'error': self.error}
         if any(isinstance(c, Await) for c in self.commands):
             summary['awaited'] = self.awaited
+        if self.done is not None:
+            summary['done'] = self.done.decode()
         return summary
