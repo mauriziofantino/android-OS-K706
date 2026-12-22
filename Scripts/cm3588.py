@@ -56,9 +56,10 @@ SERVICES = (
 FRAMEWORK = (
     r'echo K3_BOOT $(getprop sys.boot_completed); '
     r'echo K3_SYSTEM_SERVER $(pidof system_server); echo K3_SYSUI $(pidof com.android.systemui); '
+    r'echo K3_LAUNCHER $(getprop persist.sys.qf.launcher); '
     r'echo K3_HOME $(cmd package resolve-activity --brief -a android.intent.action.MAIN '
     r'-c android.intent.category.HOME | tail -1); '
-    r'dumpsys window windows | grep -E "mCurrentFocus|mFocusedApp"; '
+    r'dumpsys window displays | grep -E "mCurrentFocus|mFocusedApp"; '
     r'dumpsys activity activities | grep -m1 "mResumedActivity"; '
     r'dumpsys SurfaceFlinger --list | head -25; cat /proc/uptime'
 )
@@ -71,6 +72,22 @@ HOMES = (r'echo K3_HOMES begin; cmd package query-activities --brief -a android.
          r'/vendor/etc/preferred-apps 2>&1; dumpsys package preferred-xml 2>&1 | head -40; '
          r'getprop | grep -iE "launcher|home|theme|qf.sf" | head -30; '
          r'logcat -d -v brief | grep -iE "ResolverActivity|preferred|launcher" | tail -30; echo K3_HOMES end')
+# Input as a person at the radio: QEMU's VNC pointer and keys -> touch bridge (testbench UART) -> k706-touchd
+# (uinput). Each probe announces that it waits (the typed text never contains the marker, only the output does);
+# run_phase() then taps TAP on the launcher or presses F1 (KEY_HOMEPAGE in k706-touchd) through the loopback VNC.
+TAP = (370, 594)        # 'Music' tile of the QF City launcher, 1280x720 display, first-run layout (p4 1797941865063200741)
+RESUMED = 'dumpsys activity activities | grep -m1 mResumedActivity'
+TOUCH = (r'L=$(getprop persist.sys.qf.launcher); dmesg -n 1; echo K3_TOUCH_""READY $(cut -d" " -f1 /proc/uptime); '
+         r'n=0; while ' + RESUMED + r' | grep -q " $L/" && [ $n -lt 60 ]; do sleep 1; n=$((n+1)); done; '
+         r'echo K3_TOUCHED $n $(' + RESUMED + r' | grep -o "u0 [^ ]*" | cut -d" " -f2); '
+         r'dumpsys input | grep -m4 "MotionEvent(" | while read -r m; do '
+         r'echo K3_MOTION $(echo "$m" | grep -o "action=[A-Z_]*") $(echo "$m" | grep -o "pointers=\[[^]]*\]"); done; '
+         r'dmesg -n 8')
+HOMEKEY = (r'L=$(getprop persist.sys.qf.launcher); dmesg -n 1; echo K3_HOMEKEY_""READY $(cut -d" " -f1 /proc/uptime); '
+           r'n=0; until ' + RESUMED + r' | grep -q " $L/" || [ $n -ge 60 ]; do sleep 1; n=$((n+1)); done; '
+           r'echo K3_HOMED $n $(' + RESUMED + r' | grep -o "u0 [^ ]*" | cut -d" " -f2); dmesg -n 8')
+INPUT_MARKERS = (('K3_TOUCH_READY', 'tap'), ('K3_HOMEKEY_READY', 'home'))
+F1_KEYSYM = 0xffbe
 # Raw eMMC read rate (userdata partition, page cache dropped) and the busiest guest processes.
 EMMC_READ = (r'echo 3 > /proc/sys/vm/drop_caches; a=$(cut -d" " -f1 /proc/uptime); '
              r'dd if=/dev/block/mmcblk0p46 of=/dev/null bs=1048576 count=64 2>/dev/null; '
@@ -138,6 +155,8 @@ def commands(phase, reboots=0, final_reboot=False):
                 probes.append(REBOOT)
             if boot < reboots:
                 probes.append(NEW_KERNEL)
+        if not final_reboot:
+            probes += [TOUCH, HOMEKEY]
     if phase != 'p1' and not final_reboot:
         probes.append(quiet(IRQ))                 # timer ticks of every vCPU over the whole probe sequence
         probes.append(FINISHED)
@@ -344,16 +363,32 @@ def evaluate(phase, smp, result, console, screens, plan=None):
                 and all(digest == written[0][0] for digest in again))
         if final:
             checks['guest stopped itself'] = bool(result.get('guest_stopped'))
-        # The last two HOME answers must name the same launcher, resumed and focused in the last framework probe.
-        # The chooser (android/...ResolverActivity) and Settings' FallbackHome answer HOME too: neither is a launcher.
-        homes = list(re.finditer(r'^K3_HOME ([\w.]+)/([.\w$]+)$', transcript, re.M))
-        launcher = homes[-1][1] if homes and homes[-1][1] != 'android' and not homes[-1][2].endswith(
-            'FallbackHome') else None
-        after = transcript[homes[-1].end():] if homes else ''
-        checks['foreground HOME candidate'] = (
-            launcher is not None and len(homes) >= 2 and homes[-1].groups() == homes[-2].groups()
-            and all(re.search(r'^[^\n]*' + label + r'[^\n]*\b' + re.escape(launcher) + '/', after, re.M)
-                    for label in ('mResumedActivity', 'mCurrentFocus')))
+        # QF starts the launcher named by persist.sys.qf.launcher; its PackageManager answers a generic HOME query
+        # with the chooser or Settings' FallbackHome, neither of which is a launcher. The last framework probe must
+        # show the launcher resumed and focused.
+        named = list(re.finditer(r'^K3_LAUNCHER ?([\w.]*)\s*$', transcript, re.M))
+        after = transcript[named[-1].end():] if named else ''
+        homes = re.findall(r'^K3_HOME ([\w.]+)/([.\w$]+)$', after, re.M)
+        launcher = named[-1][1] if named and named[-1][1] else homes[0][0] if homes and homes[0][0] != 'android' \
+            and not homes[0][1].endswith('FallbackHome') else None
+        checks['launcher in front'] = launcher is not None and all(
+            re.search(r'^[^\n]*' + label + r'[^\n]*\b' + re.escape(launcher) + '/', after, re.M)
+            for label in ('mResumedActivity', 'mCurrentFocus'))
+        if not final:
+            # a tap on the launcher (VNC pointer -> touch bridge -> k706-touchd) starts another activity, delivered
+            # at the tapped display position; the HOME key brings the launcher back
+            tap = plan.get('tap') or TAP
+            touched = re.findall(r'^K3_TOUCHED (\d+) (\S*)\s*$', transcript, re.M)
+            homed = re.findall(r'^K3_HOMED (\d+) (\S*)\s*$', transcript, re.M)
+            downs = [(float(x), float(y)) for action, x, y in re.findall(
+                r'^K3_MOTION action=(\w+) pointers=\[0: \(([-\d.]+), ([-\d.]+)\)\]', transcript, re.M) if action == 'DOWN']
+            checks['tap on the launcher starts an activity'] = (
+                launcher is not None and len(touched) == 1 and int(touched[0][0]) < 60
+                and bool(touched[0][1]) and not touched[0][1].startswith(launcher + '/')
+                and any(abs(x - tap[0]) <= 2 and abs(y - tap[1]) <= 2 for x, y in downs))
+            checks['HOME key returns to the launcher'] = (
+                launcher is not None and len(homed) == 1 and int(homed[0][0]) < 60
+                and homed[0][1].startswith(launcher + '/'))
         checks['DPU image candidate'] = any(shot['valid'] and shot['sample_colours'] > 1 for shot in screens.values())
     status = 'FAIL' if errors else 'PASS' if all(checks.values()) else 'INCOMPLETE'
     return {'phase': phase, 'status': status, 'checks': checks, 'errors': errors[:10], 'irqs': irqs,
@@ -445,17 +480,100 @@ def sample_host():
     }
 
 
+def vnc_input(port, events, host='127.0.0.1'):
+    """Pointer and key events through QEMU's loopback VNC server (RFB 3.8, security None, shared session).
+    events: ('pointer', x, y, buttons), ('key', keysym, down) or ('pause', seconds). Returns the console size."""
+    import socket
+    import struct
+    with socket.create_connection((host, port), timeout=5) as link:
+        def read(count):
+            data = b''
+            while len(data) < count:
+                chunk = link.recv(count - len(data))
+                if not chunk:
+                    raise ConnectionError('the VNC server closed the connection')
+                data += chunk
+            return data
+
+        kvm.require(read(12).startswith(b'RFB 003.'), 'not an RFB server')
+        link.sendall(b'RFB 003.008\n')
+        kvm.require(1 in read(read(1)[0]), 'VNC server without security type None')
+        link.sendall(b'\x01')
+        kvm.require(struct.unpack('>I', read(4))[0] == 0, 'VNC security handshake failed')
+        link.sendall(b'\x01')                                       # ClientInit: shared with the viewer
+        width, height = struct.unpack('>HH', read(4))
+        read(16)
+        read(struct.unpack('>I', read(4))[0])
+        for kind, *values in events:
+            if kind == 'pointer':
+                x, y, buttons = values
+                kvm.require(0 <= x < width and 0 <= y < height, f'({x}, {y}) outside the {width}x{height} console')
+                link.sendall(struct.pack('>BBHH', 5, buttons, x, y))
+            elif kind == 'key':
+                keysym, down = values
+                link.sendall(struct.pack('>BBxxI', 4, int(down), keysym))
+            else:
+                time.sleep(values[0])
+        time.sleep(0.3)                                             # let QEMU take the events before closing
+        return width, height
+
+
+class GuestInput:
+    """p4: the tap and the HOME key, each sent once the guest probe announces it waits for it (console mirror)."""
+
+    def __init__(self, mirror, port, tap):
+        self.mirror, self.port, self.tap = Path(mirror), port, tap
+        self.offset, self.text = 0, ''
+        self.pending = list(INPUT_MARKERS)
+        self.actions = []
+
+    def poll(self, elapsed):
+        if not self.pending or not self.mirror.is_file():
+            return
+        with self.mirror.open('rb') as handle:
+            handle.seek(self.offset)
+            data = handle.read()
+        self.offset += len(data)
+        self.text = (self.text + clean(data.decode('utf-8', 'replace')))[-65536:]
+        marker, action = self.pending[0]
+        found = re.search(r'^' + marker + r' ', self.text, re.M)
+        if not found:
+            return
+        self.pending.pop(0)
+        self.text = self.text[found.end():]
+        x, y = self.tap
+        events = ([('pointer', x, y, 0), ('pointer', x, y, 1), ('pause', 0.08), ('pointer', x, y, 0)]
+                  if action == 'tap' else [('key', F1_KEYSYM, 1), ('pause', 0.08), ('key', F1_KEYSYM, 0)])
+        record = {'marker': marker, 'action': action, 't': round(elapsed, 1)}
+        try:
+            record['console'] = vnc_input(self.port, events)
+        except (OSError, ValueError) as exc:
+            record['error'] = repr(exc)
+        self.actions.append(record)
+
+
 def run_phase(args, folder):
     stem = 'kvm3-' + folder.name
     cmd = make_command(args, stem + '.qcow2')
+    plan = {'reboots': args.reboots, 'final_reboot': bool(args.save_state), 'guest_reset': args.guest_reset}
+    guest_input = None
+    if args.phase == 'p4' and not plan['final_reboot']:
+        plan['tap'] = args.tap
+        guest_input = GuestInput(stock.K706_RUNS / (stem + '.console.log'), 5900 + args.vnc_display, args.tap)
     started = time.monotonic()
     with (folder / 'launch.log').open('wb') as log, (folder / 'host.jsonl').open('w') as host:
         # Separate process: QEMU is pinned before it initializes any vCPU. MCU relay and logger are not pinned.
         child = subprocess.Popen(cmd, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
+        sampled = 0.0
         while child.poll() is None:
-            print(json.dumps(sample_host()), file=host, flush=True)
+            now = time.monotonic()
+            if now - sampled >= 2:
+                print(json.dumps(sample_host()), file=host, flush=True)
+                sampled = now
+            if guest_input:
+                guest_input.poll(now - started)
             try:
-                child.wait(timeout=2)
+                child.wait(timeout=0.5)
             except subprocess.TimeoutExpired:
                 pass
     wall = round(time.monotonic() - started, 3)
@@ -478,8 +596,9 @@ def run_phase(args, folder):
                     screens[leaf] = screen_info(data)
     if child.returncode and not result.get('error'):
         result['error'] = f'launcher exit code {child.returncode}'
-    plan = {'reboots': args.reboots, 'final_reboot': bool(args.save_state), 'guest_reset': args.guest_reset}
     report = evaluate(args.phase, args.smp, result, console, screens, plan)
+    if guest_input:
+        report['guest_input'] = guest_input.actions
     report.update(wall_s=wall, receipt=str(path), console=result.get('console_mirror'),
                   kvm_timing=result.get('kvm_timing'), saved_state=result.get('saved_state'),
                   nisv=result.get('nisv'), nisv_emulated=result.get('nisv_emulated'),
@@ -548,7 +667,16 @@ def cli(argv=None):
                         help='a guest restart resets the machine (default) or stops the run')
     parser.add_argument('--reboots', type=int, default=0, choices=range(0, 6),
                         help='p4: restart the guest this many times after boot_completed and check every boot')
+    parser.add_argument('--tap', type=tap_position, default=TAP,
+                        help='p4: X,Y on the 1280x720 display tapped on the launcher (default: Music tile)')
     return parser.parse_args(argv)
+
+
+def tap_position(text):
+    x, y = (int(value) for value in text.split(','))
+    if not (0 <= x < 1280 and 0 <= y < 720):
+        raise argparse.ArgumentTypeError('X,Y on the 1280x720 display')
+    return x, y
 
 
 def main(argv=None):

@@ -9,6 +9,7 @@ import argparse
 import contextlib
 import gzip
 import hashlib
+import io
 from pathlib import Path
 import re
 import sys
@@ -453,6 +454,13 @@ class KvmContracts(unittest.TestCase):
             self.assertTrue(order[i - 1][1].endswith('; reboot; sleep 3600'))
             self.assertEqual(ctl.quiet(ctl.IRQ + '; sleep 3; ' + ctl.IRQ), order[i + 1][1])
         self.assertNotIn('--console-await', saving)                 # the final restart ends the run
+        self.assertEqual([ctl.TOUCH, ctl.HOMEKEY, ctl.quiet(ctl.IRQ), ctl.FINISHED], typed[-4:])
+        self.assertNotIn(ctl.TOUCH, [saving[i + 1] for i, arg in enumerate(saving) if arg == '--console-cmd'])
+        self.assertEqual((12, 34), ctl.cli(['p4', '--tap', '12,34']).tap)
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            ctl.cli(['p4', '--tap', '1280,10'])
+        for marker, _ in ctl.INPUT_MARKERS:
+            self.assertFalse(any(marker in text for text in typed))  # only the output announces the wait
 
     def test_console_await_keeps_its_place(self):
         parser = argparse.ArgumentParser()
@@ -569,8 +577,9 @@ class KvmContracts(unittest.TestCase):
         for reboots in (0, 2):
             report = ctl.evaluate('p4', 4, {}, '\n'.join(ctl.commands('p4', reboots)), {}, {'reboots': reboots})
             self.assertEqual('INCOMPLETE', report['status'])
-            for key in ('guest ELF32', 'sys.boot_completed', 'foreground HOME candidate', 'SurfaceFlinger PID',
-                        'system_server after zygote', 'boot_completed at each boot', 'entropy credited'):
+            for key in ('guest ELF32', 'sys.boot_completed', 'launcher in front', 'SurfaceFlinger PID',
+                        'system_server after zygote', 'boot_completed at each boot', 'entropy credited',
+                        'tap on the launcher starts an activity', 'HOME key returns to the launcher'):
                 self.assertFalse(report['checks'][key], key)
             self.assertEqual([], report['boots'])
 
@@ -589,22 +598,104 @@ class KvmContracts(unittest.TestCase):
 
     def test_launcher_in_front_is_neither_chooser_nor_fallback(self):
         banner = '[    0.000000] c0 Booting Linux on physical CPU 0x0\n'
+        launcher = 'com.android.launcher.city/com.android.launcher3.Launcher'
+        chooser = 'android/com.android.internal.app.ResolverActivity'
 
-        def framework(home, front=None):
-            front = front or home
-            return (f'K3_HOME {home}\n  mCurrentFocus=Window{{1 u0 {front}}}\n'
+        def framework(front, named='com.android.launcher.city', home=chooser):
+            return (f'K3_LAUNCHER {named}\nK3_HOME {home}\n  mCurrentFocus=Window{{1 u0 {front}}}\n'
                     f'    mResumedActivity: ActivityRecord{{2 u0 {front} t5}}\n')
 
         def in_front(transcript):
-            return ctl.evaluate('p4', 2, {}, banner + transcript, {})['checks']['foreground HOME candidate']
+            return ctl.evaluate('p4', 2, {}, banner + transcript, {})['checks']['launcher in front']
 
-        launcher = 'com.android.launcher.city/.Launcher'
-        chooser = 'android/com.android.internal.app.ResolverActivity'
-        self.assertTrue(in_front(framework(launcher) * 2))
-        self.assertFalse(in_front(framework(chooser) * 2))
-        self.assertFalse(in_front(framework('com.android.settings/.FallbackHome') * 2))
-        self.assertFalse(in_front(framework(chooser) + framework(launcher)))       # not stable yet
-        self.assertFalse(in_front(framework(launcher) * 2 + framework(launcher, front=chooser)))
+        # QF's PackageManager answers a generic HOME query with the chooser even with its launcher in front
+        self.assertTrue(in_front(framework('com.android.settings/.FallbackHome') + framework(launcher)))
+        self.assertFalse(in_front(framework(launcher) + framework('com.android.settings/.FallbackHome')))
+        self.assertFalse(in_front(framework(chooser)))
+        self.assertFalse(in_front(framework(launcher).replace('mCurrentFocus=Window{1 u0 com.android.launcher.city',
+                                                               'mCurrentFocus=Window{1 u0 com.qf.music')))
+        # without the QF property a concrete HOME answer names the launcher; the chooser never does
+        self.assertTrue(in_front(framework(launcher, named='', home='com.android.launcher.city/.Launcher')))
+        self.assertFalse(in_front(framework(chooser, named='', home=chooser)))
+        self.assertFalse(in_front(framework('com.android.settings/.FallbackHome', named='',
+                                            home='com.android.settings/.FallbackHome')))
+
+    def test_tap_and_home_key_evidence(self):
+        banner = '[    0.000000] c0 Booting Linux on physical CPU 0x0\n'
+        launcher = 'com.android.launcher.city/com.android.launcher3.Launcher'
+        front = (f'K3_LAUNCHER com.android.launcher.city\n  mCurrentFocus=Window{{1 u0 {launcher}}}\n'
+                 f'    mResumedActivity: ActivityRecord{{2 u0 {launcher} t5}}\n')
+        x, y = ctl.TAP
+        touched = (f'K3_TOUCH_READY 80.10\nK3_TOUCHED 2 com.qf.music/.MusicActivity\n'
+                   f'K3_MOTION action=DOWN pointers=[0: ({x}.0, {y}.0)]\nK3_MOTION action=UP pointers=[0: ({x}.0, {y}.0)]\n')
+        homed = f'K3_HOMEKEY_READY 85.00\nK3_HOMED 1 {launcher}\n'
+
+        def checks(transcript, plan=None):
+            return ctl.evaluate('p4', 2, {}, banner + front + transcript, {}, plan)['checks']
+
+        good = checks(touched + homed)
+        self.assertTrue(good['tap on the launcher starts an activity'])
+        self.assertTrue(good['HOME key returns to the launcher'])
+        self.assertFalse(checks(touched.replace('com.qf.music/.MusicActivity', launcher))[
+            'tap on the launcher starts an activity'])                            # nothing opened
+        self.assertFalse(checks(touched.replace('K3_TOUCHED 2', 'K3_TOUCHED 60'))[
+            'tap on the launcher starts an activity'])                            # timed out
+        self.assertFalse(checks(touched.replace(f'({x}.0, {y}.0)', f'({y}.0, {x}.0)'))[
+            'tap on the launcher starts an activity'])                            # delivered at the wrong place
+        self.assertFalse(checks(touched + homed.replace(launcher, 'com.qf.music/.MusicActivity'))[
+            'HOME key returns to the launcher'])
+        saving = checks(touched + homed, {'reboots': 0, 'final_reboot': True})
+        self.assertNotIn('tap on the launcher starts an activity', saving)      # a final restart has no input test
+
+    def test_guest_input_waits_for_the_probe_and_speaks_rfb(self):
+        import socket
+        import threading
+        received = bytearray()
+        server = socket.socket()
+        server.bind(('127.0.0.1', 0))
+        server.listen(4)
+        port = server.getsockname()[1]
+
+        def serve():
+            for _ in range(2):
+                link, _ = server.accept()
+                with link:
+                    link.sendall(b'RFB 003.008\n')
+                    link.recv(12)
+                    link.sendall(b'\x01\x01')                   # one security type: None
+                    link.recv(1)
+                    link.sendall(b'\x00\x00\x00\x00')
+                    link.recv(1)                                  # ClientInit
+                    link.sendall(b'\x05\x00\x02\xd0' + bytes(16) + b'\x00\x00\x00\x01k')
+                    link.settimeout(2)
+                    try:
+                        while chunk := link.recv(4096):
+                            received.extend(chunk)
+                    except socket.timeout:
+                        pass
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        with tempfile.TemporaryDirectory(dir=ROOT / 'Tests') as tmp:
+            mirror = Path(tmp) / 'run.console.log'
+            mirror.write_bytes(b'console:/ # L=$(getprop persist.sys.qf.launcher); echo K3_TOUCH_""READY $(cut)\r\n')
+            driver = ctl.GuestInput(mirror, port, (370, 594))
+            driver.poll(1.0)
+            self.assertEqual([], driver.actions)                  # the typed text is not the announcement
+            with mirror.open('ab') as handle:
+                handle.write(b'\x1b[0mK3_TOUCH_READY 80.1\r\n')
+            driver.poll(2.0)
+            with mirror.open('ab') as handle:
+                handle.write(b'K3_TOUCHED 2 com.qf.music/.Music\r\nK3_HOMEKEY_READY 85.0\r\n')
+            driver.poll(3.0)
+            driver.poll(4.0)
+        thread.join(10)
+        server.close()
+        self.assertEqual([('K3_TOUCH_READY', 'tap', [1280, 720]), ('K3_HOMEKEY_READY', 'home', [1280, 720])],
+                         [(a['marker'], a['action'], list(a['console'])) for a in driver.actions])
+        tap = [bytes([5, buttons]) + (370).to_bytes(2, 'big') + (594).to_bytes(2, 'big') for buttons in (0, 1, 0)]
+        keys = [bytes([4, down, 0, 0]) + ctl.F1_KEYSYM.to_bytes(4, 'big') for down in (1, 0)]
+        self.assertEqual(b''.join(tap + keys), bytes(received))
 
     def test_irq_and_redistributor_evidence(self):
         result = {'profile_variant': kvm.PROFILE, 'kvm_prestart': {'irqchip': 'kvm-arm-gicv3'},
@@ -661,6 +752,7 @@ class ExportTests(unittest.TestCase):
         self.assertEqual('A10_EMU', run.configuration)
         self.assertEqual('127.0.0.1:0', args[args.index('-vnc') + 1])
         self.assertEqual(str(stock.K706_QEMU.parent), args[args.index('-L') + 1])
+        self.assertEqual('-global', args[args.index(stock.KVM_CONSOLE_ROTATION) - 1])   # VNC = touch coordinates
         self.assertNotIn('nohz=off', run.extra_bootargs)
         self.assertIn('el3=off', args[args.index('-machine') + 1])
         self.assertTrue(args[args.index('-machine') + 1].endswith(',' + kvm.MACHINE_OPTIONS))

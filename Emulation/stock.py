@@ -403,8 +403,11 @@ class StockRun:
             pin = ['taskset', '-c', self.host_cpus] if self.kvm3 else []
             if self.kvm3:
                 handoff += list(kvm3.DEVICE_GLOBALS)
-            # -L: the staged keymaps/en-us (a build without xkbcommon has no other keymap source).
-            remote = ['-L', str(K706_QEMU.parent), '-vnc', self.vnc] if self.kvm3 and self.vnc else []
+            # -L: the staged keymaps/en-us (a build without xkbcommon has no other keymap source). The console shows the
+            # 720x1280 panel turned to the 1280x720 logical display (QF composes with persist.sys.qf.sf.hwrotation=90),
+            # so a VNC pointer position is the display coordinate the touch bridge reports (as Emulation/demo.py).
+            remote = (['-L', str(K706_QEMU.parent), '-vnc', self.vnc, '-global', KVM_CONSOLE_ROTATION]
+                      if self.kvm3 and self.vnc else [])
             return [*pin, K706_QEMU, '-machine', machine, *common, *firmware,
                     *handoff, *remote,
                     '-device', f'loader,file=Image,addr={K706_KERNEL:#x},force-raw=on',
@@ -828,6 +831,7 @@ K706_RUNS = LOCAL / 'k706-qemu' / 'runs'
 K706_KERNEL = 0x80080000          # original DRAM base + text_offset
 K706_DTB = 0x83000000             # below the first reserved region (audio-mem 0x87400000)
 K706_INITRD = 0x84000000
+KVM_CONSOLE_ROTATION = 'sprd-dpu-r4p0.console-rotation=90'      # VNC console of KVM runs only (not the guest)
 K706_TOUCH_UART = '/soc/ap-apb/serial@70f00000'   # testbench input UART (W-46 touch-bridge), not in the original DT
 DEMO = LOCAL / 'k706-qemu' / 'demo'
 DEMO_MARKER = 'K706-DEMO-READY-42'               # the shell prints it for "echo K706-DEMO-READY-$((40+2))"
