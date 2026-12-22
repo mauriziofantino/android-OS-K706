@@ -230,9 +230,15 @@ bash Scripts/cm3588.sh stop                           # or Ctrl+C in the first t
 - End: Ctrl+C, `bash Scripts/cm3588.sh stop`, or `--seconds N` (default and maximum 14400 s). The launcher stops
   the guest, writes the receipt `Local/k706-qemu/runs/kvm3-<ns>-watch.zip` and the report
   `Local/cm3588/<ns>-watch/report.json` (status DONE or FAIL, never PASS: a session is not a test). From SSH, start
-  it detached: `nohup bash Scripts/cm3588.sh watch --state kvm3-clean-1 > Local/cm3588/watch.out 2>&1 &`.
+  it detached: `setsid nohup bash Scripts/cm3588.sh watch --state kvm3-clean-1 > Local/cm3588/watch.out 2>&1
+  < /dev/null &`. Without `setsid`, closing the SSH window ends the session as Ctrl+C does (the launcher treats
+  SIGHUP like SIGINT, also under `nohup`).
   The report gives `ended_by`, the boot table, `identity_reported` (null until the guest has printed the identity
   digests, after `boot_completed`) and `overlay_area_white` of the last scan-out.
+- Screen on another computer: `ssh -L 5900:127.0.0.1:5900 pi@<CM3588>` and a VNC viewer (for example TigerVNC) on
+  `localhost:5900`. QEMU's VNC server is shared and listens on the CM3588's loopback only; a click is a touch. The
+  automation key of this testbench is `restrict`ed in `authorized_keys` (no forwarding), so the tunnel needs another
+  login; `sshd` itself does not forbid forwarding.
 - Console: after the last probe the guest console keeps kernel messages up to KERN_WARNING (`dmesg -n 5`); the
   permissive SELinux audit records would otherwise fill it at 15–45 KiB/s. The kernel log keeps every message.
 - Disk: each session writes only its own new run overlay; the next one starts again from the unchanged state, so
