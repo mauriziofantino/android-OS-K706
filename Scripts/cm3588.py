@@ -77,9 +77,9 @@ HOMES = (r'echo K3_HOMES begin; cmd package query-activities --brief -a android.
          r'/vendor/etc/preferred-apps 2>&1; dumpsys package preferred-xml 2>&1 | head -40; '
          r'getprop | grep -iE "launcher|home|theme|qf.sf" | head -30; '
          r'logcat -d -v brief | grep -iE "ResolverActivity|preferred|launcher" | tail -30; echo K3_HOMES end')
-# Input as a person at the radio: QEMU's VNC pointer and keys -> touch bridge (testbench UART) -> k706-touchd
-# (uinput). Each probe announces that it waits (the typed text never contains the marker, only the output does);
-# run_phase() then taps TAP on the launcher or presses F1 (KEY_HOMEPAGE in k706-touchd) through the loopback VNC.
+# Input as a person at the radio: QEMU's VNC pointer -> touch bridge (testbench UART) -> k706-touchd (uinput).
+# Each probe announces that it waits (the typed text never contains the marker, only the output does);
+# run_phase() then taps TAP on the launcher, later the back arrow of the status bar, through the loopback VNC.
 TAP = (370, 594)        # 'Music' tile of the QF City launcher, 1280x720 display, first-run layout (p4 1797941865063200741)
 RESUMED = 'dumpsys activity activities | grep -m1 mResumedActivity'
 TOUCH = (r'L=$(getprop persist.sys.qf.launcher); E=; for d in /sys/class/input/event*; do '
@@ -88,20 +88,23 @@ TOUCH = (r'L=$(getprop persist.sys.qf.launcher); E=; for d in /sys/class/input/e
          r'timeout 20 getevent -lt -c 6 $E | sed "s/^/K3_GETEVENT /"; '
          r'n=0; while ' + RESUMED + r' | grep -q " $L/" && [ $n -lt 30 ]; do sleep 1; n=$((n+1)); done; '
          r'echo K3_TOUCHED $n $(' + RESUMED + r' | grep -o "u0 [^ ]*" | cut -d" " -f2); '
-         r'dumpsys input > /data/local/tmp/k3-input.txt; '
-         r'grep -m4 "MotionEvent(" /data/local/tmp/k3-input.txt | while read -r m; do '
-         r'echo K3_MOTION $(echo "$m" | grep -o "action=[A-Z_]*") $(echo "$m" | grep -o "pointers=\[[^]]*\]"); done; '
+         r'dumpsys input > /data/local/tmp/k706-input.txt; '
+         r'grep -A6 "RecentQueue" /data/local/tmp/k706-input.txt | grep -i "DOWN" | head -2 | cut -c1-300 | '
+         r'sed "s/^ */K3_RECENT /"; '
          r'grep -E "InputFilterEnabled|DispatchEnabled|DispatchFrozen|FocusedWindow|RecentQueue" '
-         r'/data/local/tmp/k3-input.txt | head -8 | sed "s/^ */K3_DISPATCH /"; '
+         r'/data/local/tmp/k706-input.txt | head -8 | sed "s/^ */K3_DISPATCH /"; '
          r'grep -h "^ *3:" /proc/tty/driver/* | sed "s/^/K3_TTY /"; dmesg -n 8')
-HOMEKEY = (r'L=$(getprop persist.sys.qf.launcher); dmesg -n 1; echo K3_HOMEKEY_""READY $(cut -d" " -f1 /proc/uptime); '
-           r'n=0; until ' + RESUMED + r' | grep -q " $L/" || [ $n -ge 60 ]; do sleep 1; n=$((n+1)); done; '
-           r'echo K3_HOMED $n $(' + RESUMED + r' | grep -o "u0 [^ ]*" | cut -d" " -f2); dmesg -n 8')
-INPUT_MARKERS = (('K3_TOUCH_READY', 'tap'), ('K3_HOMEKEY_READY', 'home'))
+# The radio has no HOME or BACK key here: the vendor Generic.kl maps HOME and BACK to 604 and 606 and comments
+# out 172 and 158. The way back is the back arrow of the QF status bar, tapped like the tile.
+BACK_ARROW = (1232, 32)
+BACKTAP = (r'L=$(getprop persist.sys.qf.launcher); dmesg -n 1; echo K3_BACK_""READY $(cut -d" " -f1 /proc/uptime); '
+           r'n=0; until ' + RESUMED + r' | grep -q " $L/" || [ $n -ge 30 ]; do sleep 1; n=$((n+1)); done; '
+           r'echo K3_BACKED $n $(' + RESUMED + r' | grep -o "u0 [^ ]*" | cut -d" " -f2); '
+           r'grep -h "^ *3:" /proc/tty/driver/* | sed "s/^/K3_TTY /"; dmesg -n 8')
+INPUT_MARKERS = ('K3_TOUCH_READY', 'K3_BACK_READY')
 # Guest uptime at which the QF launcher is the resumed activity (polled each second, up to 240 s after boot_completed).
 LAUNCHED = (r'L=$(getprop persist.sys.qf.launcher); n=0; until ' + RESUMED + r' | grep -q " $L/" || [ $n -ge 240 ]; '
             r'do sleep 1; n=$((n+1)); done; dmesg -n 1; echo K3_LAUNCHED $n $(cut -d" " -f1 /proc/uptime); dmesg -n 8')
-F1_KEYSYM = 0xffbe
 # Raw eMMC read rate (userdata partition, page cache dropped) and the busiest guest processes.
 EMMC_READ = (r'echo 3 > /proc/sys/vm/drop_caches; a=$(cut -d" " -f1 /proc/uptime); '
              r'dd if=/dev/block/mmcblk0p46 of=/dev/null bs=1048576 count=64 2>/dev/null; '
@@ -170,7 +173,7 @@ def commands(phase, reboots=0, final_reboot=False):
             if boot < reboots:
                 probes.append(NEW_KERNEL)
         if not final_reboot:
-            probes += [TOUCH, HOMEKEY]
+            probes += [TOUCH, BACKTAP]
     if phase != 'p1' and not final_reboot:
         probes.append(quiet(IRQ))                 # timer ticks of every vCPU over the whole probe sequence
         probes.append(FINISHED)
@@ -402,16 +405,16 @@ def evaluate(phase, smp, result, console, screens, plan=None):
             # at the tapped display position; the HOME key brings the launcher back
             tap = plan.get('tap') or TAP
             touched = re.findall(r'^K3_TOUCHED (\d+) (\S*)\s*$', transcript, re.M)
-            homed = re.findall(r'^K3_HOMED (\d+) (\S*)\s*$', transcript, re.M)
-            downs = [(float(x), float(y)) for action, x, y in re.findall(
-                r'^K3_MOTION action=(\w+) pointers=\[0: \(([-\d.]+), ([-\d.]+)\)\]', transcript, re.M) if action == 'DOWN']
+            backed = re.findall(r'^K3_BACKED (\d+) (\S*)\s*$', transcript, re.M)
+            downs = [(float(x), float(y)) for x, y in re.findall(
+                r'^K3_RECENT .*?DOWN.*?\(([-\d.]+), ([-\d.]+)\)', transcript, re.M)]
             checks['tap on the launcher starts an activity'] = (
                 launcher is not None and len(touched) == 1 and int(touched[0][0]) < 30
                 and bool(touched[0][1]) and not touched[0][1].startswith(launcher + '/')
                 and any(abs(x - tap[0]) <= 2 and abs(y - tap[1]) <= 2 for x, y in downs))
-            checks['HOME key returns to the launcher'] = (
-                launcher is not None and len(homed) == 1 and int(homed[0][0]) < 60
-                and homed[0][1].startswith(launcher + '/'))
+            checks['back arrow returns to the launcher'] = (
+                launcher is not None and len(backed) == 1 and int(backed[0][0]) < 30
+                and backed[0][1].startswith(launcher + '/'))
         checks['DPU image candidate'] = any(shot['valid'] and shot['sample_colours'] > 1 for shot in screens.values())
     status = 'FAIL' if errors else 'PASS' if all(checks.values()) else 'INCOMPLETE'
     return {'phase': phase, 'status': status, 'checks': checks, 'errors': errors[:10], 'irqs': irqs,
@@ -545,12 +548,12 @@ def vnc_input(port, events, host='127.0.0.1'):
 
 
 class GuestInput:
-    """p4: the tap and the HOME key, each sent once the guest probe announces it waits for it (console mirror)."""
+    """p4: the tile and the back arrow, each tapped once the guest probe announces it waits for it (console mirror)."""
 
-    def __init__(self, mirror, port, tap):
-        self.mirror, self.port, self.tap = Path(mirror), port, tap
+    def __init__(self, mirror, port, tap, back=BACK_ARROW):
+        self.mirror, self.port = Path(mirror), port
         self.offset, self.text = 0, ''
-        self.pending = list(INPUT_MARKERS)
+        self.pending = list(zip(INPUT_MARKERS, (tap, back)))
         self.actions = []
 
     def poll(self, elapsed):
@@ -561,17 +564,15 @@ class GuestInput:
             data = handle.read()
         self.offset += len(data)
         self.text = (self.text + clean(data.decode('utf-8', 'replace')))[-65536:]
-        marker, action = self.pending[0]
+        marker, (x, y) = self.pending[0]
         found = re.search(r'^' + marker + r' ', self.text, re.M)
         if not found:
             return
         self.pending.pop(0)
         self.text = self.text[found.end():]
-        x, y = self.tap
-        events = [('pause', 1.5)] + (       # the probe's getevent is reading the touch device by then
-            [('pointer', x, y, 0), ('pointer', x, y, 1), ('pause', 0.08), ('pointer', x, y, 0)]
-            if action == 'tap' else [('key', F1_KEYSYM, 1), ('pause', 0.08), ('key', F1_KEYSYM, 0)])
-        record = {'marker': marker, 'action': action, 't': round(elapsed, 1)}
+        # 1.5 s: the probe's getevent is reading the touch device by then
+        events = [('pause', 1.5), ('pointer', x, y, 0), ('pointer', x, y, 1), ('pause', 0.08), ('pointer', x, y, 0)]
+        record = {'marker': marker, 'tap': [x, y], 't': round(elapsed, 1)}
         try:
             record['console'] = vnc_input(self.port, events)
         except (OSError, ValueError) as exc:

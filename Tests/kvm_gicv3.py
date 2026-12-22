@@ -456,12 +456,12 @@ class KvmContracts(unittest.TestCase):
             self.assertTrue(order[i - 1][1].endswith('; reboot; sleep 3600'))
             self.assertEqual(ctl.quiet(ctl.IRQ + '; sleep 3; ' + ctl.IRQ), order[i + 1][1])
         self.assertNotIn('--console-await', saving)                 # the final restart ends the run
-        self.assertEqual([ctl.TOUCH, ctl.HOMEKEY, ctl.quiet(ctl.IRQ), ctl.FINISHED], typed[-4:])
+        self.assertEqual([ctl.TOUCH, ctl.BACKTAP, ctl.quiet(ctl.IRQ), ctl.FINISHED], typed[-4:])
         self.assertNotIn(ctl.TOUCH, [saving[i + 1] for i, arg in enumerate(saving) if arg == '--console-cmd'])
         self.assertEqual((12, 34), ctl.cli(['p4', '--tap', '12,34']).tap)
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             ctl.cli(['p4', '--tap', '1280,10'])
-        for marker, _ in ctl.INPUT_MARKERS:
+        for marker in ctl.INPUT_MARKERS:
             self.assertFalse(any(marker in text for text in typed))  # only the output announces the wait
 
     def test_console_await_keeps_its_place(self):
@@ -586,7 +586,7 @@ class KvmContracts(unittest.TestCase):
             self.assertEqual('INCOMPLETE', report['status'])
             for key in ('guest ELF32', 'sys.boot_completed', 'launcher in front', 'SurfaceFlinger PID',
                         'system_server after zygote', 'boot_completed at each boot', 'entropy credited',
-                        'tap on the launcher starts an activity', 'HOME key returns to the launcher',
+                        'tap on the launcher starts an activity', 'back arrow returns to the launcher',
                         'QF launcher at each boot', 'ART heap from the DDR size'):
                 self.assertFalse(report['checks'][key], key)
             self.assertEqual([], report['boots'])
@@ -628,31 +628,32 @@ class KvmContracts(unittest.TestCase):
         self.assertFalse(in_front(framework('com.android.settings/.FallbackHome', named='',
                                             home='com.android.settings/.FallbackHome')))
 
-    def test_tap_and_home_key_evidence(self):
+    def test_tap_and_back_arrow_evidence(self):
         banner = '[    0.000000] c0 Booting Linux on physical CPU 0x0\n'
         launcher = 'com.android.launcher.city/com.android.launcher3.Launcher'
         front = (f'K3_LAUNCHER com.android.launcher.city\n  mCurrentFocus=Window{{1 u0 {launcher}}}\n'
                  f'    mResumedActivity: ActivityRecord{{2 u0 {launcher} t5}}\n')
         x, y = ctl.TAP
-        touched = (f'K3_TOUCH_READY 80.10\nK3_TOUCHED 2 com.qf.music/.MusicActivity\n'
-                   f'K3_MOTION action=DOWN pointers=[0: ({x}.0, {y}.0)]\nK3_MOTION action=UP pointers=[0: ({x}.0, {y}.0)]\n')
-        homed = f'K3_HOMEKEY_READY 85.00\nK3_HOMED 1 {launcher}\n'
+        touched = (f'K3_TOUCH_READY 80.10\nK3_TOUCHED 1 com.qf.musicplayer/.ui.MainActivity\n'
+                   f'K3_RECENT MotionEvent(deviceId=4, source=0x00001002, displayId=0, action=DOWN, actionButton=0x0, '
+                   f'pointers=[0: ({x - 0.6}, {y - 1.2})]), policyFlags=0x62000000, age=812.1ms\n')
+        backed = f'K3_BACK_READY 85.00\nK3_BACKED 1 {launcher}\n'
 
         def checks(transcript, plan=None):
             return ctl.evaluate('p4', 2, {}, banner + front + transcript, {}, plan)['checks']
 
-        good = checks(touched + homed)
+        good = checks(touched + backed)
         self.assertTrue(good['tap on the launcher starts an activity'])
-        self.assertTrue(good['HOME key returns to the launcher'])
-        self.assertFalse(checks(touched.replace('com.qf.music/.MusicActivity', launcher))[
+        self.assertTrue(good['back arrow returns to the launcher'])
+        self.assertFalse(checks(touched.replace('com.qf.musicplayer/.ui.MainActivity', launcher))[
             'tap on the launcher starts an activity'])                            # nothing opened
-        self.assertFalse(checks(touched.replace('K3_TOUCHED 2', 'K3_TOUCHED 60'))[
+        self.assertFalse(checks(touched.replace('K3_TOUCHED 1', 'K3_TOUCHED 30'))[
             'tap on the launcher starts an activity'])                            # timed out
-        self.assertFalse(checks(touched.replace(f'({x}.0, {y}.0)', f'({y}.0, {x}.0)'))[
+        self.assertFalse(checks(touched.replace(f'({x - 0.6}, {y - 1.2})', f'({y}.0, {x}.0)'))[
             'tap on the launcher starts an activity'])                            # delivered at the wrong place
-        self.assertFalse(checks(touched + homed.replace(launcher, 'com.qf.music/.MusicActivity'))[
-            'HOME key returns to the launcher'])
-        saving = checks(touched + homed, {'reboots': 0, 'final_reboot': True})
+        self.assertFalse(checks(touched + backed.replace(launcher, 'com.qf.musicplayer/.ui.MainActivity'))[
+            'back arrow returns to the launcher'])
+        saving = checks(touched + backed, {'reboots': 0, 'final_reboot': True})
         self.assertNotIn('tap on the launcher starts an activity', saving)      # a final restart has no input test
 
     def test_guest_input_waits_for_the_probe_and_speaks_rfb(self):
@@ -694,17 +695,19 @@ class KvmContracts(unittest.TestCase):
                 handle.write(b'\x1b[0mK3_TOUCH_READY 80.1\r\n')
             driver.poll(2.0)
             with mirror.open('ab') as handle:
-                handle.write(b'K3_TOUCHED 2 com.qf.music/.Music\r\nK3_HOMEKEY_READY 85.0\r\n')
+                handle.write(b'K3_TOUCHED 1 com.qf.music/.Music\r\nK3_BACK_READY 85.0\r\n')
             driver.poll(3.0)
             driver.poll(4.0)
         thread.join(10)
         server.close()
-        self.assertEqual([('K3_TOUCH_READY', 'tap', [1280, 720]), ('K3_HOMEKEY_READY', 'home', [1280, 720])],
-                         [(a['marker'], a['action'], list(a['console'])) for a in driver.actions])
+        self.assertEqual([('K3_TOUCH_READY', [370, 594], [1280, 720]), ('K3_BACK_READY', list(ctl.BACK_ARROW), [1280, 720])],
+                         [(a['marker'], a['tap'], list(a['console'])) for a in driver.actions])
         encodings = bytes([2, 0, 0, 1, 0, 0, 0, 0])                 # SetEncodings Raw: QEMU takes absolute positions
-        tap = [bytes([5, buttons]) + (370).to_bytes(2, 'big') + (594).to_bytes(2, 'big') for buttons in (0, 1, 0)]
-        keys = [bytes([4, down, 0, 0]) + ctl.F1_KEYSYM.to_bytes(4, 'big') for down in (1, 0)]
-        self.assertEqual(b''.join([encodings, *tap, encodings, *keys]), bytes(received))
+
+        def tap(x, y):
+            return b''.join(bytes([5, buttons]) + x.to_bytes(2, 'big') + y.to_bytes(2, 'big') for buttons in (0, 1, 0))
+
+        self.assertEqual(encodings + tap(370, 594) + encodings + tap(*ctl.BACK_ARROW), bytes(received))
 
     def test_bootloader_ddr_size_selects_the_art_heap(self):
         self.assertEqual(('androidboot.ddrsize=6143M', 'androidboot.ddrsize.range=[2048,)'), kvm.ddr_bootargs(6143))
