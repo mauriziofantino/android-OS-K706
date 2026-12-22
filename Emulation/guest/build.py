@@ -27,6 +27,7 @@ OUTPUT = BASE / 'Local' / 'k706-qemu' / 'guest'
 PROGRAMS = {
     'k706-sockbuf': 'k706_sockbuf.c',            # W-39 C: net.core.wmem_default before /init, and its probe
     'k706-touchd': 'k706_touchd.c',              # demo: testbench touch bridge UART -> uinput touch + keys
+    'k706-entropy': 'k706_entropy.c',            # KVM: host random bytes (testbench UART) -> RNDADDENTROPY
 }
 COMPILE_FLAGS = ['--target=aarch64-linux-gnu', '-O2', '-ffreestanding', '-fno-builtin', '-fno-stack-protector',
                  '-fno-pic', '-fno-asynchronous-unwind-tables', '-mgeneral-regs-only', '-Wall', '-Werror',

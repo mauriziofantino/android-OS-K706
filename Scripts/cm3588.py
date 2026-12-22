@@ -26,8 +26,12 @@ LOGS = LOCAL / 'cm3588'
 BIN = LOCAL / 'k706-qemu' / kvm.STAGE
 QEMU = BIN / 'qemu-k706-system-aarch64'
 IMG = BIN / 'qemu-img'
-SECONDS = {'p1': 60, 'p2': 120, 'p3': 420, 'p4': 1200}
+# Host observation windows (maxima): p2..p4 end at MARKER once their last probe has run. From the approved
+# disk the first boot checks userdata in full (it was not cleanly unmounted); a clean KVM disk does not.
+SECONDS = {'p1': 60, 'p2': 300, 'p3': 600, 'p4': 2400}
 PREVIOUS = {'p1': 'preflight', 'p2': 'p1', 'p3': 'p2', 'p4': 'p3'}
+MARKER = 'K3_FINISHED'
+FINISHED = 'echo "K3_FIN""ISHED"'      # the typed text never contains MARKER, only the output does
 
 # Each line is sent to the original Android serial shell. Never use a string
 # merely echoed back by the terminal as proof of execution. No adb or network.
@@ -55,19 +59,59 @@ FRAMEWORK = (
 )
 
 BOOTANIM = r'echo K3_BOOTANIM $(getprop init.svc.bootanim) nobootanimation=$(getprop debug.sf.nobootanimation)'
+# Raw eMMC read rate (userdata partition, page cache dropped) and the busiest guest processes.
+EMMC_READ = (r'echo 3 > /proc/sys/vm/drop_caches; a=$(cut -d" " -f1 /proc/uptime); '
+             r'dd if=/dev/block/mmcblk0p46 of=/dev/null bs=1048576 count=64 2>/dev/null; '
+             r'echo K3_DD 64 $a $(cut -d" " -f1 /proc/uptime)')
+TOP = r'echo K3_TOP $(cut -d" " -f1,2 /proc/uptime); top -b -n 1 -m 15 2>/dev/null | head -24'
+# system_server must follow zygote (the original system_rescue.sh restarts the radio after 2 minutes without
+# it). If it does not come within 240 s, the zygote threads and the recent framework log are recorded.
+SYSTEM_SERVER = (
+    r'n=0; until [ -n "$(pidof system_server)" ] || [ $n -ge 240 ]; do sleep 1; n=$((n+1)); done; '
+    r'echo K3_SS_WAIT $n $(cut -d" " -f1 /proc/uptime) $(pidof system_server); '
+    r'if [ -z "$(pidof system_server)" ]; then z=$(pidof zygote64); echo K3_ZDIAG begin $z; '
+    r'for t in /proc/$z/task/*; do echo K3_ZT $(cut -d" " -f3 $t/stat) $(cut -d" " -f1 $t/syscall) '
+    r'$(cat $t/wchan) $(cat $t/comm); done; '
+    r'logcat -d -v threadtime --pid=$z | tail -150; logcat -d -v threadtime -b crash | tail -40; '
+    r'timeout 60 debuggerd -b $z | head -250; echo K3_ZDIAG end; fi'
+)
+BOOTED = (r'until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 1; done; '
+          r'echo K3_BOOTDONE $(cut -d" " -f1 /proc/uptime) $(getprop sys.boot.reason)')
+REBOOT = r'sleep 5; echo K3_REBOOT $(cut -d" " -f1 /proc/uptime); reboot'
+# DMA path of the eMMC model (dma-coherent under KVM): 64 MiB written, read back from the device after the
+# page cache is dropped, and again after every guest restart; /system and /vendor are covered by dm-verity.
+DMA_FILE = '/data/local/tmp/k3-dma.bin'
+DMA_WRITE = (f'dd if=/dev/urandom of={DMA_FILE} bs=1048576 count=64 2>/dev/null; sync; '
+             f'a=$(sha256sum {DMA_FILE} | cut -d" " -f1); echo 3 > /proc/sys/vm/drop_caches; '
+             f'b=$(sha256sum {DMA_FILE} | cut -d" " -f1); echo K3_DMA write $a $b')
+DMA_READ = (f'echo 3 > /proc/sys/vm/drop_caches; echo K3_DMA reboot $(sha256sum {DMA_FILE} | cut -d" " -f1)')
 
 
-def commands(phase):
+def commands(phase, reboots=0, final_reboot=False):
+    """Console probes in order. p4 repeats boot_completed and framework probes after each of `reboots` guest
+    restarts (the original 'reboot' command, PMIC watchdog of the ADI model); `final_reboot` restarts the guest
+    once more at the end, which stops a --guest-reset stop run with a cleanly unmounted disk."""
     probes = [IRQ + '; sleep 3; ' + IRQ]
     if phase != 'p1':
-        probes += [ELF32, 'cat /proc/mounts | grep -E "dm-|mmcblk0"; ' + SERVICES]
+        probes += [ELF32, 'cat /proc/mounts | grep -E "dm-|mmcblk0"; ' + SERVICES, TOP + '; ' + EMMC_READ]
     if phase in ('p3', 'p4'):
         probes.append('until [ "$(getprop init.svc.surfaceflinger)" = running ]; do sleep 2; done; '
                       'sleep 5; ' + SERVICES + '; ' + BOOTANIM + '; ' + IRQ)
         probes.append('sleep 10; ' + SERVICES + '; ' + BOOTANIM + '; dumpsys SurfaceFlinger --list | head -25')
+        probes.append(SYSTEM_SERVER)
+        probes.append(TOP)
     if phase == 'p4':
-        probes.append('until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 5; done; ' + FRAMEWORK)
-        probes.append('sleep 10; ' + FRAMEWORK)
+        for boot in range(reboots + 1):
+            if boot:
+                probes.append(SYSTEM_SERVER)
+            probes.append(BOOTED + '; ' + FRAMEWORK)
+            probes.append('sleep 10; ' + FRAMEWORK)
+            if reboots:
+                probes.append(DMA_READ if boot else DMA_WRITE)
+            if boot < reboots or final_reboot:
+                probes.append(REBOOT)
+    if phase != 'p1' and not final_reboot:
+        probes.append(FINISHED)
     return probes
 
 
@@ -76,14 +120,22 @@ def make_command(args, overlay):
     seconds = args.seconds if args.seconds is not None else SECONDS[phase]
     kvm.require(10 <= seconds <= 14400, 'wall time outside 10..14400 s')
     screen = phase in ('p3', 'p4')
+    final_reboot = bool(args.save_state)
+    kvm.require(not args.reboots or phase == 'p4', '--reboots applies to p4')
+    kvm.require(not args.save_state or args.guest_reset == 'stop',
+                '--save-state needs --guest-reset stop: the disk is kept after the guest restarts cleanly')
     cmd = [sys.executable, '-B', str(ROOT / 'Emulation/stock.py'), '--profile', kvm.PROFILE,
            '--accel', 'kvm', '--host-cpus', args.host_cpus, '--qemu-stage', kvm.STAGE,
            '--mcu', 'firmware', '--smp', str(args.smp), '--mem', str(args.mem), '--from-state', args.state,
            '--run-overlay', overlay, '--seconds', str(seconds), '--display', 'dpu' if screen else 'none',
            '--dpu-refresh-hz', str(args.hz if screen else 0), '--watchdog-multiplier', str(args.watchdog),
-           '--permctrl-multiplier', str(args.permission), '--kvm-bootanimation', args.bootanimation]
-    for text in commands(phase):
+           '--permctrl-multiplier', str(args.permission), '--kvm-bootanimation', args.bootanimation,
+           '--kvm-guest-reset', args.guest_reset]
+    kvm.require(args.guest_reset == 'reboot' or not args.reboots, 'guest restarts need --guest-reset reboot')
+    for text in commands(phase, args.reboots, final_reboot):
         cmd.extend(['--console-cmd', text])
+    if phase != 'p1' and not final_reboot:
+        cmd.extend(['--stop-marker', MARKER])
     if screen:
         for instant in sorted({seconds // 3, seconds // 2, max(1, seconds - 10)}):
             cmd.extend(['--screendump-at', str(instant)])
@@ -117,10 +169,47 @@ def screen_info(data):
             'width': w, 'height': h, 'sample_colours': len({rgb[i:i+3] for i in range(0, len(rgb), 291)})}
 
 
-def evaluate(phase, smp, result, console, screens):
+def boot_table(transcript):
+    """One entry per kernel start in the console transcript: entropy credit, CRNG, userdata check, zygote,
+    system_server, boot_completed (guest uptime, s) and the restart that ended it."""
+    rows = []
+    for part in re.split(r'(?=^[^\n]*?\[\s*0\.0+\]\s+(?:c\d+\s+)?Booting Linux on physical CPU)', transcript,
+                         flags=re.M):
+        if 'Booting Linux on physical CPU' not in part:
+            continue
+
+        def stamp(pattern):
+            match = re.search(r'^\[\s*(\d+\.\d+)\][^\n]*' + pattern, part, re.M)
+            return float(match[1]) if match else None
+
+        entropy = re.search(r'k706-entropy \(A10_EMU_KVM_GICV3, testbench\): ttyS4 (-?\d+) bytes, credited (\d+) bits, '
+                            r'input pool (-?\d+) -> (-?\d+) bits(.*)$', part, re.M)
+        userdata = re.findall(r'e2fsck: userdata: (clean|\d+/\d+ files)', part)
+        done = re.findall(r'^K3_BOOTDONE ([\d.]+)', part, re.M)
+        waited = re.findall(r'^K3_SS_WAIT (\d+) ([\d.]+) ?(\d*)\s*$', part, re.M)
+        restart = re.findall(r"reboot: Restarting system(?: with command '([^']*)')?", part)
+        rows.append({
+            'entropy': {'bytes': int(entropy[1]), 'credited_bits': int(entropy[2]), 'pool_before': int(entropy[3]),
+                        'pool_after': int(entropy[4]), 'failure': entropy[5].strip()} if entropy else None,
+            'crng_init_s': stamp('random: crng init done'),
+            'userdata_check': None if not userdata else 'clean' if userdata[-1] == 'clean' else 'full',
+            'userdata_checked_s': stamp('e2fsck: userdata: '),
+            'zygote_start_s': stamp("init: starting service 'zygote'"),
+            'system_server_wait': {'polls': int(waited[0][0]), 'uptime_s': float(waited[0][1]),
+                                   'pid': waited[0][2] or None} if waited else None,
+            'boot_completed_s': float(done[0]) if done else None,
+            'restart': (restart[-1] or 'reboot') if restart else None,
+            'shutdown_command': (re.findall(r"Got shutdown_command '([^']*)'", part) or [None])[-1],
+        })
+    return rows
+
+
+def evaluate(phase, smp, result, console, screens, plan=None):
     """Conservative evidence, not inference from process rc or the highest string seen."""
+    plan = dict({'reboots': 0, 'final_reboot': False}, **(plan or {}))
     transcript = console.replace('\r', '')
     log = transcript + '\n' + '\n'.join(result.get('dmesg', []))
+    boots = boot_table(transcript)
     errors = []
     if result.get('error'):
         errors.append(str(result['error']))
@@ -129,8 +218,15 @@ def evaluate(phase, smp, result, console, screens):
     for line in (log + '\n' + result.get('stderr', '')).splitlines():
         if re.search(r'Kernel panic|Unhandled fault|Synchronous External Abort|Unable to handle kernel|'
                      r'SError Interrupt|rcu_sched detected stalls|KVM_EXIT_FAIL_ENTRY|Failed to put registers|'
-                     r'KVM unable to emulate|timed out sending r/w cmd|^\s*Err:\s*[1-9]', line, re.I):
+                     r'KVM unable to emulate|timed out sending r/w cmd|^\s*Err:\s*[1-9]|Reboot failed|'
+                     r'Unable to restart system|verity.*corrupt|EXT4-fs error', line, re.I):
             errors.append(line[:220])
+    if result.get('guest_stopped') and not plan['final_reboot']:
+        errors.append(f'the guest restarted itself and stopped the run: {result["guest_stopped"]}')
+    expected_boots = 1 + (plan['reboots'] if phase == 'p4' else 0)
+    if len(boots) > expected_boots:
+        errors.append(f'unexpected guest restart: {len(boots)} boots, expected {expected_boots}; restarts '
+                      f'{[row["shutdown_command"] or row["restart"] for row in boots[:-1]]}')
     irqs = irq_samples(transcript, smp)
     timer = re.search(r'arch_timer: .*?running at ([.\d]+)MHz', log)
     redist = {int(cpu): (int(mpidr, 16), int(addr, 16)) for cpu, mpidr, addr in re.findall(
@@ -146,6 +242,12 @@ def evaluate(phase, smp, result, console, screens):
                all(f'CPU{i}: Booted secondary processor' in log for i in range(1, smp)),
         'GICR affinity': redist == {i: (i, 0x12040000 + i * 0x20000) for i in range(smp)},
         'arch timer': bool(timer and float(timer[1]) > 0),
+        # k706-entropy credits 128 host random bytes at 4 bits each before init, at every kernel start
+        'entropy credited': bool(boots) and all(
+            row['entropy'] and row['entropy']['bytes'] == 128 and row['entropy']['credited_bits'] == 512
+            and not row['entropy']['failure'] for row in boots),
+        'CRNG ready before 30 s': bool(boots) and all(
+            row['crng_init_s'] is not None and row['crng_init_s'] < 30 for row in boots),
     }
     if phase != 'p1':
         ticks = irqs.get('27', [])
@@ -172,18 +274,37 @@ def evaluate(phase, smp, result, console, screens):
         checks['bootanimation as configured'] = bool(states) and (
             all(flag == '' for _, flag in states) and any(state == 'running' for state, _ in states)
             if boot.get('enabled') else all(flag == '1' for _, flag in states))
+        checks['system_server after zygote'] = bool(boots) and boots[0]['system_server_wait'] is not None and bool(
+            boots[0]['system_server_wait']['pid'])
     if phase == 'p4':
+        reboots, final = plan['reboots'], plan['final_reboot']
         for key in ['SYSTEM_SERVER', 'SYSUI']:
             pids = re.findall(r'^K3_' + key + r' ([1-9]\d*)$', transcript, re.M)
             checks[key] = len(pids) >= 2 and pids[-1] == pids[-2]
-        checks['sys.boot_completed'] = len(re.findall('^K3_BOOT 1$', transcript, re.M)) >= 2
+        checks['sys.boot_completed'] = len(re.findall('^K3_BOOT 1$', transcript, re.M)) >= 2 * (reboots + 1)
+        checks['boot_completed at each boot'] = len(boots) == reboots + 1 and all(
+            row['boot_completed_s'] is not None for row in boots)
+        if reboots or final:
+            restarts = reboots + int(final)
+            checks['guest restarts through the PMIC watchdog'] = (
+                len(result.get('guest_resets', [])) == restarts
+                and sum(row['restart'] is not None for row in boots) == restarts)
+            checks['userdata clean after a guest restart'] = all(row['userdata_check'] == 'clean' for row in boots[1:])
+        if reboots:
+            written = re.findall(r'^K3_DMA write ([0-9a-f]{64}) ([0-9a-f]{64})\s*$', transcript, re.M)
+            again = re.findall(r'^K3_DMA reboot ([0-9a-f]{64})\s*$', transcript, re.M)
+            checks['eMMC DMA write, read-back and persistence'] = (
+                len(written) == 1 and written[0][0] == written[0][1] and len(again) == reboots
+                and all(digest == written[0][0] for digest in again))
+        if final:
+            checks['guest stopped itself'] = bool(result.get('guest_stopped'))
         homes = re.findall(r'^K3_HOME ([\w.]+)/[.\w$]+$', transcript, re.M)
         checks['foreground HOME candidate'] = len(homes) >= 2 and homes[-1] == homes[-2] and all(
             re.search(label + r'.*?\b' + re.escape(homes[-1]) + '/', transcript) for label in ('mResumedActivity', 'mCurrentFocus'))
         checks['DPU image candidate'] = any(shot['valid'] and shot['sample_colours'] > 1 for shot in screens.values())
     status = 'FAIL' if errors else 'PASS' if all(checks.values()) else 'INCOMPLETE'
     return {'phase': phase, 'status': status, 'checks': checks, 'errors': errors[:10], 'irqs': irqs,
-            'arch_timer_mhz': timer[1] if timer else None, 'screens': screens,
+            'arch_timer_mhz': timer[1] if timer else None, 'screens': screens, 'boots': boots, 'plan': plan,
             'visible_interactive_launcher': 'NOT VERIFIED: inspect frames and test live input separately'}
 
 
@@ -211,7 +332,8 @@ def preflight(args, folder):
     kvm.inherited_policy(state)
     kvm.require(tuple(emmc.infer_adaptations(emmc.backing_chain(disk))) == kvm.ADAPTATIONS,
                 'adaptation set mismatch')
-    argv = ['taskset', '-c', args.host_cpus, str(QEMU), '-machine', 'k706,el3=off', '-accel', kvm.ACCEL,
+    argv = ['taskset', '-c', args.host_cpus, str(QEMU), '-machine', 'k706,el3=off,' + kvm.MACHINE_OPTIONS,
+            '-accel', kvm.ACCEL,
             '-cpu', kvm.CPU, '-smp', str(args.smp), '-m', str(args.mem), '-nodefaults', '-display', 'none',
             '-nic', 'none', '-S', '-monitor', 'none', '-qmp', 'stdio']
     observations = []
@@ -224,6 +346,9 @@ def preflight(args, folder):
             if not index:
                 for output, command in [('qom.txt', 'info qom-tree'), ('mtree.txt', 'info mtree -f')]:
                     (folder / output).write_text(vm.hmp(command), encoding='utf-8')
+                tree = (folder / 'qom.txt').read_text(encoding='utf-8')
+                kvm.require('(sprd-adi)' in tree and tree.count('(sprd-uart)') >= 3,
+                            'ADI restart controller or entropy UART missing')
         finally:
             vm.close()
             (folder / f'paused-{index:02d}.stderr').write_bytes(b''.join(vm.errors))
@@ -242,7 +367,20 @@ def sample_host():
 
     sysfs = Path('/sys')
     mem = Path('/proc/meminfo').read_text()
+    threads = {}
+    for proc in Path('/proc').glob('[0-9]*'):
+        try:
+            if not (proc / 'comm').read_text().startswith('qemu-k706'):
+                continue
+            for task in (proc / 'task').iterdir():
+                fields = (task / 'stat').read_text().rsplit(')', 1)[1].split()
+                # utime + stime (clock ticks) and the host CPU it last ran on
+                threads[task.name] = [(task / 'comm').read_text().strip(), int(fields[11]) + int(fields[12]),
+                                      int(fields[36])]
+        except OSError:
+            continue
     return {
+        'qemu_threads': threads,
         'wall': time.time(), 'monotonic': time.monotonic(), 'load': os.getloadavg(),
         'cpu_jiffies': Path('/proc/stat').read_text().splitlines()[0],
         'mem_kib': {k: int(v) for k, v in re.findall(r'^(MemAvailable|SwapFree|SwapTotal):\s+(\d+)', mem, re.M)},
@@ -285,10 +423,13 @@ def run_phase(args, folder):
                     screens[leaf] = screen_info(data)
     if child.returncode and not result.get('error'):
         result['error'] = f'launcher exit code {child.returncode}'
-    report = evaluate(args.phase, args.smp, result, console, screens)
+    plan = {'reboots': args.reboots, 'final_reboot': bool(args.save_state), 'guest_reset': args.guest_reset}
+    report = evaluate(args.phase, args.smp, result, console, screens, plan)
     report.update(wall_s=wall, receipt=str(path), console=result.get('console_mirror'),
                   kvm_timing=result.get('kvm_timing'), saved_state=result.get('saved_state'),
                   nisv=result.get('nisv'), nisv_emulated=result.get('nisv_emulated'),
+                  guest_resets=result.get('guest_resets'), guest_stopped=result.get('guest_stopped'),
+                  stopped_on_marker=result.get('stopped_on_marker'), kvm_entropy=result.get('kvm_entropy'),
                   last_guest_sample=result.get('samples', [])[-1:])
     return report
 
@@ -304,6 +445,15 @@ def parameters(args):
 def reports():
     for path in sorted(LOGS.glob('*/report.json')):
         yield path, json.loads(path.read_bytes())
+
+
+def approved_state(name, entries):
+    """The approved export, or a KVM disk kept by a passing p4 run whose guest restarted and stopped itself."""
+    if name == kvm.STATE:
+        return True
+    return any(row.get('phase') == 'p4' and row.get('status') == 'PASS'
+               and (row.get('saved_state') or {}).get('name') == name
+               and (row.get('checks') or {}).get('guest stopped itself') for _, row in entries)
 
 
 def previous_ok(entries, settings, stage):
@@ -336,7 +486,12 @@ def cli(argv=None):
     parser.add_argument('--vnc-display', type=int, default=0)
     parser.add_argument('--bootanimation', choices=('on', 'off'), default='on',
                         help='original bootanimation (default) or W-47 B debug.sf.nobootanimation=1')
-    parser.add_argument('--save-state', help='optional KVM-only disk, not a RAM snapshot')
+    parser.add_argument('--save-state', help='p4 with --guest-reset stop: KVM-only disk kept after the guest '
+                                             'restarts itself (cleanly unmounted), not a RAM snapshot')
+    parser.add_argument('--guest-reset', choices=('reboot', 'stop'), default='reboot',
+                        help='a guest restart resets the machine (default) or stops the run')
+    parser.add_argument('--reboots', type=int, default=0, choices=range(0, 6),
+                        help='p4: restart the guest this many times after boot_completed and check every boot')
     return parser.parse_args(argv)
 
 
@@ -356,6 +511,8 @@ def main(argv=None):
     kvm_timing.policy({'watchdog_multiplier': args.watchdog, 'permctrl_multiplier': args.permission})
     kvm.require(0 <= args.hz <= 120 and 0 <= args.vnc_display <= 99, 'invalid DPU or display selection')
     kvm.require(shutil.disk_usage(ROOT).free > 8 << 30, 'less than 8 GiB free')
+    kvm.require(approved_state(args.state, reports()), f'{args.state}: neither the approved export nor a disk kept '
+                'by a passing p4 run with a clean guest restart')
     settings = parameters(args)
     folder = LOGS / f'{time.time_ns()}-{args.phase}'
     folder.mkdir(parents=True)

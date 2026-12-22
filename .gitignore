@@ -64,6 +64,10 @@
 # W-33: authored guest-side graphics test source (built into Local/gfx/build, never committed as a binary).
 !/Tests/graphics/*.c
 
+# A10_EMU_KVM_GICV3: authored bare-metal KVM check of patch 0008 (built into Local/cm3588, never committed as a binary).
+!/Tests/kvm_nisv/*.c
+!/Tests/kvm_nisv/*.ld
+
 # W-39 C: authored A10_EMU guest helper sources (built into Local/k706-qemu/guest, never committed as binaries).
 !/Emulation/guest/*.c
 

@@ -17,10 +17,17 @@
  *   0x32040000  AON sysfrt counter, 32768 Hz, 64 bits ("sprd,sysfrt-timer")  original
  *   0x322e0000  AON syst counter, 1 kHz, 32 bits ("sprd,syst-timer")         original
  *   0x32260000  AON PWM (backlight, VCOM), registers as storage               original
+ *   0x32100000  ADI controller + SC2730 PMIC watchdog (reset), only with      original
+ *               -machine k706,pmic-reset=on: the original kernel restarts only
+ *               through sprd_adi_restart_handler (no PSCI SYSTEM_RESET)
  *   0x327e0000  PMU APB global registers (syscon) + MM power-domain rule      original
  *   0x62200000  MM AHB global registers (syscon)                              original
  *   0x70000000  SPRD UART0, ttyS0 (MCU link, serial 0), GIC SPI 2             original
  *   0x70100000  SPRD UART1, ttyS1 (console, serial 1), GIC SPI 3              original
+ *   0x70e00000  SPRD UART with entropy source, GIC SPI 16, only with          TESTBENCH
+ *               -machine k706,entropy-bridge=on (host random bytes for an early
+ *               guest shim: the original kernel has no hardware RNG driver;
+ *               the address and interrupt are unused by the original tree)
  *   0x70f00000  SPRD UART with input bridge, GIC SPI 9, only with             TESTBENCH
  *               -machine k706,touch-bridge=on (K706 NEXT demo: mouse and
  *               keyboard of the QEMU window for a guest uinput daemon; the
@@ -67,6 +74,7 @@
 #include "hw/display/sprd_dpu.h"
 #include "hw/display/sprd_dsi.h"
 #include "hw/intc/arm_gicv3_common.h"
+#include "hw/misc/sprd_adi.h"
 #include "hw/misc/sprd_glb.h"
 #include "hw/sd/sd.h"
 #include "hw/sd/sdhci.h"
@@ -88,6 +96,8 @@ struct K706MachineState {
     DeviceState *gic;
     MemoryRegion dram_window;  /* KVM: bounded view of a 6144 MiB allocation */
     bool touch_bridge;
+    bool entropy_bridge;        /* testbench UART with host random bytes */
+    bool pmic_reset;            /* ADI controller with the PMIC watchdog reset */
     bool el3;                   /* authored EL3 firmware (-bios); off for HVF/KVM */
     uint64_t kernel_entry;      /* el3=off: PC of CPU 0 at reset */
     uint64_t dtb_addr;          /* el3=off: x0 of CPU 0 at reset */
@@ -135,6 +145,8 @@ struct K706MachineState {
 #define K706_UART0              0x70000000
 #define K706_UART1              0x70100000
 #define K706_UART_BRIDGE        0x70f00000      /* testbench only, see touch-bridge */
+#define K706_UART_ENTROPY       0x70e00000      /* testbench only, see entropy-bridge */
+#define K706_ADI                0x32100000      /* original: sprd,sharkl5-adi, see pmic-reset */
 #define K706_SDHC_EMMC          0x71400000
 #define K706_SDHC_VENDOR        (K706_SDHC_EMMC + 0x200)
 #define K706_DRAM               0x80000000ULL
@@ -145,6 +157,7 @@ struct K706MachineState {
 #define K706_SPI_UART0          2
 #define K706_SPI_UART1          3
 #define K706_SPI_UART_BRIDGE    9               /* unused by the original device tree */
+#define K706_SPI_UART_ENTROPY   16              /* unused by the original device tree */
 #define K706_SPI_SDHC_EMMC      10
 #define K706_SPI_GSP            26
 #define K706_SPI_DPU            27
@@ -240,6 +253,37 @@ static void k706_create_touch_bridge(K706MachineState *kms)
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, K706_UART_BRIDGE);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
                        qdev_get_gpio_in(kms->gic, K706_SPI_UART_BRIDGE));
+}
+
+/*
+ * Testbench entropy UART (entropy-bridge=on): its receive side holds random
+ * bytes of the host for the A10_EMU_KVM_GICV3 early shim (k706-entropy), which
+ * credits them to the kernel's input pool. The original kernel has no hardware
+ * RNG driver (CONFIG_HW_RANDOM is not set) and no rng-seed support.
+ */
+static void k706_create_entropy_bridge(K706MachineState *kms)
+{
+    DeviceState *dev = qdev_new(TYPE_SPRD_UART);
+
+    qdev_prop_set_bit(dev, "entropy-source", true);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, K706_UART_ENTROPY);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                       qdev_get_gpio_in(kms->gic, K706_SPI_UART_ENTROPY));
+}
+
+/*
+ * ADI controller at its original address (pmic-reset=on). The original kernel
+ * restarts only through sprd_adi_restart_handler, which starts the SC2730 PMIC
+ * watchdog; the model turns its expiry into a guest reset. The PMIC's other
+ * functions have no model and its node stays disabled in the derived tree.
+ */
+static void k706_create_adi(void)
+{
+    DeviceState *dev = qdev_new(TYPE_SPRD_ADI);
+
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, K706_ADI);
 }
 
 /*
@@ -511,7 +555,33 @@ static void k706_init(MachineState *machine)
     if (kms->touch_bridge) {
         k706_create_touch_bridge(kms);
     }
+    if (kms->entropy_bridge) {
+        k706_create_entropy_bridge(kms);
+    }
+    if (kms->pmic_reset) {
+        k706_create_adi();
+    }
     k706_create_emmc(kms);
+}
+
+static bool k706_get_entropy_bridge(Object *obj, Error **errp)
+{
+    return K706_MACHINE(obj)->entropy_bridge;
+}
+
+static void k706_set_entropy_bridge(Object *obj, bool value, Error **errp)
+{
+    K706_MACHINE(obj)->entropy_bridge = value;
+}
+
+static bool k706_get_pmic_reset(Object *obj, Error **errp)
+{
+    return K706_MACHINE(obj)->pmic_reset;
+}
+
+static void k706_set_pmic_reset(Object *obj, bool value, Error **errp)
+{
+    K706_MACHINE(obj)->pmic_reset = value;
 }
 
 static bool k706_get_touch_bridge(Object *obj, Error **errp)
@@ -580,6 +650,18 @@ static void k706_class_init(ObjectClass *oc, const void *data)
         "Testbench input UART at 0x70f00000 (GIC SPI 9) whose input bridge "
         "carries the QEMU window's mouse and keyboard (K706 NEXT demo; not on "
         "the original SoC)");
+    object_class_property_add_bool(oc, "entropy-bridge", k706_get_entropy_bridge,
+                                   k706_set_entropy_bridge);
+    object_class_property_set_description(oc, "entropy-bridge",
+        "Testbench UART at 0x70e00000 (GIC SPI 16) whose receive side holds "
+        "random bytes of the host after each reset (A10_EMU_KVM_GICV3 early "
+        "entropy shim; not on the original SoC)");
+    object_class_property_add_bool(oc, "pmic-reset", k706_get_pmic_reset,
+                                   k706_set_pmic_reset);
+    object_class_property_set_description(oc, "pmic-reset",
+        "ADI controller at its original 0x32100000 with the SC2730 PMIC "
+        "watchdog, whose expiry resets the machine (the original kernel's only "
+        "restart path); other PMIC functions are not modelled");
     object_class_property_add_bool(oc, "el3", k706_get_el3, k706_set_el3);
     object_class_property_set_description(oc, "el3",
         "on (default): authored EL3 firmware from -bios provides PSCI; off: no "

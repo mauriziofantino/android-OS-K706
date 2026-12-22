@@ -7,7 +7,10 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import gzip
+import hashlib
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
@@ -32,6 +35,16 @@ def fixture():
                   '#interrupt-cells': 3, 'reg': kvm.GIC_REG, '#redistributor-regions': 1,
                   'redistributor-stride': [0, 0x20000], 'interrupts': [1, 9, 4]},
         '/soc/sdio@71400000': {'interrupts': [0, 10, 4]},
+        '/aliases': {'serial1': '/soc/ap-apb/serial@70100000'},
+        '/soc/ap-apb/serial@70100000': {'compatible': ['sprd,ums518-uart', 'sprd,sc9836-uart'],
+                                        'reg': [0, 0x70100000, 0, 0x100], 'interrupts': [0, 3, 4],
+                                        'dma-names': ['rx', 'tx'], 'dmas': [31, 19, 31, 20], 'status': 'okay',
+                                        'phandle': 294},
+        # As the TCG derivation leaves it: every node without a model disabled, the PMIC below the ADI too.
+        kvm.ADI: {'compatible': ['sprd,sharkl5-adi', 'sprd,sharkl5pro-adi'], 'reg': [0, 0x32100000, 0, 0x100000],
+                  'status': 'disabled'},
+        kvm.ADI + '/pmic@0': {'compatible': 'sprd,sc2730', 'interrupts': [0, 173, 4], 'status': 'disabled'},
+        kvm.ADI + '/pmic@0/watchdog@40': {'compatible': 'sprd,sc2730-wdt'},
     }
     for cpu in range(4):
         nodes[f'/cpus/cpu@{cpu << 8:x}'] = {'reg': [0, cpu << 8], 'phandle': 20 + cpu,
@@ -58,6 +71,111 @@ class KvmContracts(unittest.TestCase):
         tree.find('/soc').delete('dma-coherent')
         with self.assertRaisesRegex(ValueError, 'dma-coherent'):
             kvm.validate_tree(tree.serialize(), original, 4, 6144)
+
+    def test_entropy_uart_and_restart_controller(self):
+        tree = fixture()
+        original = tree.serialize()
+        edits = []
+        kvm.adapt_tree(tree, 4, edits)
+        report = kvm.validate_tree(tree.serialize(), original, 4, 6144)
+        self.assertEqual((kvm.ENTROPY_UART, kvm.ADI), (report['entropy_uart'], report['restart']))
+        uart = tree.find(kvm.ENTROPY_UART)
+        self.assertEqual(tree.find('/soc/ap-apb/serial@70100000').get('compatible'), uart.get('compatible'))
+        self.assertEqual([0, 0x70E00000, 0, 0x100], uart.cells('reg'))
+        self.assertEqual([0, 16, 4], uart.cells('interrupts'))
+        for absent in ('phandle', 'dmas', 'dma-names'):
+            self.assertFalse(uart.has(absent), absent)
+        self.assertEqual(kvm.ENTROPY_UART, tree.find('/aliases').text('serial4'))
+        self.assertEqual('okay', tree.find(kvm.ADI).text('status'))
+        for path in ('/pmic@0', '/pmic@0/watchdog@40'):
+            self.assertEqual('disabled', tree.find(kvm.ADI + path).text('status'), path)
+        self.assertTrue(any(edit.startswith(kvm.ENTROPY_UART + ': TESTBENCH') for edit in edits))
+        for name, change in [
+                ('PMIC enabled without a model', lambda t: t.find(kvm.ADI + '/pmic@0').set('status', 'okay')),
+                ('PMIC child enabled', lambda t: t.find(kvm.ADI + '/pmic@0/watchdog@40').set('status', 'okay')),
+                ('no restart controller', lambda t: t.find(kvm.ADI).set('status', 'disabled')),
+                ('ADI moved', lambda t: t.find(kvm.ADI).set('reg', [0, 0x32100000, 0, 0x1000])),
+                ('ADI hardware spinlock', lambda t: t.find(kvm.ADI).set('hwlocks', [5, 1])),
+                ('entropy UART with DMA', lambda t: t.find(kvm.ENTROPY_UART).set('dmas', [31, 19])),
+                ('entropy UART IRQ', lambda t: t.find(kvm.ENTROPY_UART).set('interrupts', [0, 17, 4])),
+                ('entropy UART address', lambda t: t.find(kvm.ENTROPY_UART).set('reg', [0, 0x70D00000, 0, 0x100])),
+                ('no ttyS4 alias', lambda t: t.find('/aliases').delete('serial4')),
+                ('SPI 16 shared', lambda t: t.find('/k706-other', create=True).set('interrupts', [0, 16, 4]))]:
+            with self.subTest(name):
+                tree = fixture()
+                original = tree.serialize()
+                kvm.adapt_tree(tree, 4, [])
+                change(tree)
+                with self.assertRaises(ValueError):
+                    kvm.validate_tree(tree.serialize(), original, 4, 6144)
+        for name, change in [('ADI with hwlocks', lambda t: t.find(kvm.ADI).set('hwlocks', [5, 1])),
+                             ('no ADI', lambda t: t.find('/soc/aon').children.clear()),
+                             ('UART already there', lambda t: t.find(kvm.ENTROPY_UART, create=True))]:
+            with self.subTest(name), self.assertRaises(ValueError):
+                tree = fixture()
+                change(tree)
+                kvm.adapt_tree(tree, 4, [])
+
+    def test_entropy_program_runs_first_from_an_appended_archive(self):
+        ramdisk = gzip.compress(b'070701 original cpio', mtime=0) + b'\0'      # odd length: padding needed
+        binary = b'\x7fELF\x02\x01\x01' + bytes(57) + b'program'
+        stamp = {'sha256': 'program-digest', 'source_sha256': 'source-digest', 'compiler': 'clang test'}
+        result, record = kvm.ramdisk_with_entropy(ramdisk, binary, stamp)
+        self.assertEqual(ramdisk, result[:len(ramdisk)])
+        start = len(ramdisk) + (-len(ramdisk) % 4)
+        self.assertEqual(0, start % 4)
+        self.assertEqual(bytes(start - len(ramdisk)), result[len(ramdisk):start])
+        archive = gzip.decompress(result[start:])
+        self.assertEqual(b'070701', archive[:6])
+        self.assertEqual(b'000081ED', archive[14:22])                       # regular file, 0755
+        self.assertIn(b'k706-entropy\0', archive)
+        self.assertIn(binary, archive)
+        self.assertIn(b'TRAILER!!!\0', archive)
+        self.assertEqual('rdinit=/k706-entropy', record['bootarg'])
+        self.assertEqual(('program-digest', 'source-digest'), (record['program_sha256'],
+                                                               record['program_source_sha256']))
+        self.assertEqual(hashlib.sha256(result).hexdigest(), record['sha256'])
+        for bad_ramdisk, bad_binary in [(b'070701', binary), (ramdisk, b'#!/bin/sh\n')]:
+            with self.assertRaises(ValueError):
+                kvm.ramdisk_with_entropy(bad_ramdisk, bad_binary, stamp)
+
+    def test_entropy_shim_credits_only_what_it_read(self):
+        self.assertEqual('k706_entropy.c', guest.PROGRAMS[kvm.ENTROPY_PROGRAM])
+        source = (ROOT / 'Emulation/guest/k706_entropy.c').read_text()
+        for needle in ('#define K706_BYTES 128', '#define K706_BITS_PER_BYTE 4', 'RNDADDENTROPY 0x40085203',
+                       'info.entropy_count = (int)(got * K706_BITS_PER_BYTE);', 'info.buf_size = (int)got;',
+                       'wipe(&info, sizeof(info));', 'TCFLSH, TCIFLUSH', 'O_RDWR | O_NOCTTY | O_CLOEXEC',
+                       '"/k706-entropy-sys/class/tty/ttyS4/dev"', 'private_node(random, 1, 8)',
+                       'syscall6(SYS_umount2, (long)mountpoint', '"/k706-sockbuf"', '"/init"', 'NOT CREDITED'):
+            self.assertIn(needle, source)
+        for absent in ('RNDADDTOENTCNT', 'RNDCLEARPOOL', 'RNDZAPENTCNT', '/dev/urandom'):
+            self.assertNotIn(absent, source)
+
+    def test_entropy_source_and_pmic_watchdog_models(self):
+        uart = (ROOT / 'Emulation/QEMU/src/hw/char/sprd_uart.c').read_text()
+        tick = uart.split('static void sprd_uart_entropy_tick(void *opaque)', 1)[1].split('\n}\n', 1)[0]
+        self.assertIn('qemu_guest_getrandom_nofail(&byte, 1);', tick)
+        self.assertIn('if (!s->entropy_left || fifo8_is_full(&s->rx_fifo))', tick)
+        self.assertIn('DEFINE_PROP_BOOL("entropy-source", SPRDUARTState, entropy_source, false)', uart)
+        load = uart.split('static int sprd_uart_entropy_post_load(', 1)[1].split('\n}\n', 1)[0]
+        self.assertIn('fifo8_reset(&s->rx_fifo);', load)                     # never the same bytes twice
+        adi = (ROOT / 'Emulation/QEMU/src/hw/misc/sprd_adi.c').read_text()
+        for needle in ('#define R_RD_CMD            0x28', '#define R_RD_DATA           0x2c',
+                       '#define R_ARM_FIFO_STS      0x30', '#define PMIC_WDG_BASE       0x40',
+                       '#define PMIC_MODULE_EN      0x1808', '#define PMIC_CLK_EN         0x1810',
+                       '#define PMIC_RST_STATUS     0x1bac', '#define WDG_UNLOCK_KEY      0xe551',
+                       'qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);',
+                       's->pmic[PMIC_RST_STATUS / 4] = status;'):
+            self.assertIn(needle, adi)
+        header = (ROOT / 'Emulation/QEMU/src/include/hw/misc/sprd_adi.h').read_text()
+        self.assertIn('#define SPRD_ADI_SLAVE_OFFSET   0x20000', header)
+        machine = (ROOT / 'Emulation/QEMU/src/hw/arm/k706.c').read_text()
+        for needle in ('#define K706_UART_ENTROPY       0x70e00000', '#define K706_ADI                0x32100000',
+                       '#define K706_SPI_UART_ENTROPY   16', 'if (kms->entropy_bridge) {', 'if (kms->pmic_reset) {',
+                       'qdev_prop_set_bit(dev, "entropy-source", true);'):
+            self.assertIn(needle, machine)
+        patch = (ROOT / 'Emulation/QEMU/patches/0009-hw-misc-sprd-adi-build.patch').read_text()
+        self.assertIn("+system_ss.add(when: 'CONFIG_K706', if_true: files('sprd_glb.c', 'sprd_adi.c'))", patch)
 
     def test_invalid_topology_controller_timer_or_clock(self):
         for path, field, value in [('/cpus/cpu@1', 'reg', [1, 1]), ('/cpus/cpu@3', 'reg', [0, 0x300]),
@@ -92,12 +210,15 @@ class KvmContracts(unittest.TestCase):
     def test_transport_refusals(self):
         for changes in ({'accel': 'tcg'}, {'accel': 'hvf'}, {'mttcg': True}, {'demo_snapshot': 'bad'},
                         {'mcu': 'none'}, {'from_state': None}, {'smp': 9}, {'mem': 6145}, {'icount': True},
-                        {'vnc': '0.0.0.0:0'}, {'run_overlay': 'last-stock.qcow2'}, {'adapt': ('quiet-services',)}):
+                        {'vnc': '0.0.0.0:0'}, {'run_overlay': 'last-stock.qcow2'}, {'adapt': ('quiet-services',)},
+                        {'kvm_guest_reset': 'halt'}, {'save_state': 'kvm3-clean'}):
             with self.subTest(**changes), self.assertRaises(ValueError):
                 opts = dict(accel='kvm', mcu='firmware', from_state=kvm.STATE)
                 stock.StockRun(kvm.PROFILE, **dict(opts, **changes))
         with self.assertRaises(ValueError):
             stock.StockRun('k706', accel='kvm')
+        with self.assertRaises(ValueError):
+            stock.StockRun('k706', accel='tcg', kvm_guest_reset='stop')
 
     def test_tcg_and_hvf_have_no_profile_leakage(self):
         with mock.patch.object(stock, 'load_stock', return_value=(b'Image', b'rd')), \
@@ -111,6 +232,12 @@ class KvmContracts(unittest.TestCase):
                 self.assertNotIn('-vnc', argv)
                 self.assertNotIn('-L', argv)
                 self.assertNotIn('nohz=off', run.extra_bootargs)
+                self.assertNotIn(kvm.ENTROPY_BOOTARG, run.extra_bootargs)
+                self.assertIsNone(run.entropy_record)
+                self.assertIn('-no-reboot', argv)
+                machine = argv[argv.index('-machine') + 1]
+                self.assertNotIn('pmic-reset', machine)
+                self.assertNotIn('entropy-bridge', machine)
                 self.assertEqual(accel == 'tcg', '-bios' in argv)
                 self.assertEqual('host' if accel == 'hvf' else 'cortex-a55', run.cpu)
 
@@ -145,6 +272,34 @@ class KvmContracts(unittest.TestCase):
         script = (ROOT / 'Emulation/QEMU/build-unix.sh').read_text()
         self.assertIn('cp -f "$TREE/pc-bios/keymaps/en-us" "$OUT/keymaps/en-us"', script)
         self.assertIn('"keymap_en_us_sha256"', script)
+
+    def test_bare_metal_nisv_check_matches_the_patch(self):
+        sys.path.insert(0, str(ROOT / 'Tests'))
+        import kvm_nisv
+        patch = (ROOT / 'Emulation/QEMU/patches/0008-arm-kvm-emulate-nisv-load-store-pairs.patch').read_text()
+        for kind in kvm_nisv.EMULATED:
+            self.assertIn(f'"emulated {kind}"', patch)
+        for reason in kvm_nisv.REFUSED:
+            self.assertIn(f'"{reason}"', patch)
+        source = kvm_nisv.SOURCE.read_text()
+        self.assertEqual(kvm_nisv.CASES, len(set(re.findall(r'"(T\d\d) ', source))))
+        for needle in ('stp %w1, %w2, [%0, #8]!', 'ldp %w1, %w2, [%0], #-8', 'stp %1, %2, [%0, #-16]!',
+                       'ldpsw %0, %1, [%2]', 'stnp %1, %2, [%0, #24]', 'ldnp %w0, %w1, [%2, #24]', 'stp wzr, %w1',
+                       'ldp xzr, %0', 'stp %[lo], %[hi], [sp, #-16]!', 'ldp %[r0], %[r1], [sp], #16',
+                       '.inst 0x3d800140', 'msr vbar_el1, x0', 'ldr x0, =0x84000008'):
+            self.assertIn(needle, source)
+        uart = ('K706-NISV-TEST start: EL1, MMU off, one vCPU\n' +
+                ''.join(f'T{n:02d} case PASS\n' for n in range(1, kvm_nisv.CASES + 1)) +
+                f'K706-NISV-TEST PASS {kvm_nisv.CASES}/{kvm_nisv.CASES}\n')
+        log = ''.join(f'arm-kvm: NISV cpu=0 ipa=0x20300188 iss=0x0 pc=0x80081038 insn=0x29000000 emulated {kind}\n'
+                      for kind in sorted(kvm_nisv.EMULATED))
+        log += ''.join(f'arm-kvm: NISV cpu=0 ipa=0x50000000 iss=0x0 pc=0x80081640 insn=0xa9000000 {reason}: '
+                       'external abort\n' for reason in kvm_nisv.REFUSED)
+        self.assertEqual('PASS', kvm_nisv.evaluate(uart, log)['status'])
+        self.assertEqual('FAIL', kvm_nisv.evaluate(uart.replace('T03 case PASS', 'T03 case FAIL'), log)['status'])
+        self.assertEqual('FAIL', kvm_nisv.evaluate(uart, log.replace('not a pair', 'RAM, not MMIO'))['status'])
+        self.assertEqual('FAIL', kvm_nisv.evaluate(uart, log.replace('emulated LDPSW 2x32', 'emulated LDP 2x32'))
+                         ['status'])
 
     def test_no_gic_switch_and_kvm_only_ram_exception(self):
         code = (ROOT / 'Emulation/QEMU/src/hw/arm/k706.c').read_text()
@@ -208,6 +363,92 @@ class KvmContracts(unittest.TestCase):
             self.assertNotIn('--demo-snapshot', cmd)
             off = ctl.make_command(ctl.cli([p, '--bootanimation', 'off']), 'kvm3-test.qcow2')
             self.assertEqual('off', off[off.index('--kvm-bootanimation') + 1])
+            self.assertEqual('reboot', cmd[cmd.index('--kvm-guest-reset') + 1])
+            self.assertEqual(p != 'p1', '--stop-marker' in cmd)
+            typed = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == '--console-cmd']
+            self.assertTrue(typed and all(ctl.MARKER not in text for text in typed))
+            if p != 'p1':
+                self.assertEqual(ctl.MARKER, cmd[cmd.index('--stop-marker') + 1])
+                self.assertEqual(ctl.FINISHED, typed[-1])
+        for argv in (['p4', '--save-state', 'kvm3-clean'], ['p3', '--reboots', '1'],
+                     ['p4', '--reboots', '1', '--guest-reset', 'stop'],
+                     ['p3', '--save-state', 'kvm3-clean', '--guest-reset', 'stop']):
+            with self.subTest(argv=argv), self.assertRaises(ValueError):
+                ctl.make_command(ctl.cli(argv), 'kvm3-test.qcow2')
+        saving = ctl.make_command(ctl.cli(['p4', '--save-state', 'kvm3-clean', '--guest-reset', 'stop']), 'x.qcow2')
+        typed = [saving[i + 1] for i, arg in enumerate(saving) if arg == '--console-cmd']
+        self.assertEqual(('stop', 'kvm3-clean'), (saving[saving.index('--kvm-guest-reset') + 1],
+                                                  saving[saving.index('--save-state') + 1]))
+        self.assertNotIn('--stop-marker', saving)                   # the guest's own restart ends the run
+        self.assertTrue(typed[-1].endswith('; reboot'))
+        repeated = ctl.make_command(ctl.cli(['p4', '--reboots', '2']), 'x.qcow2')
+        typed = [repeated[i + 1] for i, arg in enumerate(repeated) if arg == '--console-cmd']
+        self.assertEqual(2, sum(text.endswith('; reboot') for text in typed))
+        self.assertEqual(3, sum(text.startswith(ctl.BOOTED) for text in typed))
+        self.assertEqual(3, typed.count(ctl.SYSTEM_SERVER))
+        self.assertEqual((1, 2), (typed.count(ctl.DMA_WRITE), typed.count(ctl.DMA_READ)))
+        self.assertLess(typed.index(ctl.DMA_WRITE), typed.index(ctl.DMA_READ))
+
+    def test_boot_table_and_planned_or_unexpected_restarts(self):
+        boot = ('[    0.000000] c0 Booting Linux on physical CPU 0x0\n'
+                '[    1.200000] c0 k706-entropy (A10_EMU_KVM_GICV3, testbench): ttyS4 128 bytes, credited 512 bits, '
+                'input pool 3 -> 387 bits\n'
+                '[    1.210000] c0 random: crng init done\n'
+                '[    9.000000] c1 e2fsck: userdata: {check}\n'
+                "[   20.000000] c2 init: starting service 'zygote'...\n"
+                'K3_SS_WAIT 12 32.50 2122\n'
+                'K3_BOOTDONE 95.20 reboot,shell\n')
+        first = (boot.format(check='2446/3661824 files (0.6% non-contiguous), 297637/29276663 blocks') +
+                 "[  120.000000] c0 init: Got shutdown_command 'reboot,' Calling HandlePowerctlMessage()\n"
+                 '[  125.000000] c0 reboot: Restarting system\n')
+        second = boot.format(check='clean, 2446/3661824 files, 297637/29276663 blocks')
+        rows = ctl.boot_table(first + 'console:/ # ' + second)
+        self.assertEqual(2, len(rows))
+        self.assertEqual(['full', 'clean'], [row['userdata_check'] for row in rows])
+        self.assertEqual([95.2, 95.2], [row['boot_completed_s'] for row in rows])
+        self.assertEqual(['reboot', None], [row['restart'] for row in rows])
+        self.assertEqual('reboot,', rows[0]['shutdown_command'])
+        self.assertEqual((512, 1.21, 20.0), (rows[0]['entropy']['credited_bits'], rows[0]['crng_init_s'],
+                                             rows[0]['zygote_start_s']))
+        self.assertEqual('2122', rows[0]['system_server_wait']['pid'])
+        unexpected = ctl.evaluate('p3', 4, {}, first + second, {})
+        self.assertEqual('FAIL', unexpected['status'])
+        self.assertTrue(any(error.startswith('unexpected guest restart') for error in unexpected['errors']))
+        resets = {'guest_resets': ['sprd-adi: PMIC watchdog expired: guest reset 1, reboot mode 0x40']}
+        planned = ctl.evaluate('p4', 4, resets, first + second, {}, {'reboots': 1})
+        self.assertEqual([], [error for error in planned['errors'] if 'restart' in error])
+        for key in ('guest restarts through the PMIC watchdog', 'userdata clean after a guest restart',
+                    'entropy credited', 'CRNG ready before 30 s', 'boot_completed at each boot'):
+            self.assertTrue(planned['checks'][key], key)
+        self.assertFalse(planned['checks']['eMMC DMA write, read-back and persistence'])     # no K3_DMA lines
+        digest, other = 'a' * 64, 'b' * 64
+        dma = first.replace('K3_BOOTDONE 95.20', f'K3_DMA write {digest} {digest}\nK3_BOOTDONE 95.20')
+        good = dma + second.replace('K3_BOOTDONE 95.20', f'K3_DMA reboot {digest}\nK3_BOOTDONE 95.20')
+        bad = dma + second.replace('K3_BOOTDONE 95.20', f'K3_DMA reboot {other}\nK3_BOOTDONE 95.20')
+        self.assertTrue(ctl.evaluate('p4', 4, resets, good, {}, {'reboots': 1})['checks'][
+            'eMMC DMA write, read-back and persistence'])
+        self.assertFalse(ctl.evaluate('p4', 4, resets, bad, {}, {'reboots': 1})['checks'][
+            'eMMC DMA write, read-back and persistence'])
+        self.assertEqual('FAIL', ctl.evaluate('p4', 4, resets, good + '[  130.0] c1 device-mapper: verity: 254:3: '
+                                              'data block 7 is corrupted\n', {}, {'reboots': 1})['status'])
+        self.assertFalse(ctl.evaluate('p4', 4, {}, first + second, {}, {'reboots': 1})['checks'][
+            'guest restarts through the PMIC watchdog'])
+        uncredited = (first + second).replace('credited 512 bits, input pool 3 -> 387 bits',
+                                              'credited 0 bits, input pool -1 -> -1 bits; NOT CREDITED, step -50', 1)
+        self.assertFalse(ctl.evaluate('p4', 4, resets, uncredited, {}, {'reboots': 1})['checks']['entropy credited'])
+        late = first.replace('[    1.210000] c0 random: crng init done', '[  222.000000] c0 random: crng init done')
+        self.assertFalse(ctl.evaluate('p1', 4, {}, late, {})['checks']['CRNG ready before 30 s'])
+        stopped = ctl.evaluate('p4', 4, dict(resets, guest_stopped={'status': 'shutdown', 'seconds': 130.0}),
+                               first, {}, {'final_reboot': True})
+        self.assertTrue(stopped['checks']['guest stopped itself'])
+        self.assertTrue(any('stopped the run' in error for error in ctl.evaluate(
+            'p3', 4, {'guest_stopped': {'status': 'shutdown'}}, first, {})['errors']))
+        self.assertTrue(ctl.approved_state(kvm.STATE, []))
+        row = {'phase': 'p4', 'status': 'PASS', 'saved_state': {'name': 'kvm3-clean'},
+               'checks': {'guest stopped itself': True}}
+        self.assertTrue(ctl.approved_state('kvm3-clean', [(None, row)]))
+        for change in ({'status': 'INCOMPLETE'}, {'checks': {}}, {'saved_state': {'name': 'kvm3-other'}}):
+            self.assertFalse(ctl.approved_state('kvm3-clean', [(None, dict(row, **change))]))
 
     def test_bootanimation_is_the_original_unless_requested(self):
         on = kvm_timing.plan_bootanimation(kvm_timing.BOOTANIM_OFF, True)
@@ -246,15 +487,21 @@ class KvmContracts(unittest.TestCase):
         self.assertFalse(ctl.previous_ok(rows, {'id': 1}, 'p2'))
 
     def test_no_false_positives_from_command_echo(self):
-        report = ctl.evaluate('p4', 4, {}, '\n'.join(ctl.commands('p4')), {})
-        self.assertEqual('INCOMPLETE', report['status'])
-        for key in ('guest ELF32', 'sys.boot_completed', 'foreground HOME candidate', 'SurfaceFlinger PID'):
-            self.assertFalse(report['checks'][key])
+        for reboots in (0, 2):
+            report = ctl.evaluate('p4', 4, {}, '\n'.join(ctl.commands('p4', reboots)), {}, {'reboots': reboots})
+            self.assertEqual('INCOMPLETE', report['status'])
+            for key in ('guest ELF32', 'sys.boot_completed', 'foreground HOME candidate', 'SurfaceFlinger PID',
+                        'system_server after zygote', 'boot_completed at each boot', 'entropy credited'):
+                self.assertFalse(report['checks'][key], key)
+            self.assertEqual([], report['boots'])
 
     def test_irq_and_redistributor_evidence(self):
         result = {'profile_variant': kvm.PROFILE, 'kvm_prestart': {'irqchip': 'kvm-arm-gicv3'},
                   'kvm_timing': {'verified': True}, 'inputs': {'Image': kvm.BOOT['boot/Image']}}
-        text = ('Booting Linux on physical CPU 0x0\npsci: PSCIv1.0\nSMP: Total of 2 processors activated.\n'
+        text = ('[    0.000000] c0 Booting Linux on physical CPU 0x0\n'
+                '[    1.200000] c0 k706-entropy (A10_EMU_KVM_GICV3, testbench): ttyS4 128 bytes, credited 512 bits, '
+                'input pool 3 -> 387 bits\n[    1.210000] c0 random: crng init done\n'
+                'psci: PSCIv1.0\nSMP: Total of 2 processors activated.\n'
                 'CPU1: Booted secondary processor\narch_timer: cp15 timer(s) running at 24.00MHz (virt).\n'
                 'GICv3: CPU0: found redistributor 0 region 0:0x0000000012040000\n'
                 'GICv3: CPU1: found redistributor 1 region 0:0x0000000012060000\n')
@@ -305,11 +552,24 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(str(stock.K706_QEMU.parent), args[args.index('-L') + 1])
         self.assertNotIn('nohz=off', run.extra_bootargs)
         self.assertIn('el3=off', args[args.index('-machine') + 1])
+        self.assertTrue(args[args.index('-machine') + 1].endswith(',' + kvm.MACHINE_OPTIONS))
+        self.assertEqual((kvm.ENTROPY_BOOTARG,), run.extra_bootargs)
+        self.assertEqual('reboot', run.guest_reset)
+        self.assertNotIn('-no-reboot', args)                    # the guest's restart resets the machine
+        self.assertNotIn('-seed', args)                         # host random bytes stay non-deterministic
+        _, stamp = guest.portable_program(kvm.ENTROPY_PROGRAM)
+        self.assertEqual(stamp['sha256'], run.entropy_record['program_sha256'])
+        self.assertEqual(stock.sha256(run.ramdisk), run.entropy_record['sha256'])
+        self.assertEqual(run.ramdisk_record['sha256'], run.entropy_record['before_sha256'])  # after sockbuf
         self.assertNotIn('-bios', args)
         self.assertNotIn('-incoming', args)
         self.assertTrue(run.touch_bridge)
         self.assertEqual(kvm.BOOT['boot/Image'], stock.sha256(run.image))
         self.assertEqual(kvm.BOOT['boot/ramdisk.cpio.gz'], run.ramdisk_record['original_sha256'])
+        stop = stock.StockRun(kvm.PROFILE, firmware=self.fw, smp=4, mem=6144, accel='kvm', mcu='firmware',
+                              from_state=kvm.STATE, kvm_guest_reset='stop', save_state='kvm3-dry-clean')
+        stop.overlay = 'kvm3-dry.qcow2'
+        self.assertIn('-no-reboot', stop.argv())
 
     def test_exported_elf_programs_portable(self):
         for name in guest.PROGRAMS:
@@ -326,6 +586,11 @@ class ExportTests(unittest.TestCase):
                 kvm.validate_tree(derived, original, smp, 6144)
                 tcg = stock.derive_k706_dtb(original, 4096 << 20, smp, 12345, display)[0]
                 self.assertEqual('smc', fdt.Tree.parse(tcg).find('/psci').text('method'))
+                tcg_tree = fdt.Tree.parse(tcg)
+                self.assertIsNone(tcg_tree.find(kvm.ENTROPY_UART))
+                self.assertIsNone(tcg_tree.find('/aliases').get(kvm.ENTROPY_ALIAS))
+                self.assertEqual('disabled', tcg_tree.find(kvm.ADI).text('status'))
+                self.assertFalse(tcg_tree.find('/soc').has('dma-coherent'))
         self.assertEqual(stock.sha256(stock.load_runtime_dtb(self.fw)), kvm.BOOT['boot/runtime.dtb'])
 
     def test_disposable_timing_and_neighbours(self):

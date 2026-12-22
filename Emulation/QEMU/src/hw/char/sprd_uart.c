@@ -51,6 +51,7 @@
 #include "hw/core/qdev-properties-system.h"
 #include "chardev/char-serial.h"
 #include "migration/vmstate.h"
+#include "qemu/guest-random.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "ui/input.h"
@@ -83,6 +84,8 @@
 
 static void sprd_uart_update(SPRDUARTState *s);
 static void sprd_uart_arm_timeout(SPRDUARTState *s);
+
+static void sprd_uart_entropy_arm(SPRDUARTState *s);
 
 static unsigned sprd_uart_rx_threshold(SPRDUARTState *s)
 {
@@ -159,6 +162,40 @@ static void sprd_uart_timeout(void *opaque)
         s->latched |= INT_TIMEOUT;
         sprd_uart_update(s);
     }
+}
+
+/* ---------------------------------------------------------------- entropy source */
+
+/*
+ * Like a line that carries random bytes: one byte of the host's generator per character time while the
+ * receive FIFO has room, within the budget of this reset. A full FIFO pauses the stream and a guest read
+ * resumes it, so the driver's flush at startup and its interrupt handler see an ordinary serial line.
+ */
+static void sprd_uart_entropy_arm(SPRDUARTState *s)
+{
+    if (s->entropy_timer && s->entropy_left && !fifo8_is_full(&s->rx_fifo) &&
+        !timer_pending(s->entropy_timer)) {
+        timer_mod(s->entropy_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + sprd_uart_char_ns(s));
+    }
+}
+
+static void sprd_uart_entropy_tick(void *opaque)
+{
+    SPRDUARTState *s = SPRD_UART(opaque);
+    uint8_t byte;
+
+    if (!s->entropy_left || fifo8_is_full(&s->rx_fifo)) {
+        return;
+    }
+    qemu_guest_getrandom_nofail(&byte, 1);
+    fifo8_push(&s->rx_fifo, byte);
+    byte = 0;
+    s->entropy_left--;
+    s->entropy_bytes++;
+    s->rx_bytes++;
+    sprd_uart_arm_timeout(s);
+    sprd_uart_update(s);
+    sprd_uart_entropy_arm(s);
 }
 
 /* ---------------------------------------------------------------- input bridge */
@@ -299,6 +336,7 @@ static uint64_t sprd_uart_read(void *opaque, hwaddr offset, unsigned size)
             if (s->input_bridge) {
                 sprd_uart_bridge_flush(s);
             }
+            sprd_uart_entropy_arm(s);
         } else {
             qemu_log_mask(LOG_GUEST_ERROR, "sprd-uart: RXD read with empty FIFO\n");
         }
@@ -467,6 +505,11 @@ static void sprd_uart_reset(DeviceState *dev)
     s->bridge_len = 0;
     fifo8_reset(&s->rx_fifo);
     timer_del(s->rx_timeout);
+    if (s->entropy_timer) {
+        timer_del(s->entropy_timer);
+        s->entropy_left = s->entropy_budget;
+        sprd_uart_entropy_arm(s);
+    }
     sprd_uart_update(s);
 }
 
@@ -489,6 +532,9 @@ static void sprd_uart_finalize(Object *obj)
         qemu_input_handler_unregister(s->bridge_hs);
     }
     timer_free(s->rx_timeout);
+    if (s->entropy_timer) {
+        timer_free(s->entropy_timer);
+    }
     fifo8_destroy(&s->rx_fifo);
 }
 
@@ -501,6 +547,9 @@ static void sprd_uart_realize(DeviceState *dev, Error **errp)
     if (s->input_bridge) {
         s->bridge_hs = qemu_input_handler_register(dev, &sprd_uart_bridge_handler);
         qemu_input_handler_activate(s->bridge_hs);
+    }
+    if (s->entropy_source) {
+        s->entropy_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sprd_uart_entropy_tick, s);
     }
 }
 
@@ -526,6 +575,35 @@ static const VMStateDescription vmstate_sprd_uart_bridge = {
     },
 };
 
+static bool sprd_uart_entropy_needed(void *opaque)
+{
+    return SPRD_UART(opaque)->entropy_source;
+}
+
+/* Never hand out the same random bytes twice: a restored state gets fresh ones. */
+static int sprd_uart_entropy_post_load(void *opaque, int version_id)
+{
+    SPRDUARTState *s = SPRD_UART(opaque);
+
+    fifo8_reset(&s->rx_fifo);
+    sprd_uart_entropy_arm(s);
+    sprd_uart_update(s);
+    return 0;
+}
+
+static const VMStateDescription vmstate_sprd_uart_entropy = {
+    .name = TYPE_SPRD_UART "/entropy-source",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = sprd_uart_entropy_needed,
+    .post_load = sprd_uart_entropy_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(entropy_left, SPRDUARTState),
+        VMSTATE_UINT64(entropy_bytes, SPRDUARTState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_sprd_uart = {
     .name = TYPE_SPRD_UART,
     .version_id = 1,
@@ -547,6 +625,7 @@ static const VMStateDescription vmstate_sprd_uart = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_sprd_uart_bridge,
+        &vmstate_sprd_uart_entropy,
         NULL
     },
 };
@@ -555,6 +634,8 @@ static const Property sprd_uart_properties[] = {
     DEFINE_PROP_CHR("chardev", SPRDUARTState, chr),
     DEFINE_PROP_UINT32("clock-frequency", SPRDUARTState, clock_hz, 26000000),
     DEFINE_PROP_BOOL("input-bridge", SPRDUARTState, input_bridge, false),
+    DEFINE_PROP_BOOL("entropy-source", SPRDUARTState, entropy_source, false),
+    DEFINE_PROP_UINT32("entropy-budget", SPRDUARTState, entropy_budget, 1024),
 };
 
 static void sprd_uart_class_init(ObjectClass *oc, const void *data)

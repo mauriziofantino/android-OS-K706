@@ -1,0 +1,19 @@
+From: K706 NEXT Engineering <k706-engineering@localhost.invalid>
+Subject: [PATCH] hw/misc: build the sprd-adi model of the K706 machine
+SPDX-License-Identifier: GPL-2.0-or-later
+
+The ADI controller with the SC2730 PMIC watchdog (hw/misc/sprd_adi.c) is the
+restart path of the original kernel; -machine k706,pmic-reset=on instantiates it.
+
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -96,7 +96,7 @@
+   'bcm2835_powermgt.c',
+ ))
+ system_ss.add(when: 'CONFIG_SLAVIO', if_true: files('slavio_misc.c'))
+-system_ss.add(when: 'CONFIG_K706', if_true: files('sprd_glb.c'))
++system_ss.add(when: 'CONFIG_K706', if_true: files('sprd_glb.c', 'sprd_adi.c'))
+ system_ss.add(when: 'CONFIG_ZYNQ', if_true: files('zynq_slcr.c'))
+ system_ss.add(when: 'CONFIG_XLNX_ZYNQ_DDRC', if_true: files('xlnx-zynq-ddrc.c'))
+ system_ss.add(when: 'CONFIG_XLNX_ZYNQMP_ARM', if_true: files('xlnx-zynqmp-crf.c'))

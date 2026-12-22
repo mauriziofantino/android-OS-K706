@@ -1,6 +1,7 @@
 """A10_EMU_KVM_GICV3 contracts, not a new SoC or a stock hardware description."""
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import os
@@ -36,11 +37,39 @@ BOOT = {
 DHCPCD_SHA256 = 'eb38200ff768c79006d7c9c9daf5cfb3b1c4a6ad411419a7d49d99d509781e9a'
 # No entropy boot argument: nohz=off (b262533) did not move crng init (222 s vs 221 s). The original
 # kernel has no hw_random, rng-seed or trust_cpu, and per-CPU timer interrupts do not feed entropy.
+# Instead the machine gets a testbench UART that carries host random bytes and the first process of the
+# ramdisk, k706-entropy, credits them (half the bits) before the original init runs.
+ENTROPY_UART = '/soc/ap-apb/serial@70e00000'
+ENTROPY_UART_REG = [0, 0x70E00000, 0, 0x100]
+ENTROPY_SPI = 16                 # unused by the original device tree
+ENTROPY_ALIAS = 'serial4'        # ttyS4; the original sprd serial driver has 8 lines
+ENTROPY_PROGRAM = 'k706-entropy'
+ENTROPY_BOOTARG = 'rdinit=/k706-entropy'    # it executes /k706-sockbuf, which executes /init
+# The original kernel restarts only through the ADI controller (sprd_adi_restart_handler programs the
+# SC2730 PMIC watchdog; psci_sys_reset is not built). Its node is kept, the PMIC below it stays disabled.
+ADI = '/soc/aon/spi@32100000'
+MACHINE_OPTIONS = 'pmic-reset=on,entropy-bridge=on'
 
 
 def require(ok, why):
     if not ok:
         raise ValueError(why)
+
+
+def ramdisk_with_entropy(ramdisk, binary, stamp):
+    """(ramdisk, record): the given ramdisk unchanged, zero padding to 4 bytes, then a gzip cpio holding
+    /k706-entropy (0755); ENTROPY_BOOTARG makes it the first process, before /k706-sockbuf and /init."""
+    from Emulation import adaptations
+    require(ramdisk[:2] == b'\x1f\x8b' and binary[:4] == b'\x7fELF', 'unexpected ramdisk or program')
+    archive = adaptations.newc('k706-entropy', binary, 0o100755, 1) + adaptations.newc('TRAILER!!!', b'', 0, 0)
+    compressed = gzip.compress(archive, compresslevel=9, mtime=0)
+    require(gzip.decompress(compressed) == archive, 'appended archive does not round-trip')
+    padding = b'\0' * (-len(ramdisk) % 4)
+    result = ramdisk + padding + compressed
+    return result, {'appended': '/k706-entropy', 'bootarg': ENTROPY_BOOTARG, 'before_bytes': len(ramdisk),
+                    'before_sha256': hashlib.sha256(ramdisk).hexdigest(), 'bytes': len(result),
+                    'sha256': hashlib.sha256(result).hexdigest(), 'program_sha256': stamp['sha256'],
+                    'program_source_sha256': stamp['source_sha256'], 'compiler': stamp['compiler']}
 
 
 def cpuset(mask):
@@ -88,6 +117,29 @@ def adapt_tree(tree, smp, edits):
     soc.set('dma-coherent', b'')
     edits.append('/cpus: KVM Aff0 = vCPU index; preserve CPU phandles, compatible and capacity')
     edits.append('/psci: smc -> hvc (KVM, no guest EL2/EL3); vendor SiP instructions unchanged')
+    uart = tree.find('/soc/ap-apb/serial@70100000')
+    require(uart is not None and tree.find(ENTROPY_UART) is None, 'unexpected original UARTs')
+    node = tree.find('/soc/ap-apb').child(ENTROPY_UART.rsplit('/', 1)[1], create=True)
+    for key, value in uart.props:
+        if key not in ('phandle', 'dmas', 'dma-names'):
+            node.set(key, value)
+    node.set('reg', ENTROPY_UART_REG)
+    node.set('interrupts', [0, ENTROPY_SPI, 4])
+    node.set('status', 'okay')
+    tree.find('/aliases').set(ENTROPY_ALIAS, ENTROPY_UART)
+    adi = tree.find(ADI)
+    require(adi is not None and adi.strings('compatible')[0] == 'sprd,sharkl5-adi' and not adi.has('hwlocks'),
+            'unexpected original ADI node')
+    adi.set('status', 'okay')
+    for _, child in adi.walk():
+        if child is not adi and child.has('compatible'):
+            child.set('status', 'disabled')
+    edits.append(f'{ENTROPY_UART}: TESTBENCH node added (KVM): a copy of serial@70100000 without DMA channels or '
+                 f'phandle at 0x70e00000, GIC SPI {ENTROPY_SPI}, alias {ENTROPY_ALIAS}; QEMU entropy-bridge feeds it '
+                 'host random bytes for k706-entropy (the original kernel has no hardware RNG driver)')
+    edits.append(f'{ADI}: original ADI controller kept (KVM, -machine pmic-reset=on): the original kernel restarts '
+                 'only through sprd_adi_restart_handler and the SC2730 PMIC watchdog; pmic@0 and its children stay '
+                 'disabled (no PMIC model)')
     edits.append('/soc: dma-coherent (KVM): every bus master below /soc is a QEMU model that reads and writes guest '
                  'RAM through a cacheable host mapping, and the A76/A55 host has no FEAT_S2FWB, so a non-cacheable '
                  'guest DMA mapping can see stale lines (eMMC ADMA2 descriptors: no partition table, p1 '
@@ -110,6 +162,17 @@ def validate_tree(blob, original, smp, mib):
     require(tree.find('/pmu').text('status') == 'disabled', 'DT PMU must be disabled')
     require(tree.find('/soc').has('dma-coherent') and not before.find('/soc').has('dma-coherent'),
             'KVM DMA masters below /soc must be dma-coherent')
+    entropy = tree.find(ENTROPY_UART)
+    require(before.find(ENTROPY_UART) is None and entropy is not None and entropy.cells('reg') == ENTROPY_UART_REG
+            and entropy.cells('interrupts') == [0, ENTROPY_SPI, 4] and entropy.text('status') == 'okay'
+            and not entropy.has('phandle') and not entropy.has('dmas')
+            and entropy.get('compatible') == before.find('/soc/ap-apb/serial@70100000').get('compatible')
+            and tree.find('/aliases').text(ENTROPY_ALIAS) == ENTROPY_UART, 'entropy UART contract')
+    adi, original_adi = tree.find(ADI), before.find(ADI)
+    require(adi.text('status') == 'okay' and all(adi.get(k) == original_adi.get(k) for k in ('compatible', 'reg'))
+            and not adi.has('hwlocks')
+            and all(child.text('status') == 'disabled' for _, child in adi.walk() if child is not adi
+                    and child.has('compatible')), 'ADI contract: controller kept, PMIC disabled')
     psci = tree.find('/psci')
     require(psci.text('method') == 'hvc' and psci.get('compatible') == before.find('/psci').get('compatible')
             and psci.text('status') != 'disabled', 'expected KVM PSCI via HVC')
@@ -130,10 +193,16 @@ def validate_tree(blob, original, smp, mib):
         if path.startswith('/soc/') and node.has('interrupts') and node.text('status') != 'disabled':
             if path == '/soc/ap-apb/serial@70f00000':
                 require(node.cells('interrupts') == [0, 9, 4], 'unexpected touch IRQ')
+            elif path == ENTROPY_UART:
+                require(node.cells('interrupts') == [0, ENTROPY_SPI, 4], 'unexpected entropy IRQ')
             else:
                 old = before.find(path)
                 require(old and old.get('interrupts') == node.get('interrupts'), f'unexpected IRQ change: {path}')
+    users = [path for path, node in tree.root.walk() if node.has('interrupts') and node.text('status') != 'disabled'
+             and node.cells('interrupts')[:2] == [0, ENTROPY_SPI]]
+    require(users == [ENTROPY_UART], f'GIC SPI {ENTROPY_SPI} must belong to the entropy UART only')
     return {'profile': PROFILE, 'gic_version': 3, 'psci': 'hvc', 'pmu': False, 'dma_coherent': '/soc',
+            'entropy_uart': ENTROPY_UART, 'restart': ADI,
             'mpidr': list(range(smp)), 'memory_bytes': size, 'counter': 'CNTFRQ_EL0 (measure on guest)'}
 
 

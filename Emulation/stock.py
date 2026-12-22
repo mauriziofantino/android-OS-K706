@@ -204,11 +204,19 @@ class StockRun:
                  display='dpu', graphics='mali', screendumps=(), from_state=None, save_state=None, adapt=(),
                  adapt_settings=None, demo_snapshot=None, demo_snapshot_at=None, run_overlay=None,
                  accel='tcg', el3=True, stop_marker=None, dpu_refresh_hz=0, host_cpus=None, vnc=None,
-                 kvm_bootanimation=True):
+                 kvm_bootanimation=True, kvm_guest_reset='reboot'):
         self.kvm3 = profile == kvm3.PROFILE
         self.kvm_bootanimation = bool(kvm_bootanimation)
         if not self.kvm3 and not self.kvm_bootanimation:
             raise ValueError('--kvm-bootanimation off applies only to A10_EMU_KVM_GICV3')
+        # KVM: 'reboot' lets a guest restart (PMIC watchdog of the ADI model) reset the machine as the radio
+        # does; 'stop' keeps -no-reboot, so a guest restart stops the run cleanly (a disk state is saved only
+        # then). Other profiles keep -no-reboot unchanged.
+        if kvm_guest_reset not in ('reboot', 'stop') or (not self.kvm3 and kvm_guest_reset != 'reboot'):
+            raise ValueError('--kvm-guest-reset reboot|stop applies only to A10_EMU_KVM_GICV3')
+        self.guest_reset = kvm_guest_reset if self.kvm3 else None
+        if self.kvm3 and save_state and kvm_guest_reset != 'stop':
+            raise ValueError('a KVM disk state is saved only after the guest stops itself: --kvm-guest-reset stop')
         if self.kvm3:
             if accel != 'kvm' or icount or mttcg or demo_snapshot or demo_snapshot_at or adapt or not from_state:
                 raise ValueError('A10_EMU_KVM_GICV3 requires KVM and an approved disk: no TCG, demo or new layer')
@@ -320,6 +328,14 @@ class StockRun:
             from Emulation import adaptations
             self.ramdisk, self.ramdisk_record = adaptations.ramdisk_with_sockbuf(self.ramdisk, portable=self.kvm3)
             self.extra_bootargs = (adaptations.SOCKBUF_BOOTARG,)
+        self.entropy_record = None
+        if self.kvm3:
+            # KVM: k706-entropy runs first, credits host random bytes of the entropy UART, then executes
+            # /k706-sockbuf (which executes /init): one rdinit argument, the chain is in the programs.
+            from Emulation.guest import build as guest_build
+            binary, stamp = guest_build.portable_program(kvm3.ENTROPY_PROGRAM)
+            self.ramdisk, self.entropy_record = kvm3.ramdisk_with_entropy(self.ramdisk, binary, stamp)
+            self.extra_bootargs = (kvm3.ENTROPY_BOOTARG,)
         # W-46 touch-bridge: the testbench input UART of the machine and its device-tree node come with it
         self.touch_bridge = 'touch-bridge' in self.adaptations
         self.symbols = Kallsyms.from_image(self.image)
@@ -364,8 +380,9 @@ class StockRun:
             accel = 'tcg,thread=multi' if self.mttcg else 'tcg,thread=single'
         else:
             accel = kvm3.ACCEL if self.kvm3 else self.accel
+        reboot = [] if self.kvm3 and self.guest_reset == 'reboot' else ['-no-reboot']
         common = [*timing, '-cpu', self.cpu, '-smp', str(self.smp), '-m', str(self.mem), '-accel', accel,
-                  '-display', 'none', '-no-reboot', '-no-shutdown', '-nodefaults', '-nic', 'none',
+                  '-display', 'none', *reboot, '-no-shutdown', '-nodefaults', '-nic', 'none',
                   '-monitor', 'none', '-S', '-qmp', 'stdio', '-d', 'guest_errors,unimp,invalid_mem', '-D', 'mmio.log']
         if self.profile == 'no-monitor':
             return [QEMU, '-machine', PLAIN_MACHINE, *common, '-kernel', 'Image', '-initrd', 'rd.gz',
@@ -381,6 +398,8 @@ class StockRun:
             if not self.el3:
                 machine += f',el3=off,kernel-entry={K706_KERNEL:#x},dtb-addr={K706_DTB:#x}'
                 firmware = []
+            if self.kvm3:
+                machine += ',' + kvm3.MACHINE_OPTIONS
             pin = ['taskset', '-c', self.host_cpus] if self.kvm3 else []
             # -L: the staged keymaps/en-us (a build without xkbcommon has no other keymap source).
             remote = ['-L', str(K706_QEMU.parent), '-vnc', self.vnc] if self.kvm3 and self.vnc else []
@@ -556,6 +575,10 @@ class StockRun:
                 result['display'] = self.display
                 if self.ramdisk_record:
                     result['ramdisk'] = self.ramdisk_record
+                if self.entropy_record:
+                    result['kvm_entropy'] = self.entropy_record
+                if self.kvm3:
+                    result['guest_reset'] = self.guest_reset
                 (folder / 'board.dtb').write_bytes(dtb)
                 K706_RUNS.mkdir(parents=True, exist_ok=True)
                 adaptation_layer = None
@@ -652,13 +675,25 @@ class StockRun:
                 self.run_started = start
                 info = ''
                 displayed = self.profile == 'k706' and self.display in ('dpu', 'dpu-reset')
+                guest_stopped = None
                 for boundary in sorted(set([*self.samples, *self.screendumps, self.seconds])):
                     watching = self.demo_snapshot is not None or self.stop_marker is not None
                     while time.monotonic() < start + boundary and not (watching and self.marker_ready()):
                         remaining = start + boundary - time.monotonic()
                         if self.kvm3 and vm.proc.poll() is not None:
                             raise RuntimeError(f'KVM process exited early (rc={vm.proc.returncode})')
+                        if self.kvm3 and self.guest_reset == 'stop':
+                            status = vm.request('query-status')
+                            if not status['running'] and status.get('status') == 'shutdown':
+                                guest_stopped = {'status': status['status'],
+                                                 'seconds': round(time.monotonic() - start, 1)}
+                                break
                         time.sleep(max(0.0, min(1.0, remaining) if watching or self.kvm3 else remaining))
+                    if guest_stopped:
+                        # -no-reboot: the guest's own restart (or power-off) stopped the machine; end the run.
+                        result['guest_stopped'] = guest_stopped
+                        info = vm.hmp('info registers')
+                        break
                     if watching and self.marker_ready():
                         if self.demo_snapshot is not None:
                             result['demo_snapshot'] = self.take_demo_snapshot(vm, folder, start)
@@ -713,6 +748,7 @@ class StockRun:
             if self.kvm3:
                 logs['qemu.stderr'] = b''.join(vm.errors)
                 result['nisv'], result['nisv_emulated'] = kvm_nisv(logs.get('mmio.log', b''))
+                result['guest_resets'] = kvm_guest_resets(logs.get('mmio.log', b''))
                 if result['nisv'] and not result['error']:
                     result['error'] = 'KVM MMIO without valid syndrome, see nisv/mmio.log'
         if self.profile == 'k706' and self.userdata != 'blank':
@@ -733,6 +769,8 @@ class StockRun:
         result.update(classify(result['dmesg'] if 'dmesg' in result else [], result['vsm_log'], result['frames']
                                if 'frames' in result else [], console))
         overlay = getattr(self, 'overlay', None)
+        if self.kvm3 and self.save_state and not result.get('guest_stopped') and result.get('error') is None:
+            result['error'] = 'KVM disk state not saved: the guest did not stop itself (no clean shutdown seen)'
         if self.save_state and result.get('error') is None and overlay is not None:
             from Emulation import emmc            # after QEMU has exited and the evidence was read
             source = {'token': token, 'stage': result.get('stage'), 'seconds': self.seconds,
@@ -812,6 +850,12 @@ def kvm_nisv(mmio_log):
     lines = [line.decode('ascii', 'replace') for line in mmio_log.splitlines() if b'arm-kvm: NISV' in line]
     emulated = [line for line in lines if re.search(r' emulated (STP|LDP|LDPSW) 2x(32|64)$', line)]
     return [line for line in lines if line not in emulated][:64], emulated[:16]
+
+
+def kvm_guest_resets(mmio_log):
+    """Guest restarts through the PMIC watchdog of the ADI model (hw/misc/sprd_adi.c), in order."""
+    return [line.decode('ascii', 'replace') for line in mmio_log.splitlines()
+            if line.startswith(b'sprd-adi: PMIC watchdog expired: ')][:64]
 
 
 def derive_k706_dtb(original, ram_bytes, smp, initrd_size, display='dpu', extra_args=(), touch_bridge=False,
@@ -1111,6 +1155,9 @@ def main():
     parser.add_argument('--mem', type=int)
     parser.add_argument('--host-cpus', help='KVM host taskset CPU list (default 4-7)')
     parser.add_argument('--vnc', help='KVM only: 127.0.0.1:N over an SSH tunnel')
+    parser.add_argument('--kvm-guest-reset', choices=('reboot', 'stop'), default='reboot',
+                        help='KVM only: reboot (default) resets the machine on a guest restart, as the radio does; '
+                             'stop ends the run there (required with --save-state: a clean disk)')
     parser.add_argument('--kvm-bootanimation', choices=('on', 'off'), default='on',
                         help='KVM only: on (default) runs the original bootanimation by commenting the W-47 B rc '
                              'line in the fresh run overlay; off keeps debug.sf.nobootanimation=1')
@@ -1237,7 +1284,8 @@ def main():
                    run_overlay=options.run_overlay, accel=options.accel, el3=not options.no_el3,
                    stop_marker=options.stop_marker, dpu_refresh_hz=options.dpu_refresh_hz,
                    host_cpus=options.host_cpus, vnc=options.vnc,
-                   kvm_bootanimation=options.kvm_bootanimation == 'on' or not on_kvm)
+                   kvm_bootanimation=options.kvm_bootanimation == 'on' or not on_kvm,
+                   kvm_guest_reset=options.kvm_guest_reset if on_kvm else 'reboot')
     with KeepAwake(options.keep_awake) as awake:
         run.keep_awake = awake.active
         result = run.run()

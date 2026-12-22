@@ -60,6 +60,18 @@ struct SPRDUARTState {
     uint32_t bridge_len;
     uint64_t bridge_packets;
     uint64_t bridge_dropped;
+
+    /*
+     * Testbench entropy source (property "entropy-source", A10_EMU_KVM_GICV3; not a SoC feature): after
+     * every reset the receive side carries up to "entropy-budget" bytes of the host's random generator
+     * (qemu_guest_getrandom) at the line rate, paused while the FIFO is full; then nothing until the next
+     * reset. A restored state discards the bytes it carried and receives fresh ones.
+     */
+    QEMUTimer *entropy_timer;
+    bool entropy_source;
+    uint32_t entropy_budget;
+    uint32_t entropy_left;
+    uint64_t entropy_bytes;
 };
 
 #endif
