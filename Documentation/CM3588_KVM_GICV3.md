@@ -210,7 +210,12 @@ bash Scripts/cm3588.sh stop                           # or Ctrl+C in the first t
   the guest, writes the receipt `Local/k706-qemu/runs/kvm3-<ns>-watch.zip` and the report
   `Local/cm3588/<ns>-watch/report.json` (status DONE or FAIL, never PASS: a session is not a test). From SSH, start
   it detached: `nohup bash Scripts/cm3588.sh watch --state kvm3-clean-1 > Local/cm3588/watch.out 2>&1 &`.
+  The report gives `ended_by`, the boot table, `identity_reported` (null until the guest has printed the identity
+  digests, after `boot_completed`) and `overlay_area_white` of the last scan-out.
+- Console: after the last probe the guest console keeps kernel messages up to KERN_WARNING (`dmesg -n 5`); the
+  permissive SELinux audit records would otherwise fill it at 15–45 KiB/s. The kernel log keeps every message.
 - Disk: each session writes only its own new run overlay; the next one starts again from the unchanged state, so
-  changes made in a session are not kept.
+  changes made in a session are not kept. Overlay, console log and receipt of each session stay in
+  `Local/k706-qemu/runs` (a few hundred MB for a short session) until removed by hand.
 - A guest restart chosen in Android resets the machine as on the radio (`--guest-reset reboot`, default);
   `--guest-reset stop` ends the session there instead.

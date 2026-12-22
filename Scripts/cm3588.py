@@ -40,12 +40,17 @@ PREVIOUS = {'p1': 'preflight', 'p2': 'p1', 'p3': 'p2', 'p4': 'p3', 'watch': 'p4'
 # overlay, as every run does: the next session starts again from the unchanged state.
 WATCH_SECONDS = 14400
 WATCH_STOP = LOGS / 'watch.stop'
+# After its last probe a watch session keeps on the console only kernel messages up to KERN_WARNING (dmesg -n 5):
+# the permissive SELinux audit records (KERN_NOTICE) would otherwise fill it at 15-45 KiB/s for hours. The kernel
+# log buffer keeps every message.
+WATCH_CONSOLE_LEVEL = 5
 MARKER = 'K3_FINISHED'
 FINISHED = 'echo "K3_FIN""ISHED"'      # the typed text never contains MARKER, only the output does
 # Sequential console (stock.py --console-done): every typed probe ends by printing DONE, and the tap types the next
 # one only after it. Typing ahead put the echo of the next probe inside the output of the running one.
 DONE = 'K3_DONE'
 DONE_SUFFIX = '; dmesg -n 1; echo; echo K3_D""ONE; dmesg -n 8'
+WATCH_LAST_SUFFIX = DONE_SUFFIX.removesuffix('dmesg -n 8') + f'dmesg -n {WATCH_CONSOLE_LEVEL}'
 
 # Each line is sent to the original Android serial shell. Never use a string
 # merely echoed back by the terminal as proof of execution. No adb or network.
@@ -224,11 +229,12 @@ def make_command(args, overlay):
            '--kvm-guest-reset', args.guest_reset]
     kvm.require(args.guest_reset == 'reboot' or not args.reboots, 'guest restarts need --guest-reset reboot')
     probes = watch_commands(bool(identity_file(args))) if watch else commands(phase, args.reboots, final_reboot)
-    for text in probes:
+    for index, text in enumerate(probes):
         if isinstance(text, Await):
             cmd.extend(['--console-await', str(text)])
         else:
-            cmd.extend(['--console-cmd', text + DONE_SUFFIX])
+            last = watch and index == len(probes) - 1
+            cmd.extend(['--console-cmd', text + (WATCH_LAST_SUFFIX if last else DONE_SUFFIX)])
     cmd.extend(['--console-done', DONE])
     if watch:
         cmd.extend(['--stop-file', str(WATCH_STOP)])
@@ -498,9 +504,10 @@ def watch_report(result, console, screens, identity=None):
     final = screens.get('screen.ppm') or {}
     ended = ('stop request' if result.get('stopped_on_request') else 'guest restart (--guest-reset stop)'
              if result.get('guest_stopped') else 'error' if result.get('error') else 'time limit')
+    # identity_reported: None when not applied or not printed yet (the session ended before boot_completed)
     return {'phase': 'watch', 'status': 'FAIL' if errors else 'DONE', 'errors': errors[:10], 'ended_by': ended,
             'boots': boot_table(transcript), 'screens': screens,
-            'identity_reported': None if identity is None else bool(seen) and all(
+            'identity_reported': None if identity is None or not seen else all(
                 serial == identity['ro.serialno'] and cpu == identity['ro.qf.cpu.id'] for serial, cpu in seen),
             'overlay_area_white': final.get('overlay_area_white')}
 
@@ -703,6 +710,8 @@ def run_phase(args, folder):
         finally:
             for number, handler in previous.items():
                 signal.signal(number, handler)
+            if watch:
+                WATCH_STOP.unlink(missing_ok=True)              # the request has been answered
     wall = round(time.monotonic() - started, 3)
     path = stock.K706_RUNS / (stem + '.zip')
     if not path.is_file():

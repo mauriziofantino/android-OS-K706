@@ -28,10 +28,15 @@ from Emulation.console_tap import Await as stock_await  # noqa: E402
 
 
 def console_typed(argv):
-    """The probes typed by a cm3588 command line, without the sequential-console suffix every one must carry."""
+    """The probes typed by a cm3588 command line, without the sequential-console suffix every one must carry (the
+    last probe of a watch session ends it by lowering the console level instead of restoring it)."""
     typed = [argv[i + 1] for i, arg in enumerate(argv) if arg == '--console-cmd']
-    assert all(text.endswith(ctl.DONE_SUFFIX) for text in typed), 'probe without the done marker'
-    return [text[:-len(ctl.DONE_SUFFIX)] for text in typed]
+    stripped = []
+    for text in typed:
+        suffix = next((s for s in (ctl.DONE_SUFFIX, ctl.WATCH_LAST_SUFFIX) if text.endswith(s)), None)
+        assert suffix is not None, 'probe without the done marker'
+        stripped.append(text[:-len(suffix)])
+    return stripped
 
 
 def fixture():
@@ -441,6 +446,8 @@ class KvmContracts(unittest.TestCase):
             self.assertEqual(p != 'p1', '--stop-marker' in cmd)
             typed = console_typed(cmd)
             self.assertTrue(typed and all(ctl.MARKER not in text for text in typed))
+            raw = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == '--console-cmd']
+            self.assertTrue(all(text.endswith(ctl.DONE_SUFFIX) for text in raw))   # gated phases restore level 8
             if p != 'p1':
                 self.assertEqual(ctl.MARKER, cmd[cmd.index('--stop-marker') + 1])
                 self.assertEqual(ctl.FINISHED, typed[-1])
@@ -648,6 +655,9 @@ class KvmContracts(unittest.TestCase):
                 self.assertEqual(str(good), watch[watch.index('--kvm-identity') + 1])
                 self.assertEqual(ctl.watch_commands(True), console_typed(watch))
                 self.assertIn(ctl.quiet(ctl.IDENTITY_PROBE), console_typed(watch))
+                raw = [watch[i + 1] for i, arg in enumerate(watch) if arg == '--console-cmd']
+                self.assertEqual([True, True], [raw[0].endswith(ctl.DONE_SUFFIX),
+                                                raw[-1].endswith(ctl.WATCH_LAST_SUFFIX)])
             with mock.patch.object(ctl, 'IDENTITY', Path(tmp) / 'absent.json'):
                 self.assertNotIn('--kvm-identity', ctl.make_command(ctl.cli(['p4']), 'x.qcow2'))
             with mock.patch.object(stock, 'load_stock', return_value=(b'Image', b'rd')), mock.patch.object(stock, 'Kallsyms'):
@@ -690,6 +700,9 @@ class KvmContracts(unittest.TestCase):
             self.assertNotIn(absent, cmd)
         typed = console_typed(cmd)
         self.assertEqual([ctl.BOOTED + '; ' + ctl.LAUNCHED + '; ' + ctl.quiet(ctl.FRAMEWORK)], typed)
+        # after the last probe the console keeps kernel warnings and errors only, not the SELinux audit flood
+        self.assertTrue(cmd[cmd.index('--console-cmd') + 1].endswith('echo K3_D""ONE; dmesg -n 5'))
+        self.assertEqual(5, ctl.WATCH_CONSOLE_LEVEL)
         for probe in (ctl.TOUCH, ctl.BACKTAP, ctl.REBOOT, ctl.FINISHED, ctl.quiet(ctl.HOMES)):
             self.assertNotIn(probe, typed)                          # nothing tapped, restarted or ended for the user
         self.assertEqual([], [text for text in typed if re.search(r'(?<!echo; )echo K3_', text)])
@@ -724,8 +737,9 @@ class KvmContracts(unittest.TestCase):
         self.assertEqual((True, 0.0), (seen['identity_reported'], seen['overlay_area_white']))
         self.assertFalse(ctl.watch_report({}, banner + f'K3_IDENTITY {"1" * 16} {"3" * 16}\n', {}, expected)
                          ['identity_reported'])
+        self.assertIsNone(ctl.watch_report({}, banner, {}, expected)['identity_reported'])   # ended before the probe
         echo = ctl.watch_report({}, '\n'.join(ctl.watch_commands(True)), {}, expected)    # typed text only
-        self.assertEqual((False, []), (echo['identity_reported'], echo['boots']))
+        self.assertEqual((None, []), (echo['identity_reported'], echo['boots']))
         self.assertEqual(ctl.failure_lines({}, 'EXT4-fs error (device mmcblk0p46)'), ['EXT4-fs error (device mmcblk0p46)'])
 
     def test_watch_gate_follows_p4_and_documentation_only_commits(self):
