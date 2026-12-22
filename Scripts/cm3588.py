@@ -181,6 +181,14 @@ def screen_info(data):
             'width': w, 'height': h, 'sample_colours': len({rgb[i:i+3] for i in range(0, len(rgb), 291)})}
 
 
+ANSI = re.compile(r'\x1b\[[0-9;?]*[ -/]*[@-~]')     # the shell colours its prompt: ESC [ 0 m before output
+
+
+def clean(console):
+    """Console text without carriage returns and terminal control sequences."""
+    return ANSI.sub('', console.replace('\r', ''))
+
+
 def boot_table(transcript):
     """One entry per kernel start in the console transcript: entropy credit, CRNG, userdata check, zygote,
     system_server, boot_completed (guest uptime, s) and the restart that ended it."""
@@ -219,7 +227,7 @@ def boot_table(transcript):
 def evaluate(phase, smp, result, console, screens, plan=None):
     """Conservative evidence, not inference from process rc or the highest string seen."""
     plan = dict({'reboots': 0, 'final_reboot': False}, **(plan or {}))
-    transcript = console.replace('\r', '')
+    transcript = clean(console)
     log = transcript + '\n' + '\n'.join(result.get('dmesg', []))
     boots = boot_table(transcript)
     errors = []

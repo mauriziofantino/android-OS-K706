@@ -441,6 +441,8 @@ class KvmContracts(unittest.TestCase):
         self.assertEqual((512, 1.21, 20.0), (rows[0]['entropy']['credited_bits'], rows[0]['crng_init_s'],
                                              rows[0]['zygote_start_s']))
         self.assertEqual('2122', rows[0]['system_server_wait']['pid'])
+        coloured = ctl.evaluate('p3', 4, {}, first.replace('K3_SS_WAIT', '\x1b[0mK3_SS_WAIT'), {})
+        self.assertTrue(coloured['checks']['system_server after zygote'])     # prompt colour before the line
         unexpected = ctl.evaluate('p3', 4, {}, first + second, {})
         self.assertEqual('FAIL', unexpected['status'])
         self.assertTrue(any(error.startswith('unexpected guest restart') for error in unexpected['errors']))
