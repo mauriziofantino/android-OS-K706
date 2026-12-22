@@ -48,35 +48,35 @@ ELF32 = (
 )
 SERVICES = (
     r'for s in servicemanager hwservicemanager zygote zygote_secondary surfaceflinger; do '
-    r'echo K3_SERVICE $s $(getprop init.svc.$s); done; '
-    r'echo K3_PIDS $(pidof surfaceflinger) $(pidof zygote) $(pidof zygote64); '
-    r'for p in $(pidof zygote zygote64); do echo K3_ZYGOTE $(readlink /proc/$p/exe); done; '
+    r'echo; echo K3_SERVICE $s $(getprop init.svc.$s); done; '
+    r'echo; echo K3_PIDS $(pidof surfaceflinger) $(pidof zygote) $(pidof zygote64); '
+    r'for p in $(pidof zygote zygote64); do echo; echo K3_ZYGOTE $(readlink /proc/$p/exe); done; '
     r'getprop | grep -E "init.svc.(vendor.audio|gocsdk)|ro.product.cpu.abilist"; '
-    r'echo K3_HEAP $(getprop ro.boot.ddrsize.range) $(getprop dalvik.vm.heapsize) $(getprop dalvik.vm.heapgrowthlimit)'
+    r'echo; echo K3_HEAP $(getprop ro.boot.ddrsize.range) $(getprop dalvik.vm.heapsize) $(getprop dalvik.vm.heapgrowthlimit)'
 )
 FRAMEWORK = (
-    r'echo K3_BOOT $(getprop sys.boot_completed); '
-    r'echo K3_SYSTEM_SERVER $(pidof system_server); echo K3_SYSUI $(pidof com.android.systemui); '
-    r'echo K3_LAUNCHER $(getprop persist.sys.qf.launcher); '
-    r'echo K3_HOME $(cmd package resolve-activity --brief -a android.intent.action.MAIN '
+    r'echo; echo K3_BOOT $(getprop sys.boot_completed); '
+    r'echo; echo K3_SYSTEM_SERVER $(pidof system_server); echo; echo K3_SYSUI $(pidof com.android.systemui); '
+    r'echo; echo K3_LAUNCHER $(getprop persist.sys.qf.launcher); '
+    r'echo; echo K3_HOME $(cmd package resolve-activity --brief -a android.intent.action.MAIN '
     r'-c android.intent.category.HOME | tail -1); '
     r'dumpsys window displays | grep -E "mCurrentFocus|mFocusedApp"; '
     r'dumpsys activity activities | grep -m1 "mResumedActivity"; '
     r'dumpsys SurfaceFlinger --list | head -25; cat /proc/uptime'
 )
 
-BOOTANIM = r'echo K3_BOOTANIM $(getprop init.svc.bootanim) nobootanimation=$(getprop debug.sf.nobootanimation)'
+BOOTANIM = r'echo; echo K3_BOOTANIM $(getprop init.svc.bootanim) nobootanimation=$(getprop debug.sf.nobootanimation)'
 # (dalvik.vm.heapsize, dalvik.vm.heapgrowthlimit) that the original /vendor/etc/init/init_expand.rc sets for each
 # ro.boot.ddrsize.range (kvm.ddr_bootargs).
 ART_HEAPS = {'[0,512)': ('32m', ''), '[512,1024)': ('256m', '128m'), '[1024,2048)': ('256m', '128m'),
              '[2048,)': ('512m', '192m')}
 # Which activities answer HOME, which one the package manager prefers and where a default would come from
 # (preferred-apps files of the original partitions, QF properties); once per run, after boot_completed.
-HOMES = (r'echo K3_HOMES begin; cmd package query-activities --brief -a android.intent.action.MAIN '
+HOMES = (r'echo; echo K3_HOMES begin; cmd package query-activities --brief -a android.intent.action.MAIN '
          r'-c android.intent.category.HOME; ls /system/etc/preferred-apps /product/etc/preferred-apps '
          r'/vendor/etc/preferred-apps 2>&1; dumpsys package preferred-xml 2>&1 | head -40; '
          r'getprop | grep -iE "launcher|home|theme|qf.sf" | head -30; '
-         r'logcat -d -v brief | grep -iE "ResolverActivity|preferred|launcher" | tail -30; echo K3_HOMES end')
+         r'logcat -d -v brief | grep -iE "ResolverActivity|preferred|launcher" | tail -30; echo; echo K3_HOMES end')
 # Input as a person at the radio: QEMU's VNC pointer -> touch bridge (testbench UART) -> k706-touchd (uinput).
 # Each probe announces that it waits (the typed text never contains the marker, only the output does);
 # run_phase() then taps TAP on the launcher, later the back arrow of the status bar, through the loopback VNC.
@@ -84,58 +84,58 @@ TAP = (370, 594)        # 'Music' tile of the QF City launcher, 1280x720 display
 RESUMED = 'dumpsys activity activities | grep -m1 mResumedActivity'
 TOUCH = (r'L=$(getprop persist.sys.qf.launcher); E=; for d in /sys/class/input/event*; do '
          r'[ "$(cat $d/device/name)" = k706-testbench-touch ] && E=/dev/input/${d##*/}; done; dmesg -n 1; '
-         r'echo K3_TOUCH_""READY $(cut -d" " -f1 /proc/uptime) $E $(pidof k706-touchd); '
+         r'echo; echo K3_TOUCH_""READY $(cut -d" " -f1 /proc/uptime) $E $(pidof k706-touchd); '
          r'timeout 20 getevent -lt -c 6 $E | sed "s/^/K3_GETEVENT /"; '
          r'n=0; while ' + RESUMED + r' | grep -q " $L/" && [ $n -lt 30 ]; do sleep 1; n=$((n+1)); done; '
-         r'echo K3_TOUCHED $n $(' + RESUMED + r' | grep -o "u0 [^ ]*" | cut -d" " -f2); '
+         r'echo; echo K3_TOUCHED $n $(' + RESUMED + r' | grep -o "u0 [^ ]*" | cut -d" " -f2); '
          r'dumpsys input > /data/local/tmp/k706-input.txt; '
-         r'grep -A6 "RecentQueue" /data/local/tmp/k706-input.txt | grep -i "DOWN" | head -2 | cut -c1-300 | '
-         r'sed "s/^ */K3_RECENT /"; '
+         r'sync; awk "/RecentQueue/{n=12; next} n-->0" /data/local/tmp/k706-input.txt | grep MotionEvent | '
+         r'cut -c1-300 | sed "s/^ */K3_RECENT /"; '
          r'grep -E "InputFilterEnabled|DispatchEnabled|DispatchFrozen|FocusedWindow|RecentQueue" '
          r'/data/local/tmp/k706-input.txt | head -8 | sed "s/^ */K3_DISPATCH /"; '
          r'grep -h "^ *3:" /proc/tty/driver/* | sed "s/^/K3_TTY /"; dmesg -n 8')
 # The radio has no HOME or BACK key here: the vendor Generic.kl maps HOME and BACK to 604 and 606 and comments
 # out 172 and 158. The way back is the back arrow of the QF status bar, tapped like the tile.
 BACK_ARROW = (1232, 32)
-BACKTAP = (r'L=$(getprop persist.sys.qf.launcher); dmesg -n 1; echo K3_BACK_""READY $(cut -d" " -f1 /proc/uptime); '
+BACKTAP = (r'L=$(getprop persist.sys.qf.launcher); dmesg -n 1; echo; echo K3_BACK_""READY $(cut -d" " -f1 /proc/uptime); '
            r'n=0; until ' + RESUMED + r' | grep -q " $L/" || [ $n -ge 30 ]; do sleep 1; n=$((n+1)); done; '
-           r'echo K3_BACKED $n $(' + RESUMED + r' | grep -o "u0 [^ ]*" | cut -d" " -f2); '
+           r'echo; echo K3_BACKED $n $(' + RESUMED + r' | grep -o "u0 [^ ]*" | cut -d" " -f2); '
            r'grep -h "^ *3:" /proc/tty/driver/* | sed "s/^/K3_TTY /"; dmesg -n 8')
 INPUT_MARKERS = ('K3_TOUCH_READY', 'K3_BACK_READY')
 # Guest uptime at which the QF launcher is the resumed activity (polled each second, up to 240 s after boot_completed).
 LAUNCHED = (r'L=$(getprop persist.sys.qf.launcher); n=0; until ' + RESUMED + r' | grep -q " $L/" || [ $n -ge 240 ]; '
-            r'do sleep 1; n=$((n+1)); done; dmesg -n 1; echo K3_LAUNCHED $n $(cut -d" " -f1 /proc/uptime); dmesg -n 8')
+            r'do sleep 1; n=$((n+1)); done; dmesg -n 1; echo; echo K3_LAUNCHED $n $(cut -d" " -f1 /proc/uptime); dmesg -n 8')
 # Raw eMMC read rate (userdata partition, page cache dropped) and the busiest guest processes.
 EMMC_READ = (r'echo 3 > /proc/sys/vm/drop_caches; a=$(cut -d" " -f1 /proc/uptime); '
              r'dd if=/dev/block/mmcblk0p46 of=/dev/null bs=1048576 count=64 2>/dev/null; '
-             r'b=$(cut -d" " -f1 /proc/uptime); dmesg -n 1; echo K3_DD 64 $a $b; dmesg -n 8')
-TOP = r'echo K3_TOP $(cut -d" " -f1,2 /proc/uptime); top -b -n 1 -m 15 2>/dev/null | head -24'
+             r'b=$(cut -d" " -f1 /proc/uptime); dmesg -n 1; echo; echo K3_DD 64 $a $b; dmesg -n 8')
+TOP = r'echo; echo K3_TOP $(cut -d" " -f1,2 /proc/uptime); top -b -n 1 -m 15 2>/dev/null | head -24'
 # system_server must follow zygote (the original system_rescue.sh restarts the radio after 2 minutes without
 # it). If it does not come within 240 s, the zygote threads and the recent framework log are recorded.
 SYSTEM_SERVER = (
     r'n=0; until [ -n "$(pidof system_server)" ] || [ $n -ge 240 ]; do sleep 1; n=$((n+1)); done; '
-    r'dmesg -n 1; echo K3_SS_WAIT $n $(cut -d" " -f1 /proc/uptime) $(pidof system_server); dmesg -n 8; '
-    r'if [ -z "$(pidof system_server)" ]; then z=$(pidof zygote64); echo K3_ZDIAG begin $z; '
-    r'for t in /proc/$z/task/*; do echo K3_ZT $(cut -d" " -f3 $t/stat) $(cut -d" " -f1 $t/syscall) '
+    r'dmesg -n 1; echo; echo K3_SS_WAIT $n $(cut -d" " -f1 /proc/uptime) $(pidof system_server); dmesg -n 8; '
+    r'if [ -z "$(pidof system_server)" ]; then z=$(pidof zygote64); echo; echo K3_ZDIAG begin $z; '
+    r'for t in /proc/$z/task/*; do echo; echo K3_ZT $(cut -d" " -f3 $t/stat) $(cut -d" " -f1 $t/syscall) '
     r'$(cat $t/wchan) $(cat $t/comm); done; '
     r'logcat -d -v threadtime --pid=$z | tail -150; logcat -d -v threadtime -b crash | tail -40; '
-    r'timeout 60 debuggerd -b $z | head -250; echo K3_ZDIAG end; fi'
+    r'timeout 60 debuggerd -b $z | head -250; echo; echo K3_ZDIAG end; fi'
 )
 BOOTED = (r'until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 1; done; '
-          r'dmesg -n 1; echo K3_BOOTDONE $(cut -d" " -f1 /proc/uptime) $(getprop sys.boot.reason); dmesg -n 8')
+          r'dmesg -n 1; echo; echo K3_BOOTDONE $(cut -d" " -f1 /proc/uptime) $(getprop sys.boot.reason); dmesg -n 8')
 # reboot only sets sys.powerctl and returns: the shell must not take further probes before init stops it.
 # The console tap types one probe ahead, so after a restart it pauses until the next kernel's banner
 # (NEW_KERNEL): a probe typed into the old kernel's terminal would be lost or run during the shutdown.
-REBOOT = r'sleep 5; echo K3_REBOOT $(cut -d" " -f1 /proc/uptime); reboot; sleep 3600'
+REBOOT = r'sleep 5; echo; echo K3_REBOOT $(cut -d" " -f1 /proc/uptime); reboot; sleep 3600'
 NEW_KERNEL = Await('Booting Linux on physical CPU')
 # DMA path of the eMMC model (dma-coherent under KVM): 64 MiB written, read back from the device after the
 # page cache is dropped, and again after every guest restart; /system and /vendor are covered by dm-verity.
 DMA_FILE = '/data/local/tmp/k3-dma.bin'
 DMA_WRITE = (f'dd if=/dev/urandom of={DMA_FILE} bs=1048576 count=64 2>/dev/null; sync; '
              f'a=$(sha256sum {DMA_FILE} | cut -d" " -f1); echo 3 > /proc/sys/vm/drop_caches; '
-             f'b=$(sha256sum {DMA_FILE} | cut -d" " -f1); dmesg -n 1; echo K3_DMA write $a $b; dmesg -n 8')
+             f'b=$(sha256sum {DMA_FILE} | cut -d" " -f1); dmesg -n 1; echo; echo K3_DMA write $a $b; dmesg -n 8')
 DMA_READ = (f'echo 3 > /proc/sys/vm/drop_caches; d=$(sha256sum {DMA_FILE} | cut -d" " -f1); '
-            f'dmesg -n 1; echo K3_DMA reboot $d; dmesg -n 8')
+            f'dmesg -n 1; echo; echo K3_DMA reboot $d; dmesg -n 8')
 
 
 def quiet(probe):
@@ -407,7 +407,7 @@ def evaluate(phase, smp, result, console, screens, plan=None):
             touched = re.findall(r'^K3_TOUCHED (\d+) (\S*)\s*$', transcript, re.M)
             backed = re.findall(r'^K3_BACKED (\d+) (\S*)\s*$', transcript, re.M)
             downs = [(float(x), float(y)) for x, y in re.findall(
-                r'^K3_RECENT .*?DOWN.*?\(([-\d.]+), ([-\d.]+)\)', transcript, re.M)]
+                r'^K3_RECENT .*?action=(?:DOWN|0x0+|0)\b.*?\(([-\d.]+), ([-\d.]+)\)', transcript, re.M)]
             checks['tap on the launcher starts an activity'] = (
                 launcher is not None and len(touched) == 1 and int(touched[0][0]) < 30
                 and bool(touched[0][1]) and not touched[0][1].startswith(launcher + '/')

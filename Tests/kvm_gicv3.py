@@ -463,6 +463,8 @@ class KvmContracts(unittest.TestCase):
             ctl.cli(['p4', '--tap', '1280,10'])
         for marker in ctl.INPUT_MARKERS:
             self.assertFalse(any(marker in text for text in typed))  # only the output announces the wait
+        # every evidence line starts a fresh line: the echo of a command typed ahead can stand before it
+        self.assertEqual([], [text for text in typed if re.search(r'(?<!echo; )echo K3_', text)])
 
     def test_console_await_keeps_its_place(self):
         parser = argparse.ArgumentParser()
@@ -644,6 +646,10 @@ class KvmContracts(unittest.TestCase):
 
         good = checks(touched + backed)
         self.assertTrue(good['tap on the launcher starts an activity'])
+        self.assertTrue(checks(touched.replace('action=DOWN', 'action=0x00000000') + backed)[
+            'tap on the launcher starts an activity'])                            # numeric action format
+        self.assertFalse(checks(touched.replace('action=DOWN', 'action=UP') + backed)[
+            'tap on the launcher starts an activity'])
         self.assertTrue(good['back arrow returns to the launcher'])
         self.assertFalse(checks(touched.replace('com.qf.musicplayer/.ui.MainActivity', launcher))[
             'tap on the launcher starts an activity'])                            # nothing opened
