@@ -51,7 +51,8 @@ SERVICES = (
     r'echo K3_SERVICE $s $(getprop init.svc.$s); done; '
     r'echo K3_PIDS $(pidof surfaceflinger) $(pidof zygote) $(pidof zygote64); '
     r'for p in $(pidof zygote zygote64); do echo K3_ZYGOTE $(readlink /proc/$p/exe); done; '
-    r'getprop | grep -E "init.svc.(vendor.audio|gocsdk)|ro.product.cpu.abilist"'
+    r'getprop | grep -E "init.svc.(vendor.audio|gocsdk)|ro.product.cpu.abilist"; '
+    r'echo K3_HEAP $(getprop ro.boot.ddrsize.range) $(getprop dalvik.vm.heapsize) $(getprop dalvik.vm.heapgrowthlimit)'
 )
 FRAMEWORK = (
     r'echo K3_BOOT $(getprop sys.boot_completed); '
@@ -65,6 +66,10 @@ FRAMEWORK = (
 )
 
 BOOTANIM = r'echo K3_BOOTANIM $(getprop init.svc.bootanim) nobootanimation=$(getprop debug.sf.nobootanimation)'
+# (dalvik.vm.heapsize, dalvik.vm.heapgrowthlimit) that the original /vendor/etc/init/init_expand.rc sets for each
+# ro.boot.ddrsize.range (kvm.ddr_bootargs).
+ART_HEAPS = {'[0,512)': ('32m', ''), '[512,1024)': ('256m', '128m'), '[1024,2048)': ('256m', '128m'),
+             '[2048,)': ('512m', '192m')}
 # Which activities answer HOME, which one the package manager prefers and where a default would come from
 # (preferred-apps files of the original partitions, QF properties); once per run, after boot_completed.
 HOMES = (r'echo K3_HOMES begin; cmd package query-activities --brief -a android.intent.action.MAIN '
@@ -326,6 +331,9 @@ def evaluate(phase, smp, result, console, screens, plan=None):
         # interrupt counters start again at every kernel start: compare the samples of one boot only
         ticks = [samples for samples in (irq_samples(part, smp).get('27', []) for part in boot_parts(transcript))
                  if len(samples) > 1]
+        heaps = [tuple(row) for row in re.findall(r'^K3_HEAP (\S*) (\S*) (\S*)\s*$', transcript, re.M)]
+        window = kvm.ddr_bootargs(plan.get('memory_mib') or kvm.RAM_MIB)[1].split('=', 1)[1]
+        expected_heap = (window, *ART_HEAPS[window])
         checks.update({
             'SPRD console': 'ttyS1' in transcript,
             'eMMC read': 'mmcblk0: mmc0:' in log and 'mmcblk0: p1 ' in log,
@@ -337,6 +345,8 @@ def evaluate(phase, smp, result, console, screens, plan=None):
             'init': all(t in log for t in ('init first stage started', "Switching root to '/system'", 'init second stage started')),
             'guest ELF32': bool(re.search(r'^K3_ELF32 0 ' + kvm.DHCPCD_SHA256 + r'\s*$', transcript, re.M))
             and bool(re.search(r'^dhcpcd 5\.5\.6\b', transcript, re.M)),
+            # init_expand.rc sizes the ART heap from the bootloader's DDR range (16 MiB default without it)
+            'ART heap from the DDR size': bool(heaps) and all(heap == expected_heap for heap in heaps),
         })
     if phase in ('p3', 'p4'):
         for service in ['servicemanager', 'hwservicemanager', 'zygote', 'zygote_secondary', 'surfaceflinger']:
@@ -517,6 +527,9 @@ def vnc_input(port, events, host='127.0.0.1'):
         width, height = struct.unpack('>HH', read(4))
         read(16)
         read(struct.unpack('>I', read(4))[0])
+        # SetEncodings (Raw): QEMU decides absolute or relative pointer mode only when it receives one; without it
+        # the positions become relative motion, which the touch bridge ignores (the tap lands at 0,0).
+        link.sendall(struct.pack('>BxHi', 2, 1, 0))
         for kind, *values in events:
             if kind == 'pointer':
                 x, y, buttons = values
@@ -569,7 +582,8 @@ class GuestInput:
 def run_phase(args, folder):
     stem = 'kvm3-' + folder.name
     cmd = make_command(args, stem + '.qcow2')
-    plan = {'reboots': args.reboots, 'final_reboot': bool(args.save_state), 'guest_reset': args.guest_reset}
+    plan = {'reboots': args.reboots, 'final_reboot': bool(args.save_state), 'guest_reset': args.guest_reset,
+            'memory_mib': args.mem}
     guest_input = None
     if args.phase == 'p4' and not plan['final_reboot']:
         plan['tap'] = args.tap

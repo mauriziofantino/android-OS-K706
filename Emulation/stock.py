@@ -335,7 +335,8 @@ class StockRun:
             from Emulation.guest import build as guest_build
             binary, stamp = guest_build.portable_program(kvm3.ENTROPY_PROGRAM)
             self.ramdisk, self.entropy_record = kvm3.ramdisk_with_entropy(self.ramdisk, binary, stamp)
-            self.extra_bootargs = (kvm3.ENTROPY_BOOTARG,)
+            # The bootloader's RAM size arguments select the ART heap (init_expand.rc); KVM profile only.
+            self.extra_bootargs = (kvm3.ENTROPY_BOOTARG, *kvm3.ddr_bootargs(self.mem))
         # W-46 touch-bridge: the testbench input UART of the machine and its device-tree node come with it
         self.touch_bridge = 'touch-bridge' in self.adaptations
         self.symbols = Kallsyms.from_image(self.image)

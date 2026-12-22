@@ -286,6 +286,8 @@ class KvmContracts(unittest.TestCase):
                 self.assertNotIn('-L', argv)
                 self.assertNotIn('nohz=off', run.extra_bootargs)
                 self.assertNotIn(kvm.ENTROPY_BOOTARG, run.extra_bootargs)
+                self.assertFalse(any('ddrsize' in arg for arg in run.extra_bootargs))   # STOCK keeps its bootargs
+                self.assertNotIn(stock.KVM_CONSOLE_ROTATION, argv)
                 self.assertIsNone(run.entropy_record)
                 self.assertIn('-no-reboot', argv)
                 machine = argv[argv.index('-machine') + 1]
@@ -585,7 +587,7 @@ class KvmContracts(unittest.TestCase):
             for key in ('guest ELF32', 'sys.boot_completed', 'launcher in front', 'SurfaceFlinger PID',
                         'system_server after zygote', 'boot_completed at each boot', 'entropy credited',
                         'tap on the launcher starts an activity', 'HOME key returns to the launcher',
-                        'QF launcher at each boot'):
+                        'QF launcher at each boot', 'ART heap from the DDR size'):
                 self.assertFalse(report['checks'][key], key)
             self.assertEqual([], report['boots'])
 
@@ -699,9 +701,27 @@ class KvmContracts(unittest.TestCase):
         server.close()
         self.assertEqual([('K3_TOUCH_READY', 'tap', [1280, 720]), ('K3_HOMEKEY_READY', 'home', [1280, 720])],
                          [(a['marker'], a['action'], list(a['console'])) for a in driver.actions])
+        encodings = bytes([2, 0, 0, 1, 0, 0, 0, 0])                 # SetEncodings Raw: QEMU takes absolute positions
         tap = [bytes([5, buttons]) + (370).to_bytes(2, 'big') + (594).to_bytes(2, 'big') for buttons in (0, 1, 0)]
         keys = [bytes([4, down, 0, 0]) + ctl.F1_KEYSYM.to_bytes(4, 'big') for down in (1, 0)]
-        self.assertEqual(b''.join(tap + keys), bytes(received))
+        self.assertEqual(b''.join([encodings, *tap, encodings, *keys]), bytes(received))
+
+    def test_bootloader_ddr_size_selects_the_art_heap(self):
+        self.assertEqual(('androidboot.ddrsize=6143M', 'androidboot.ddrsize.range=[2048,)'), kvm.ddr_bootargs(6143))
+        self.assertEqual(['[0,512)', '[512,1024)', '[1024,2048)', '[1024,2048)', '[2048,)'],
+                         [kvm.ddr_bootargs(m)[1].split('=')[1] for m in (511, 512, 1024, 2047, 2048)])
+        self.assertEqual(set(ctl.ART_HEAPS), {kvm.ddr_bootargs(m)[1].split('=')[1] for m in (256, 768, 1536, 4096)})
+        self.assertNotIn('androidboot.ddrsize', stock.K706_BOOTARGS)  # the STOCK whitelist itself is unchanged
+        banner = '[    0.000000] c0 Booting Linux on physical CPU 0x0\n'
+
+        def heap_ok(line, memory=6143):
+            return ctl.evaluate('p2', 2, {}, banner + line, {}, {'memory_mib': memory})['checks'][
+                'ART heap from the DDR size']
+
+        self.assertTrue(heap_ok('K3_HEAP [2048,) 512m 192m\n'))
+        self.assertFalse(heap_ok('K3_HEAP   \n'))                    # no range: ART's 16 MiB default
+        self.assertFalse(heap_ok(''))
+        self.assertTrue(heap_ok('K3_HEAP [1024,2048) 256m 128m\n', memory=1536))
 
     def test_irq_and_redistributor_evidence(self):
         result = {'profile_variant': kvm.PROFILE, 'kvm_prestart': {'irqchip': 'kvm-arm-gicv3'},
@@ -762,7 +782,8 @@ class ExportTests(unittest.TestCase):
         self.assertNotIn('nohz=off', run.extra_bootargs)
         self.assertIn('el3=off', args[args.index('-machine') + 1])
         self.assertTrue(args[args.index('-machine') + 1].endswith(',' + kvm.MACHINE_OPTIONS))
-        self.assertEqual((kvm.ENTROPY_BOOTARG,), run.extra_bootargs)
+        self.assertEqual((kvm.ENTROPY_BOOTARG, 'androidboot.ddrsize=6144M', 'androidboot.ddrsize.range=[2048,)'),
+                         run.extra_bootargs)
         self.assertEqual('reboot', run.guest_reset)
         self.assertNotIn('-no-reboot', args)                    # the guest's restart resets the machine
         self.assertNotIn('-seed', args)                         # host random bytes stay non-deterministic

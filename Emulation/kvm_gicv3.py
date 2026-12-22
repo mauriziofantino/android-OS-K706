@@ -45,6 +45,16 @@ ENTROPY_SPI = 16                 # unused by the original device tree
 ENTROPY_ALIAS = 'serial4'        # ttyS4; the original sprd serial driver has 8 lines
 ENTROPY_PROGRAM = 'k706-entropy'
 ENTROPY_BOOTARG = 'rdinit=/k706-entropy'    # it executes /k706-sockbuf, which executes /init
+
+
+def ddr_bootargs(mem_mib):
+    """androidboot.ddrsize and androidboot.ddrsize.range for the RAM of this VM, as the original U-Boot passes them
+    (the radio: 6144M, [2048,)). /vendor/etc/init/init_expand.rc chooses the ART heap sizes from the range;
+    stock.K706_BOOTARGS drops both, which leaves every Java process at ART's 16 MiB default heap (system_server
+    died with OutOfMemoryError, growth limit 16777216). The kernel and images are unchanged."""
+    ranges = ((512, '[0,512)'), (1024, '[512,1024)'), (2048, '[1024,2048)'))
+    window = next((text for limit, text in ranges if mem_mib < limit), '[2048,)')
+    return (f'androidboot.ddrsize={mem_mib}M', f'androidboot.ddrsize.range={window}')
 # The original kernel restarts only through the ADI controller (sprd_adi_restart_handler programs the
 # SC2730 PMIC watchdog; psci_sys_reset is not built). Its node is kept, the PMIC below it stays disabled.
 ADI = '/soc/aon/spi@32100000'
