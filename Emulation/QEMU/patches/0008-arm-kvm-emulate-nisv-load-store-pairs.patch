@@ -93,7 +93,7 @@ diff --git a/target/arm/kvm.c b/target/arm/kvm.c
 +            memset(data, 0, sizeof(data));
 +            r = address_space_read(&address_space_memory, ipa + i * size,
 +                                   MEMTXATTRS_UNSPECIFIED, data, size);
-+            loaded[i] = size == 8 ? ldq_le_p(data) : ldl_le_p(data);
++            loaded[i] = size == 8 ? ldq_le_p(data) : (uint32_t)ldl_le_p(data);
 +            if (opc == 1) {
 +                loaded[i] = (uint64_t)(int64_t)(int32_t)loaded[i];
 +            }

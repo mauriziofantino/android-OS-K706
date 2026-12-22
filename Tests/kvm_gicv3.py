@@ -177,6 +177,24 @@ class KvmContracts(unittest.TestCase):
         patch = (ROOT / 'Emulation/QEMU/patches/0009-hw-misc-sprd-adi-build.patch').read_text()
         self.assertIn("+system_ss.add(when: 'CONFIG_K706', if_true: files('sprd_glb.c', 'sprd_adi.c'))", patch)
 
+    def test_emmc_write_gathering_is_kvm_only_and_flushed_before_anything_else(self):
+        patch = (ROOT / 'Emulation/QEMU/patches/0010-hw-sd-emmc-gather-multi-block-writes.patch').read_text()
+        added = '\n'.join(line[1:] for line in patch.splitlines() if line.startswith('+'))
+        removed = [line[1:].strip() for line in patch.splitlines() if line.startswith('-') and not line.startswith('---')]
+        self.assertEqual(['sd_blk_write(sd, sd->data_start, sd->data_offset);'], removed)   # CMD25 only, CMD24 kept
+        for needle in ('DEFINE_PROP_BOOL("write-coalesce", SDState, wb_enabled, false)',
+                       'if (!sd->wb_enabled || !sd->blk || len > SD_WB_MAX)',
+                       'sd->wb_start + sd->wb_len != addr', 'sd->wb_len + len > SD_WB_MAX',
+                       '.pre_save = sd_vmstate_pre_save,', 'qemu_vfree(sd->wb_buf);'):
+            self.assertIn(needle, added)
+        # flushed at the start of every command, at reset, at the end of a counted transfer, before a save and
+        # before gathering a block that does not follow the gathered ones or would exceed SD_WB_MAX
+        self.assertEqual(5, added.count('sd_wb_flush(sd);') + added.count('sd_wb_flush(opaque);'))
+        self.assertIn('    sd->ra_len = 0;\n+    /* and the blocks gathered from a write transfer are programmed first */\n'
+                      '+    sd_wb_flush(sd);', patch)
+        self.assertIn('/* Stop! */\n+                    sd_wb_flush(sd);', patch)
+        self.assertEqual(('-global', 'emmc.write-coalesce=on'), kvm.DEVICE_GLOBALS)
+
     def test_invalid_topology_controller_timer_or_clock(self):
         for path, field, value in [('/cpus/cpu@1', 'reg', [1, 1]), ('/cpus/cpu@3', 'reg', [0, 0x300]),
                                     ('/pmu', 'status', 'okay'), ('/psci', 'method', 'smc'),
@@ -238,6 +256,7 @@ class KvmContracts(unittest.TestCase):
                 machine = argv[argv.index('-machine') + 1]
                 self.assertNotIn('pmic-reset', machine)
                 self.assertNotIn('entropy-bridge', machine)
+                self.assertFalse(any('write-coalesce' in str(arg) for arg in argv))
                 self.assertEqual(accel == 'tcg', '-bios' in argv)
                 self.assertEqual('host' if accel == 'hvf' else 'cortex-a55', run.cpu)
 
@@ -256,6 +275,8 @@ class KvmContracts(unittest.TestCase):
         for needle in ('extract32(insn, 27, 3) != 5 || extract32(insn, 26, 1)', 'opc == 1 && (!load || mode == 0)',
                        'sextract32(insn, 15, 7)', '(va & 0xfff) + 2 * size > 0x1000',
                        'memory_region_is_ram(mr) || memory_region_is_romd(mr)', 'env->xregs[rn] = base + offset;',
+                       # LDP/LDNP Wt zero-extend (ldl_le_p returns int); only LDPSW sign-extends
+                       '(uint32_t)ldl_le_p(data)', 'loaded[i] = (uint64_t)(int64_t)(int32_t)loaded[i];',
                        'env->pc += 4;', 'CPU(cpu)->vcpu_dirty = false;', 'RCU_READ_LOCK_GUARD();'):
             self.assertIn(needle, added)
         log = (b'arm-kvm: NISV cpu=1 ipa=0x20300020 iss=0x45 pc=0xffffff80084e7c08 insn=0x29000c02 emulated STP 2x32\n'
@@ -557,6 +578,7 @@ class ExportTests(unittest.TestCase):
         self.assertEqual('reboot', run.guest_reset)
         self.assertNotIn('-no-reboot', args)                    # the guest's restart resets the machine
         self.assertNotIn('-seed', args)                         # host random bytes stay non-deterministic
+        self.assertEqual('-global', args[args.index('emmc.write-coalesce=on') - 1])
         _, stamp = guest.portable_program(kvm.ENTROPY_PROGRAM)
         self.assertEqual(stamp['sha256'], run.entropy_record['program_sha256'])
         self.assertEqual(stock.sha256(run.ramdisk), run.entropy_record['sha256'])

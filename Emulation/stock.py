@@ -401,6 +401,8 @@ class StockRun:
             if self.kvm3:
                 machine += ',' + kvm3.MACHINE_OPTIONS
             pin = ['taskset', '-c', self.host_cpus] if self.kvm3 else []
+            if self.kvm3:
+                handoff += list(kvm3.DEVICE_GLOBALS)
             # -L: the staged keymaps/en-us (a build without xkbcommon has no other keymap source).
             remote = ['-L', str(K706_QEMU.parent), '-vnc', self.vnc] if self.kvm3 and self.vnc else []
             return [*pin, K706_QEMU, '-machine', machine, *common, *firmware,
