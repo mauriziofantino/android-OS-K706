@@ -24,6 +24,8 @@ from Emulation.console_tap import Await  # noqa: E402
 
 LOCAL = ROOT / 'Local'
 LOGS = LOCAL / 'cm3588'
+# The radio's own identity (Git-ignored; see kvm_gicv3.load_identity). Used when present unless --identity none.
+IDENTITY = LOCAL / 'identity' / 'k706-identity.json'
 BIN = LOCAL / 'k706-qemu' / kvm.STAGE
 QEMU = BIN / 'qemu-k706-system-aarch64'
 IMG = BIN / 'qemu-img'
@@ -106,6 +108,9 @@ BACKTAP = (r'L=$(getprop persist.sys.qf.launcher); dmesg -n 1; echo; echo K3_BAC
            r'echo; echo K3_BACKED $n $(' + RESUMED + r' | grep -o "u0 [^ ]*" | cut -d" " -f2); '
            r'grep -h "^ *3:" /proc/tty/driver/* | sed "s/^/K3_TTY /"; dmesg -n 8')
 INPUT_MARKERS = ('K3_TOUCH_READY', 'K3_BACK_READY')
+# ro.serialno and ro.qf.cpu.id as sha256 prefixes of the getprop output, never the values themselves.
+IDENTITY_PROBE = (r'echo; echo K3_IDENTITY $(getprop ro.serialno | sha256sum | cut -c1-16) '
+                  r'$(getprop ro.qf.cpu.id | sha256sum | cut -c1-16)')
 # Guest uptime at which the QF launcher is the resumed activity (polled each second, up to 240 s after boot_completed).
 LAUNCHED = (r'L=$(getprop persist.sys.qf.launcher); n=0; until ' + RESUMED + r' | grep -q " $L/" || [ $n -ge 240 ]; '
             r'do sleep 1; n=$((n+1)); done; dmesg -n 1; echo; echo K3_LAUNCHED $n $(cut -d" " -f1 /proc/uptime); dmesg -n 8')
@@ -169,6 +174,7 @@ def commands(phase, reboots=0, final_reboot=False):
             probes.append(BOOTED + '; ' + LAUNCHED + '; ' + quiet(FRAMEWORK))
             if not boot:
                 probes.append(quiet(HOMES))
+                probes.append(quiet(IDENTITY_PROBE))
             probes.append('sleep 10; ' + quiet(FRAMEWORK))
             if reboots:
                 probes.append(DMA_READ if boot else DMA_WRITE)
@@ -214,6 +220,8 @@ def make_command(args, overlay):
             cmd.extend(['--screendump-at', str(instant)])
     if screen:
         cmd.extend(['--vnc', f'127.0.0.1:{args.vnc_display}'])     # loopback only: Scripts/cm3588_viewer.py
+    if identity_file(args):
+        cmd.extend(['--kvm-identity', str(identity_file(args))])
     if args.save_state:
         kvm.require(phase == 'p4' and re.fullmatch('kvm3-[a-z0-9-]{1,40}', args.save_state), 'p4 disk names: kvm3-...')
         cmd.extend(['--save-state', args.save_state])
@@ -239,8 +247,19 @@ def screen_info(data):
     w, h = map(int, match.groups())
     rgb = data[match.end():]
     # the 720x1280 panel is mounted turned (QF composes rotated, persist.sys.qf.sf.hwrotation=90)
-    return {'valid': (w, h) in ((720, 1280), (1280, 720)) and len(rgb) == 3 * w * h,
+    info = {'valid': (w, h) in ((720, 1280), (1280, 720)) and len(rgb) == 3 * w * h,
             'width': w, 'height': h, 'sample_colours': len({rgb[i:i+3] for i in range(0, len(rgb), 291)})}
+    if info['valid'] and (w, h) == (1280, 720):
+        # share of near-white pixels where QF_Authorize draws its activation overlay (x 20-280, y 20-400 of the
+        # 1280x720 display): 0.67 with the overlay over the launcher, 0.0 without (p4 1797946022751410871)
+        white = total = 0
+        for y in range(20, 400, 4):
+            row = rgb[3 * (y * w + 20):3 * (y * w + 280)]
+            for x in range(0, len(row), 12):
+                total += 1
+                white += row[x] > 235 and row[x + 1] > 235 and row[x + 2] > 235
+        info['overlay_area_white'] = round(white / total, 3)
+    return info
 
 
 ANSI = re.compile(r'\x1b\[[0-9;?]*[ -/]*[@-~]')     # the shell colours its prompt: ESC [ 0 m before output
@@ -293,8 +312,9 @@ def boot_table(transcript):
     return rows
 
 
-def evaluate(phase, smp, result, console, screens, plan=None):
-    """Conservative evidence, not inference from process rc or the highest string seen."""
+def evaluate(phase, smp, result, console, screens, plan=None, identity=None):
+    """Conservative evidence, not inference from process rc or the highest string seen. `identity`: expected
+    getprop digests (kvm.identity_digests) when the radio identity was applied; they are not kept in the report."""
     plan = dict({'reboots': 0, 'final_reboot': False}, **(plan or {}))
     transcript = clean(console)
     log = transcript + '\n' + '\n'.join(result.get('dmesg', []))
@@ -429,6 +449,13 @@ def evaluate(phase, smp, result, console, screens, plan=None):
                 launcher is not None and len(backed) == 1 and int(backed[0][0]) < 30
                 and backed[0][1].startswith(launcher + '/'))
         checks['DPU image candidate'] = any(shot['valid'] and shot['sample_colours'] > 1 for shot in screens.values())
+        if identity:
+            seen = re.findall(r'^K3_IDENTITY ([0-9a-f]{16}) ([0-9a-f]{16})\s*$', transcript, re.M)
+            checks['radio identity: ro.serialno'] = bool(seen) and all(s == identity['ro.serialno'] for s, _ in seen)
+            checks['radio identity: ro.qf.cpu.id'] = bool(seen) and all(c == identity['ro.qf.cpu.id'] for _, c in seen)
+            final = screens.get('screen.ppm') or {}
+            checks['QF activation overlay absent'] = final.get('overlay_area_white') is not None and \
+                final['overlay_area_white'] < 0.2
     status = 'FAIL' if errors else 'PASS' if all(checks.values()) else 'INCOMPLETE'
     return {'phase': phase, 'status': status, 'checks': checks, 'errors': errors[:10], 'irqs': irqs,
             'arch_timer_mhz': timer[1] if timer else None, 'screens': screens, 'boots': boots, 'plan': plan,
@@ -638,7 +665,10 @@ def run_phase(args, folder):
                     screens[leaf] = screen_info(data)
     if child.returncode and not result.get('error'):
         result['error'] = f'launcher exit code {child.returncode}'
-    report = evaluate(args.phase, args.smp, result, console, screens, plan)
+    identity = kvm.load_identity(identity_file(args)) if identity_file(args) else None
+    report = evaluate(args.phase, args.smp, result, console, screens, plan,
+                      kvm.identity_digests(identity) if identity else None)
+    report['identity'] = result.get('kvm_identity')        # fingerprint and what was set, never the values
     if guest_input:
         report['guest_input'] = guest_input.actions
     report.update(wall_s=wall, receipt=str(path), console=result.get('console_mirror'),
@@ -655,6 +685,7 @@ def parameters(args):
     return {'host_cpus': args.host_cpus, 'smp': args.smp, 'memory_mib': args.mem, 'dpu_hz': args.hz,
             'state': args.state, 'watchdog': args.watchdog, 'permission': args.permission,
             'bootanimation': args.bootanimation,
+            'identity': kvm.load_identity(identity_file(args))['file_sha256'][:16] if identity_file(args) else None,
             'kernel_host': platform.release(), 'qemu': kvm.file_hash(QEMU), 'qemu_img': kvm.file_hash(IMG),
             'commit': subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()}
 
@@ -709,9 +740,17 @@ def cli(argv=None):
                         help='a guest restart resets the machine (default) or stops the run')
     parser.add_argument('--reboots', type=int, default=0, choices=range(0, 6),
                         help='p4: restart the guest this many times after boot_completed and check every boot')
+    parser.add_argument('--identity', choices=('auto', 'none'), default='auto',
+                        help='auto: apply the radio identity of Local/identity/k706-identity.json when present '
+                             '(androidboot.serialno, DT serial-number); none: the anonymous VM')
     parser.add_argument('--tap', type=tap_position, default=TAP,
                         help='p4: X,Y on the 1280x720 display tapped on the launcher (default: Music tile)')
     return parser.parse_args(argv)
+
+
+def identity_file(args):
+    """The local identity file when it is to be used (--identity auto and present), else None."""
+    return IDENTITY if getattr(args, 'identity', 'none') == 'auto' and IDENTITY.is_file() else None
 
 
 def tap_position(text):

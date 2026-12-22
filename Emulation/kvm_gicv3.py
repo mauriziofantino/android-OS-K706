@@ -55,6 +55,46 @@ def ddr_bootargs(mem_mib):
     ranges = ((512, '[0,512)'), (1024, '[512,1024)'), (2048, '[1024,2048)'))
     window = next((text for limit, text in ranges if mem_mib < limit), '[2048,)')
     return (f'androidboot.ddrsize={mem_mib}M', f'androidboot.ddrsize.range={window}')
+
+
+# The radio's own identity, read only from a local file that Git ignores (Local/identity/k706-identity.json, built
+# from the runtime device tree the radio's U-Boot produced). The original firmware takes Build.SERIAL from
+# androidboot.serialno and ro.qf.cpu.id from /proc/cpuinfo 'Serial', which the original kernel copies from the DT
+# root serial-number (/system/bin/bootanimation sets the property). stock.derive_k706_dtb removes both otherwise.
+IDENTITY_SCHEMA = 'k706-identity/1'
+
+
+def load_identity(path):
+    """{'serialno', 'serial_number', 'file_sha256'} of a local identity file; the values never go to a receipt."""
+    raw = Path(path).read_bytes()
+    data = json.loads(raw)
+    require(isinstance(data, dict) and data.get('schema') == IDENTITY_SCHEMA, 'identity file: unknown schema')
+    values = data.get('values') or {}
+    serialno = values.get('androidboot.serialno')
+    serial_number = values.get('dt_root_serial_number')
+    require(isinstance(serialno, str) and re.fullmatch(r'[0-9A-Za-z]{6,32}', serialno) is not None,
+            'identity file: androidboot.serialno must be 6-32 letters or digits')
+    require(isinstance(serial_number, str) and re.fullmatch(r'[0-9a-fA-F]{32,128}', serial_number) is not None,
+            'identity file: dt_root_serial_number must be 32-128 hexadecimal digits')
+    return {'serialno': serialno, 'serial_number': serial_number, 'file_sha256': hashlib.sha256(raw).hexdigest()}
+
+
+def identity_bootargs(identity):
+    return (f'androidboot.serialno={identity["serialno"]}',)
+
+
+def identity_record(identity):
+    """What a run result keeps about the identity: its file fingerprint and what it set, never the values."""
+    return {'file_sha256_16': identity['file_sha256'][:16], 'values': 'not recorded',
+            'applied': ['kernel command line androidboot.serialno (Build.SERIAL, ro.serialno)',
+                        'DT /serial-number (/proc/cpuinfo Serial, ro.qf.cpu.id via the original bootanimation)']}
+
+
+def identity_digests(identity):
+    """sha256 prefixes of 'getprop' output (value plus newline) that the guest probe prints instead of the values."""
+    def digest(value):
+        return hashlib.sha256((value + '\n').encode()).hexdigest()[:16]
+    return {'ro.serialno': digest(identity['serialno']), 'ro.qf.cpu.id': digest(identity['serial_number'])}
 # The original kernel restarts only through the ADI controller (sprd_adi_restart_handler programs the
 # SC2730 PMIC watchdog; psci_sys_reset is not built). Its node is kept, the PMIC below it stays disabled.
 ADI = '/soc/aon/spi@32100000'

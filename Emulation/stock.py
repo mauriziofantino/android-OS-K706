@@ -204,8 +204,12 @@ class StockRun:
                  display='dpu', graphics='mali', screendumps=(), from_state=None, save_state=None, adapt=(),
                  adapt_settings=None, demo_snapshot=None, demo_snapshot_at=None, run_overlay=None,
                  accel='tcg', el3=True, stop_marker=None, dpu_refresh_hz=0, host_cpus=None, vnc=None,
-                 kvm_bootanimation=True, kvm_guest_reset='reboot'):
+                 kvm_bootanimation=True, kvm_guest_reset='reboot', kvm_identity=None):
         self.kvm3 = profile == kvm3.PROFILE
+        # The radio's identity (serial number, DT serial-number) only from an explicit local file, KVM only.
+        if kvm_identity is not None and not self.kvm3:
+            raise ValueError('--kvm-identity applies only to A10_EMU_KVM_GICV3')
+        self.identity = kvm3.load_identity(kvm_identity) if kvm_identity is not None else None
         self.kvm_bootanimation = bool(kvm_bootanimation)
         if not self.kvm3 and not self.kvm_bootanimation:
             raise ValueError('--kvm-bootanimation off applies only to A10_EMU_KVM_GICV3')
@@ -337,7 +341,8 @@ class StockRun:
             binary, stamp = guest_build.portable_program(kvm3.ENTROPY_PROGRAM)
             self.ramdisk, self.entropy_record = kvm3.ramdisk_with_entropy(self.ramdisk, binary, stamp)
             # The bootloader's RAM size arguments select the ART heap (init_expand.rc); KVM profile only.
-            self.extra_bootargs = (kvm3.ENTROPY_BOOTARG, *kvm3.ddr_bootargs(self.mem))
+            self.extra_bootargs = (kvm3.ENTROPY_BOOTARG, *kvm3.ddr_bootargs(self.mem),
+                                   *(kvm3.identity_bootargs(self.identity) if self.identity else ()))
         # W-46 touch-bridge: the testbench input UART of the machine and its device-tree node come with it
         self.touch_bridge = 'touch-bridge' in self.adaptations
         self.symbols = Kallsyms.from_image(self.image)
@@ -588,7 +593,11 @@ class StockRun:
                 dtb, result['dtb_edits'] = derive_k706_dtb(original, size,
                                                            self.smp, len(self.ramdisk), self.display,
                                                            extra_args=self.extra_bootargs,
-                                                           touch_bridge=self.touch_bridge, kvm=self.kvm3)
+                                                           touch_bridge=self.touch_bridge, kvm=self.kvm3,
+                                                           serial_number=self.identity['serial_number']
+                                                           if self.identity else None)
+                if self.identity:
+                    result['kvm_identity'] = kvm3.identity_record(self.identity)
                 if self.kvm3:
                     result['dtb_contract'] = kvm3.validate_tree(dtb, original, self.smp, self.mem)
                 result['display'] = self.display
@@ -891,13 +900,18 @@ def kvm_guest_resets(mmio_log):
 
 
 def derive_k706_dtb(original, ram_bytes, smp, initrd_size, display='dpu', extra_args=(), touch_bridge=False,
-                    *, kvm=False):
+                    *, kvm=False, serial_number=None):
     """Original runtime DT adapted to the k706 machine; returns (blob, edits). Private: stays under Local/."""
     tree = fdt.Tree.parse(original)
     edits = []
     root = tree.root
     if root.delete('serial-number'):
         edits.append('/: serial-number removed (device identifier)')
+    if serial_number is not None:
+        if not kvm:
+            raise ValueError('a DT serial-number is set only for A10_EMU_KVM_GICV3 (--kvm-identity)')
+        root.set('serial-number', serial_number)
+        edits.append('/: serial-number set from the local identity file (KVM; value not recorded)')
     chosen = tree.find('/chosen')
     original_args = chosen.text('bootargs') or ''
     for prop in [k for k, _ in chosen.props]:
@@ -1200,6 +1214,9 @@ def main():
     parser.add_argument('--kvm-guest-reset', choices=('reboot', 'stop'), default='reboot',
                         help='KVM only: reboot (default) resets the machine on a guest restart, as the radio does; '
                              'stop ends the run there (required with --save-state: a clean disk)')
+    parser.add_argument('--kvm-identity', metavar='FILE',
+                        help='KVM only: the radio identity file (Local/identity/k706-identity.json): '
+                             'androidboot.serialno and the DT serial-number; the values never enter a receipt')
     parser.add_argument('--kvm-bootanimation', choices=('on', 'off'), default='on',
                         help='KVM only: on (default) runs the original bootanimation by commenting the W-47 B rc '
                              'line in the fresh run overlay; off keeps debug.sf.nobootanimation=1')
@@ -1334,7 +1351,8 @@ def main():
                    stop_marker=options.stop_marker, dpu_refresh_hz=options.dpu_refresh_hz,
                    host_cpus=options.host_cpus, vnc=options.vnc,
                    kvm_bootanimation=options.kvm_bootanimation == 'on' or not on_kvm,
-                   kvm_guest_reset=options.kvm_guest_reset if on_kvm else 'reboot')
+                   kvm_guest_reset=options.kvm_guest_reset if on_kvm else 'reboot',
+                   kvm_identity=options.kvm_identity)
     with KeepAwake(options.keep_awake) as awake:
         run.keep_awake = awake.active
         result = run.run()

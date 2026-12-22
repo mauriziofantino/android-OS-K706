@@ -16,6 +16,9 @@ Branch only, not merged into `main`. Details and numbers in `Documentation/CM358
   no more system_server crash loop at boot phase 600.
 - KVM bootargs pass `androidboot.ddrsize(.range)` for the VM's RAM: the original `init_expand.rc` sizes the ART
   heap (512m/192m) instead of ART's 16 MiB default; the STOCK/TCG whitelist is unchanged (open decision).
+- Radio identity for the KVM profile from a Git-ignored local file (`stock.py --kvm-identity`, `cm3588.py
+  --identity auto|none`): `androidboot.serialno` and the DT `serial-number` from the captured runtime device tree;
+  the original firmware derives `ro.serialno` and `ro.qf.cpu.id` itself; values never enter Git or reports.
 - Console tap: opt-in `Await` items (`stock.py --console-await`) and sequential mode (`--console-done`), used by
   the KVM probes only; `Scripts/cm3588.py` p4 `--reboots N`,
   `--save-state`, `--tap X,Y`, per-boot table with launcher time, VNC tap/back interaction test, input-path and

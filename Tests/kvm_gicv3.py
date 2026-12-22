@@ -10,6 +10,7 @@ import contextlib
 import gzip
 import hashlib
 import io
+import json
 from pathlib import Path
 import re
 import sys
@@ -65,6 +66,12 @@ def fixture():
 
 
 class KvmContracts(unittest.TestCase):
+    def setUp(self):
+        # hermetic: a real Local/identity/k706-identity.json on this machine never reaches these tests
+        patcher = mock.patch.object(ctl, 'IDENTITY', ROOT / 'Tests' / 'no-such-identity.json')
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_tree_aff0_hvc_unchanged_gic(self):
         tree = fixture()
         original = tree.serialize()
@@ -604,6 +611,67 @@ class KvmContracts(unittest.TestCase):
                 self.assertFalse(report['checks'][key], key)
             self.assertEqual([], report['boots'])
 
+    def test_radio_identity_file_contract(self):
+        fake_serial, fake_dt = 'TESTSERIAL0001', 'ab' * 32               # fixtures only, never a real identity
+        with tempfile.TemporaryDirectory(dir=ROOT / 'Tests') as tmp:
+            good = Path(tmp) / 'k706-identity.json'
+            good.write_text(json.dumps({'schema': kvm.IDENTITY_SCHEMA, 'values': {
+                'androidboot.serialno': fake_serial, 'dt_root_serial_number': fake_dt}}), encoding='utf-8')
+            identity = kvm.load_identity(good)
+            self.assertEqual((fake_serial, fake_dt), (identity['serialno'], identity['serial_number']))
+            self.assertEqual(('androidboot.serialno=' + fake_serial,), kvm.identity_bootargs(identity))
+            record = json.dumps(kvm.identity_record(identity))
+            self.assertNotIn(fake_serial, record)                        # a receipt never holds the values
+            self.assertNotIn(fake_dt, record)
+            self.assertEqual(hashlib.sha256((fake_dt + '\n').encode()).hexdigest()[:16],
+                             kvm.identity_digests(identity)['ro.qf.cpu.id'])
+            for values in ({'androidboot.serialno': 'bad serial', 'dt_root_serial_number': fake_dt},
+                           {'androidboot.serialno': fake_serial, 'dt_root_serial_number': 'xyz'},
+                           {'androidboot.serialno': fake_serial + ' androidboot.x=1', 'dt_root_serial_number': fake_dt}):
+                bad = Path(tmp) / 'bad.json'
+                bad.write_text(json.dumps({'schema': kvm.IDENTITY_SCHEMA, 'values': values}), encoding='utf-8')
+                with self.assertRaises(ValueError):
+                    kvm.load_identity(bad)
+            bad.write_text(json.dumps({'schema': 'other', 'values': {}}), encoding='utf-8')
+            with self.assertRaises(ValueError):
+                kvm.load_identity(bad)
+            # cm3588 passes the file only with --identity auto and only when it exists
+            with mock.patch.object(ctl, 'IDENTITY', good):
+                cmd = ctl.make_command(ctl.cli(['p4']), 'x.qcow2')
+                self.assertEqual(str(good), cmd[cmd.index('--kvm-identity') + 1])
+                self.assertNotIn('--kvm-identity', ctl.make_command(ctl.cli(['p4', '--identity', 'none']), 'x.qcow2'))
+            with mock.patch.object(ctl, 'IDENTITY', Path(tmp) / 'absent.json'):
+                self.assertNotIn('--kvm-identity', ctl.make_command(ctl.cli(['p4']), 'x.qcow2'))
+            with mock.patch.object(stock, 'load_stock', return_value=(b'Image', b'rd')), mock.patch.object(stock, 'Kallsyms'):
+                with self.assertRaises(ValueError):
+                    stock.StockRun('k706', accel='tcg', kvm_identity=good)   # identity only for the KVM profile
+
+    def test_radio_identity_and_overlay_evidence(self):
+        banner = '[    0.000000] c0 Booting Linux on physical CPU 0x0\n'
+        expected = {'ro.serialno': '1' * 16, 'ro.qf.cpu.id': '2' * 16}
+        overlay = {'screen.ppm': {'valid': True, 'width': 1280, 'height': 720, 'sample_colours': 900,
+                                  'overlay_area_white': 0.012}}
+
+        def checks(transcript, screens=overlay, identity=expected):
+            return ctl.evaluate('p4', 2, {}, banner + transcript, screens, None, identity)['checks']
+
+        good = checks(f'K3_IDENTITY {"1" * 16} {"2" * 16}\n')
+        self.assertTrue(all(good[key] for key in ('radio identity: ro.serialno', 'radio identity: ro.qf.cpu.id',
+                                                  'QF activation overlay absent')))
+        self.assertFalse(checks(f'K3_IDENTITY {"1" * 16} {"3" * 16}\n')['radio identity: ro.qf.cpu.id'])
+        self.assertFalse(checks('')['radio identity: ro.serialno'])
+        shown = {'screen.ppm': dict(overlay['screen.ppm'], overlay_area_white=0.671)}
+        self.assertFalse(checks(f'K3_IDENTITY {"1" * 16} {"2" * 16}\n', shown)['QF activation overlay absent'])
+        self.assertNotIn('QF activation overlay absent', checks('', identity=None))   # anonymous VM: not checked
+        self.assertFalse(any(text.startswith('K3_IDENTITY') for text in ctl.commands('p4', 2)))
+        # the white share of the overlay area, measured on a 1280x720 scan-out
+        frame = bytearray(1280 * 720 * 3)
+        for y in range(0, 420):
+            frame[3 * y * 1280:3 * (y * 1280 + 300)] = b'\xff' * 900
+        white = ctl.screen_info(b'P6 1280 720 255\n' + bytes(frame))
+        dark = ctl.screen_info(b'P6 1280 720 255\n' + bytes(1280 * 720 * 3))
+        self.assertEqual((1.0, 0.0), (white['overlay_area_white'], dark['overlay_area_white']))
+
     def test_timer_ticks_compared_within_one_boot(self):
         def irq(cpu0, cpu1):
             return f'  3:   {cpu0}   {cpu1}   GICv3  27 Level arch_timer\n'
@@ -807,6 +875,14 @@ class ExportTests(unittest.TestCase):
         self.assertTrue(args[args.index('-machine') + 1].endswith(',' + kvm.MACHINE_OPTIONS))
         self.assertEqual((kvm.ENTROPY_BOOTARG, 'androidboot.ddrsize=6144M', 'androidboot.ddrsize.range=[2048,)'),
                          run.extra_bootargs)
+        self.assertIsNone(run.identity)                              # anonymous unless a file is given
+        with tempfile.TemporaryDirectory(dir=ROOT / 'Tests') as tmp:
+            fake = Path(tmp) / 'k706-identity.json'                  # fixture values, never a real identity
+            fake.write_text(json.dumps({'schema': kvm.IDENTITY_SCHEMA, 'values': {
+                'androidboot.serialno': 'TESTSERIAL0001', 'dt_root_serial_number': 'ab' * 32}}), encoding='utf-8')
+            named = stock.StockRun(kvm.PROFILE, firmware=self.fw, smp=4, mem=6144, accel='kvm', mcu='firmware',
+                                   from_state=kvm.STATE, vnc='127.0.0.1:0', kvm_identity=fake)
+            self.assertEqual('androidboot.serialno=TESTSERIAL0001', named.extra_bootargs[-1])
         self.assertEqual('reboot', run.guest_reset)
         self.assertNotIn('-no-reboot', args)                    # the guest's restart resets the machine
         self.assertNotIn('-seed', args)                         # host random bytes stay non-deterministic
@@ -830,6 +906,22 @@ class ExportTests(unittest.TestCase):
             data, stamp = guest.portable_program(name)
             self.assertEqual(data[:5], b'\x7fELF\x02')
             self.assertTrue(Path(stamp['path']).is_relative_to(self.local))
+
+    def test_real_device_tree_identity_only_on_request(self):
+        original = stock.load_runtime_dtb(self.fw)
+        anonymous = fdt.Tree.parse(stock.derive_k706_dtb(original, kvm.memory_bytes(6144), 4, 12345, kvm=True)[0])
+        self.assertFalse(anonymous.root.has('serial-number'))
+        self.assertNotIn('androidboot.serialno', anonymous.find('/chosen').text('bootargs'))
+        blob, edits = stock.derive_k706_dtb(original, kvm.memory_bytes(6144), 4, 12345, kvm=True,
+                                            serial_number='ab' * 32,
+                                            extra_args=('androidboot.serialno=TESTSERIAL0001',))
+        named = fdt.Tree.parse(blob)
+        self.assertEqual('ab' * 32, named.root.text('serial-number'))
+        self.assertIn('androidboot.serialno=TESTSERIAL0001', named.find('/chosen').text('bootargs').split())
+        self.assertFalse(any('ab' * 32 in edit or 'TESTSERIAL0001' in edit for edit in edits))
+        kvm.validate_tree(blob, original, 4, 6144)
+        with self.assertRaises(ValueError):
+            stock.derive_k706_dtb(original, 4096 << 20, 4, 12345, serial_number='ab' * 32)    # not outside KVM
 
     def test_real_device_tree_with_touch(self):
         original = stock.load_runtime_dtb(self.fw)

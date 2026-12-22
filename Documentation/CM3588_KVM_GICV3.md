@@ -131,11 +131,8 @@ restart with the same SHA-256.
    (`Failed to create context, error = EGL_NOT_INITIALIZED`): the 32-bit EGL path of the graphics profile.
 4. **Media codecs.** The SPRD OMX encoders/decoders abort at initialisation (no VSP model): 15 native crashes
    of `media.codec` in a three-boot run.
-5. **Activation overlay.** `QF_Authorize` (`com.qf.upgrade.impls.AuthorizeService`) shows "UUID:unknown / device not
-   activated" over the launcher. The UUID it shows is `Build.SERIAL`, empty because `androidboot.serialno` is not
-   passed (identity); activation compares that serial and `ro.qf.cpu.id` with the AES-encrypted activation file
-   `/great/protect_dir/authorize` of the radio's `great` partition. Removing the overlay would mean giving the VM
-   the radio's identity: a decision for the user. Touch still reaches the launcher.
+5. **Activation overlay without the radio identity.** `QF_Authorize` shows "UUID:unknown / device not activated"
+   when the VM is anonymous (`--identity none`, or no identity file): see "Radio identity" below.
 6. **No USB device controller.** adbd re-arms FunctionFS about once a second (`read descriptors`) and init fails to
    bind the gadget (`UDC: No such device`).
 7. **Console volume.** About 31 KB/s average over a three-boot run, mostly permissive-SELinux audit records; each
@@ -144,6 +141,32 @@ restart with the same SHA-256.
 9. **Linux public tests.** `Tests/run.py --public` on the CM3588 keeps two pre-existing Windows-only failures
    (`ctypes.windll`, abbreviated layer name); 59/59 on Windows.
 10. Unchanged from before: full Pi 4 regression of 69d77f3 and the follow-up of the Windows TCG run 10.
+
+## Radio identity (local file, KVM only)
+
+The firmware takes two identifiers from the bootloader, which the testbench replaces:
+
+- `Build.SERIAL` / `ro.serialno` from `androidboot.serialno` on the kernel command line;
+- `ro.qf.cpu.id`, which the original `/system/bin/bootanimation` sets from the `Serial` line of `/proc/cpuinfo`
+  (first space-separated token of at least 32 characters); the original kernel (`init_machine_late`) prints the
+  device-tree root `serial-number` there, or `%08x%08x` of zero without it.
+
+`QF_Authorize` (`com.qf.upgrade.impls.AuthorizeService`) shows `UUID:` + `Build.SERIAL`; `Tools.canMeEnable()`
+enables its activation check only for some serial ranges (`int(SERIAL[4:9]) >= 60506` or `SERIAL[2] == '5'`),
+and the activation file `/great/protect_dir/authorize` compares the serial and `ro.qf.cpu.id`. With the serial
+missing the check is enabled and the overlay appears; the radio's own serial is outside both ranges, and its
+`great` partition holds no activation file.
+
+Both values are in the runtime device tree that the radio's U-Boot produced (captured earlier: `ROCO_Test`,
+`ROCO_K706_Backup_V3/Kernel`, `Firmware.zip boot/runtime.dtb`, five identical copies; the serial is also the
+phasecheck SN1 of `miscdata` and appears in the recovery logs of `cache`). They are kept in
+`Local/identity/k706-identity.json` (Git-ignored, mode 600 on the CM3588), never in Git. `Scripts/cm3588.py`
+passes the file with `--identity auto` (default) when it exists: `stock.py --kvm-identity FILE` adds
+`androidboot.serialno` and sets the DT root `serial-number` (KVM profile only). Receipts and reports keep the
+file fingerprint and what was set, not the values; p4 checks `ro.serialno` and `ro.qf.cpu.id` through sha256
+prefixes printed by the guest, and that the overlay area of the final scan-out is not white. The kernel prints its
+command line on the console, so the serial is in the local console logs and receipts of the CM3588 (not in Git).
+The firmware's authorization logic is not modified: it runs unchanged on the radio's own identity.
 
 ## Reproduce on the CM3588
 
