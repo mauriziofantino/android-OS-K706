@@ -8,12 +8,22 @@ UART: nothing in the guest images is changed. The UART receive path of the model
 Commands are opt-in (stock.py --console-cmd); without them the tap is a passive recorder like file:console.log.
 With `mirror`, every received chunk is also appended to that file as it arrives, so a long run can be followed
 while it is going (the recorded bytes are the same).
+
+An `Await` item in the command list (stock.py --console-await, used across guest restarts) types nothing: the tap
+stops typing until its text has appeared after the previous command was typed, and the next command then waits for
+the trigger after it. The tap types one command ahead of the shell (every prompt, including the one a typed empty
+line produces, is a trigger), so without a pause a command typed before a restart is lost with the old kernel's
+terminal buffer, or runs in the old system while it shuts down.
 """
 from __future__ import annotations
 
 import socket
 import threading
 import time
+
+
+class Await(str):
+    """Pause in the command list until this text appears on the console (never typed)."""
 
 
 class ConsoleTap(threading.Thread):
@@ -24,10 +34,11 @@ class ConsoleTap(threading.Thread):
         self.server.listen(1)
         self.server.settimeout(120)
         self.endpoint = 'tcp:127.0.0.1:%d' % self.server.getsockname()[1]
-        self.commands = [c if c.endswith('\n') else c + '\n' for c in commands]
+        self.commands = [c if isinstance(c, Await) or c.endswith('\n') else c + '\n' for c in commands]
         self.trigger = trigger.encode()
         self.data = bytearray()
         self.sent = []                      # [(seconds since connection, command)]
+        self.awaited = []                   # [(seconds since connection, text)] for Await items
         self.input_offset = None            # len(data) when the first byte was typed (end of passive part)
         self.stopping = threading.Event()
         self.connected = False
@@ -57,7 +68,14 @@ class ConsoleTap(threading.Thread):
                         mirror.flush()
                 except socket.timeout:
                     pass
-                if pending:
+                while pending and isinstance(pending[0], Await):
+                    awaited = pending[0].encode()
+                    found = self.data.find(awaited, search_from)
+                    if found < 0:
+                        break
+                    self.awaited.append((round(time.monotonic() - started, 1), str(pending.pop(0))))
+                    search_from = found + len(awaited)
+                if pending and not isinstance(pending[0], Await):
                     found = self.data.find(self.trigger, search_from)
                     if found >= 0:
                         command = pending.pop(0)
@@ -82,6 +100,9 @@ class ConsoleTap(threading.Thread):
     def stop(self):
         self.stopping.set()
         self.join(timeout=10)
-        return {'connected': self.connected, 'bytes': len(self.data), 'commands_sent': self.sent,
-                'commands_pending': len(self.commands) - len(self.sent), 'trigger': self.trigger.decode(),
-                'input_offset': self.input_offset, 'error': self.error}
+        summary = {'connected': self.connected, 'bytes': len(self.data), 'commands_sent': self.sent,
+                   'commands_pending': len(self.commands) - len(self.sent) - len(self.awaited),
+                   'trigger': self.trigger.decode(), 'input_offset': self.input_offset, 'error': self.error}
+        if any(isinstance(c, Await) for c in self.commands):
+            summary['awaited'] = self.awaited
+        return summary

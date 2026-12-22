@@ -22,6 +22,7 @@ from Emulation import emmc, kvm_gicv3 as kvm, kvm_timing, stock  # noqa: E402
 from Emulation.guest import build as guest  # noqa: E402
 from Kernel import fdt  # noqa: E402
 from Scripts import cm3588 as ctl  # noqa: E402
+from Emulation.console_tap import Await as stock_await  # noqa: E402
 
 
 def fixture():
@@ -434,14 +435,33 @@ class KvmContracts(unittest.TestCase):
         self.assertEqual(('stop', 'kvm3-clean'), (saving[saving.index('--kvm-guest-reset') + 1],
                                                   saving[saving.index('--save-state') + 1]))
         self.assertNotIn('--stop-marker', saving)                   # the guest's own restart ends the run
-        self.assertTrue(typed[-1].endswith('; reboot'))
+        self.assertTrue(typed[-1].endswith('; reboot; sleep 3600'))
         repeated = ctl.make_command(ctl.cli(['p4', '--reboots', '2']), 'x.qcow2')
         typed = [repeated[i + 1] for i, arg in enumerate(repeated) if arg == '--console-cmd']
-        self.assertEqual(2, sum(text.endswith('; reboot') for text in typed))
+        self.assertEqual(2, sum(text.endswith('; reboot; sleep 3600') for text in typed))
         self.assertEqual(3, sum(text.startswith(ctl.BOOTED) for text in typed))
         self.assertEqual(3, typed.count(ctl.SYSTEM_SERVER))
         self.assertEqual((1, 2), (typed.count(ctl.DMA_WRITE), typed.count(ctl.DMA_READ)))
         self.assertLess(typed.index(ctl.DMA_WRITE), typed.index(ctl.DMA_READ))
+        self.assertEqual(1, typed.count(ctl.quiet(ctl.HOMES)))
+        # after each intermediate restart nothing is typed until the next kernel's banner
+        order = [(arg, repeated[i + 1]) for i, arg in enumerate(repeated) if arg in ('--console-cmd', '--console-await')]
+        pauses = [i for i, (arg, _) in enumerate(order) if arg == '--console-await']
+        self.assertEqual(2, len(pauses))
+        for i in pauses:
+            self.assertEqual('Booting Linux on physical CPU', order[i][1])
+            self.assertTrue(order[i - 1][1].endswith('; reboot; sleep 3600'))
+            self.assertEqual(ctl.quiet(ctl.IRQ + '; sleep 3; ' + ctl.IRQ), order[i + 1][1])
+        self.assertNotIn('--console-await', saving)                 # the final restart ends the run
+
+    def test_console_await_keeps_its_place(self):
+        parser = argparse.ArgumentParser()
+        parser.add_argument('--console-cmd', action='append', default=[])
+        parser.add_argument('--console-await', dest='console_cmd', action=stock.ConsoleAwait)
+        options = parser.parse_args(['--console-cmd', 'a', '--console-await', 'banner', '--console-cmd', 'b'])
+        self.assertEqual(['a', 'banner', 'b'], options.console_cmd)
+        self.assertEqual([False, True, False], [isinstance(item, stock_await) for item in options.console_cmd])
+        self.assertEqual([], parser.parse_args([]).console_cmd)            # the default list is never changed
 
     def test_boot_table_and_planned_or_unexpected_restarts(self):
         boot = ('[    0.000000] c0 Booting Linux on physical CPU 0x0\n'
@@ -553,6 +573,38 @@ class KvmContracts(unittest.TestCase):
                         'system_server after zygote', 'boot_completed at each boot', 'entropy credited'):
                 self.assertFalse(report['checks'][key], key)
             self.assertEqual([], report['boots'])
+
+    def test_timer_ticks_compared_within_one_boot(self):
+        def irq(cpu0, cpu1):
+            return f'  3:   {cpu0}   {cpu1}   GICv3  27 Level arch_timer\n'
+
+        def timer_ok(transcript):
+            return ctl.evaluate('p2', 2, {}, transcript, {})['checks']['timer INTID 27 on each vCPU']
+
+        banner = '[    0.000000] c0 Booting Linux on physical CPU 0x0\n'
+        # counters start again after a restart: lower counts in a later boot are not a stopped timer
+        self.assertTrue(timer_ok(banner + irq(100, 90) + irq(200, 180) + banner + irq(5, 4) + irq(60, 50)))
+        self.assertFalse(timer_ok(banner + irq(100, 90) + irq(200, 90)))           # vCPU 1 stopped ticking
+        self.assertFalse(timer_ok(banner + irq(100, 90) + banner + irq(5, 4)))     # one sample per boot only
+
+    def test_launcher_in_front_is_neither_chooser_nor_fallback(self):
+        banner = '[    0.000000] c0 Booting Linux on physical CPU 0x0\n'
+
+        def framework(home, front=None):
+            front = front or home
+            return (f'K3_HOME {home}\n  mCurrentFocus=Window{{1 u0 {front}}}\n'
+                    f'    mResumedActivity: ActivityRecord{{2 u0 {front} t5}}\n')
+
+        def in_front(transcript):
+            return ctl.evaluate('p4', 2, {}, banner + transcript, {})['checks']['foreground HOME candidate']
+
+        launcher = 'com.android.launcher.city/.Launcher'
+        chooser = 'android/com.android.internal.app.ResolverActivity'
+        self.assertTrue(in_front(framework(launcher) * 2))
+        self.assertFalse(in_front(framework(chooser) * 2))
+        self.assertFalse(in_front(framework('com.android.settings/.FallbackHome') * 2))
+        self.assertFalse(in_front(framework(chooser) + framework(launcher)))       # not stable yet
+        self.assertFalse(in_front(framework(launcher) * 2 + framework(launcher, front=chooser)))
 
     def test_irq_and_redistributor_evidence(self):
         result = {'profile_variant': kvm.PROFILE, 'kvm_prestart': {'irqchip': 'kvm-arm-gicv3'},

@@ -1020,6 +1020,44 @@ class StockToolTests(unittest.TestCase):
         self.assertEqual(b'[    1.0] kernel line\r\nconsole:/ $ ', bytes(tap.data))
         self.assertEqual((True, 0, None), (summary['connected'], summary['commands_pending'], summary['error']))
 
+    def test_console_tap_await_pauses_until_text(self):
+        import socket
+        from Emulation.console_tap import Await, ConsoleTap
+        tap = ConsoleTap(['reboot', Await('Booting Linux'), 'uptime'], trigger='console:/')
+        tap.start()
+        host, port = tap.endpoint.split(':')[1:]
+        typed = bytearray()
+
+        def receive(until, seconds=5):
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline and until not in typed:
+                try:
+                    typed.extend(guest.recv(4096))
+                except socket.timeout:
+                    pass
+
+        with socket.create_connection((host, int(port)), timeout=10) as guest:
+            guest.settimeout(0.2)
+            guest.sendall(b'console:/ # ')
+            receive(b'reboot\n')
+            guest.sendall(b'\r\nconsole:/ # ')                         # old system: prompt after 'reboot'
+            receive(b'uptime', seconds=1.5)
+            self.assertEqual(b'\nreboot\n', bytes(typed))                 # nothing typed into the old kernel
+            guest.sendall(b'[    0.000000] c0 Booting Linux on physical CPU 0x0\r\n')
+            receive(b'uptime', seconds=1.5)
+            self.assertEqual(b'\nreboot\n', bytes(typed))                 # the banner alone is not a prompt
+            guest.sendall(b'console:/ # ')
+            receive(b'uptime\n')
+        summary = tap.stop()
+        self.assertEqual(b'\nreboot\n\nuptime\n', bytes(typed))
+        self.assertEqual((0, ['Booting Linux'], ['reboot', 'uptime']),
+                         (summary['commands_pending'], [text for _, text in summary['awaited']],
+                          [command for _, command in summary['commands_sent']]))
+        plain = ConsoleTap(['uptime'])
+        plain.start()
+        socket.create_connection(tuple([plain.endpoint.split(':')[1], int(plain.endpoint.split(':')[2])])).close()
+        self.assertNotIn('awaited', plain.stop())                         # unchanged summary without a pause
+
     @unittest.skipUnless(sys.platform == 'win32', 'Windows 8.3 short names')
     def test_dexinfo_tables(self):
         """Scripts/dexinfo.py: LEB128 and Dalvik instruction lengths used to walk original bytecode."""

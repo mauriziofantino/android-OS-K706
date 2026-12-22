@@ -1172,6 +1172,16 @@ def determinism(seconds=20.0, vault=VAULT):
     return verdict
 
 
+class ConsoleAwait(argparse.Action):
+    """--console-await: an Await item at its place among the --console-cmd items (same list, same order)."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        from Emulation.console_tap import Await
+        items = list(getattr(namespace, self.dest) or [])          # never the shared default list
+        items.append(Await(values))
+        setattr(namespace, self.dest, items)
+
+
 def main():
     parser = argparse.ArgumentParser(description='Run the original K706 kernel + ramdisk (STOCK, Strategy A)')
     parser.add_argument('--profile', choices=('vsm', 'no-monitor', 'k706', kvm3.PROFILE), default='vsm')
@@ -1202,6 +1212,9 @@ def main():
     parser.add_argument('--console-cmd', action='append', default=[],
                         help='k706: type this command into the stock console shell (ttyS1) when the trigger '
                              'text appears; repeatable')
+    parser.add_argument('--console-await', dest='console_cmd', action=ConsoleAwait, metavar='TEXT',
+                        help='k706: at this point of the --console-cmd sequence, type nothing more until TEXT '
+                             'appears on ttyS1 (e.g. the next kernel banner after a guest restart); repeatable')
     parser.add_argument('--console-trigger', default='console:/',
                         help='k706: text that must appear on ttyS1 before each --console-cmd is typed')
     parser.add_argument('--display', choices=('dpu', 'dpu-reset', 'none'), default='dpu',

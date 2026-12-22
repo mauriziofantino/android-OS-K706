@@ -20,6 +20,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from Emulation import kvm_gicv3 as kvm, stock  # noqa: E402
+from Emulation.console_tap import Await  # noqa: E402
 
 LOCAL = ROOT / 'Local'
 LOGS = LOCAL / 'cm3588'
@@ -63,6 +64,13 @@ FRAMEWORK = (
 )
 
 BOOTANIM = r'echo K3_BOOTANIM $(getprop init.svc.bootanim) nobootanimation=$(getprop debug.sf.nobootanimation)'
+# Which activities answer HOME, which one the package manager prefers and where a default would come from
+# (preferred-apps files of the original partitions, QF properties); once per run, after boot_completed.
+HOMES = (r'echo K3_HOMES begin; cmd package query-activities --brief -a android.intent.action.MAIN '
+         r'-c android.intent.category.HOME; ls /system/etc/preferred-apps /product/etc/preferred-apps '
+         r'/vendor/etc/preferred-apps 2>&1; dumpsys package preferred-xml 2>&1 | head -40; '
+         r'getprop | grep -iE "launcher|home|theme|qf.sf" | head -30; '
+         r'logcat -d -v brief | grep -iE "ResolverActivity|preferred|launcher" | tail -30; echo K3_HOMES end')
 # Raw eMMC read rate (userdata partition, page cache dropped) and the busiest guest processes.
 EMMC_READ = (r'echo 3 > /proc/sys/vm/drop_caches; a=$(cut -d" " -f1 /proc/uptime); '
              r'dd if=/dev/block/mmcblk0p46 of=/dev/null bs=1048576 count=64 2>/dev/null; '
@@ -81,7 +89,11 @@ SYSTEM_SERVER = (
 )
 BOOTED = (r'until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 1; done; '
           r'dmesg -n 1; echo K3_BOOTDONE $(cut -d" " -f1 /proc/uptime) $(getprop sys.boot.reason); dmesg -n 8')
-REBOOT = r'sleep 5; echo K3_REBOOT $(cut -d" " -f1 /proc/uptime); reboot'
+# reboot only sets sys.powerctl and returns: the shell must not take further probes before init stops it.
+# The console tap types one probe ahead, so after a restart it pauses until the next kernel's banner
+# (NEW_KERNEL): a probe typed into the old kernel's terminal would be lost or run during the shutdown.
+REBOOT = r'sleep 5; echo K3_REBOOT $(cut -d" " -f1 /proc/uptime); reboot; sleep 3600'
+NEW_KERNEL = Await('Booting Linux on physical CPU')
 # DMA path of the eMMC model (dma-coherent under KVM): 64 MiB written, read back from the device after the
 # page cache is dropped, and again after every guest restart; /system and /vendor are covered by dm-verity.
 DMA_FILE = '/data/local/tmp/k3-dma.bin'
@@ -114,13 +126,18 @@ def commands(phase, reboots=0, final_reboot=False):
     if phase == 'p4':
         for boot in range(reboots + 1):
             if boot:
+                probes.append(quiet(IRQ + '; sleep 3; ' + IRQ))     # timer ticks of the new kernel
                 probes.append(SYSTEM_SERVER)
             probes.append(BOOTED + '; ' + quiet(FRAMEWORK))
+            if not boot:
+                probes.append(quiet(HOMES))
             probes.append('sleep 10; ' + quiet(FRAMEWORK))
             if reboots:
                 probes.append(DMA_READ if boot else DMA_WRITE)
             if boot < reboots or final_reboot:
                 probes.append(REBOOT)
+            if boot < reboots:
+                probes.append(NEW_KERNEL)
     if phase != 'p1' and not final_reboot:
         probes.append(quiet(IRQ))                 # timer ticks of every vCPU over the whole probe sequence
         probes.append(FINISHED)
@@ -145,7 +162,7 @@ def make_command(args, overlay):
            '--kvm-guest-reset', args.guest_reset]
     kvm.require(args.guest_reset == 'reboot' or not args.reboots, 'guest restarts need --guest-reset reboot')
     for text in commands(phase, args.reboots, final_reboot):
-        cmd.extend(['--console-cmd', text])
+        cmd.extend(['--console-await' if isinstance(text, Await) else '--console-cmd', str(text)])
     if phase != 'p1' and not final_reboot:
         cmd.extend(['--stop-marker', MARKER])
     if screen:
@@ -177,7 +194,8 @@ def screen_info(data):
         return {'valid': False}
     w, h = map(int, match.groups())
     rgb = data[match.end():]
-    return {'valid': (w, h) == (1280, 720) and len(rgb) == 3 * w * h,
+    # the 720x1280 panel is mounted turned (QF composes rotated, persist.sys.qf.sf.hwrotation=90)
+    return {'valid': (w, h) in ((720, 1280), (1280, 720)) and len(rgb) == 3 * w * h,
             'width': w, 'height': h, 'sample_colours': len({rgb[i:i+3] for i in range(0, len(rgb), 291)})}
 
 
@@ -189,14 +207,19 @@ def clean(console):
     return ANSI.sub('', console.replace('\r', ''))
 
 
+BANNER = r'^[^\n]*?\[\s*0\.0+\]\s+(?:c\d+\s+)?Booting Linux on physical CPU'
+
+
+def boot_parts(transcript):
+    """The console transcript cut at every kernel start (the text before the first banner is dropped)."""
+    return [part for part in re.split('(?=' + BANNER + ')', transcript, flags=re.M) if re.match(BANNER, part)]
+
+
 def boot_table(transcript):
     """One entry per kernel start in the console transcript: entropy credit, CRNG, userdata check, zygote,
     system_server, boot_completed (guest uptime, s) and the restart that ended it."""
     rows = []
-    for part in re.split(r'(?=^[^\n]*?\[\s*0\.0+\]\s+(?:c\d+\s+)?Booting Linux on physical CPU)', transcript,
-                         flags=re.M):
-        if 'Booting Linux on physical CPU' not in part:
-            continue
+    for part in boot_parts(transcript):
 
         def stamp(pattern):
             match = re.search(r'^\[\s*(\d+\.\d+)\][^\n]*' + pattern, part, re.M)
@@ -270,12 +293,15 @@ def evaluate(phase, smp, result, console, screens, plan=None):
             row['crng_init_s'] is not None and row['crng_init_s'] < 30 for row in boots),
     }
     if phase != 'p1':
-        ticks = irqs.get('27', [])
+        # interrupt counters start again at every kernel start: compare the samples of one boot only
+        ticks = [samples for samples in (irq_samples(part, smp).get('27', []) for part in boot_parts(transcript))
+                 if len(samples) > 1]
         checks.update({
             'SPRD console': 'ttyS1' in transcript,
             'eMMC read': 'mmcblk0: mmc0:' in log and 'mmcblk0: p1 ' in log,
             'SDHC INTID 42': any(sum(row) for row in irqs.get('42', [])),
-            'timer INTID 27 on each vCPU': len(ticks) > 1 and all(b > a for a, b in zip(ticks[0], ticks[-1])),
+            'timer INTID 27 on each vCPU': bool(ticks) and all(
+                all(b > a for a, b in zip(samples[0], samples[-1])) for samples in ticks),
             'IPI': smp == 1 or bool(re.search(r'^\s*IPI\d+:\s+(?:0\s+)*[1-9]', transcript, re.M)),
             'logical partitions': all(f'Created logical partition {p} ' in log for p in ['system', 'vendor', 'product']),
             'init': all(t in log for t in ('init first stage started', "Switching root to '/system'", 'init second stage started')),
@@ -318,9 +344,16 @@ def evaluate(phase, smp, result, console, screens, plan=None):
                 and all(digest == written[0][0] for digest in again))
         if final:
             checks['guest stopped itself'] = bool(result.get('guest_stopped'))
-        homes = re.findall(r'^K3_HOME ([\w.]+)/[.\w$]+$', transcript, re.M)
-        checks['foreground HOME candidate'] = len(homes) >= 2 and homes[-1] == homes[-2] and all(
-            re.search(label + r'.*?\b' + re.escape(homes[-1]) + '/', transcript) for label in ('mResumedActivity', 'mCurrentFocus'))
+        # The last two HOME answers must name the same launcher, resumed and focused in the last framework probe.
+        # The chooser (android/...ResolverActivity) and Settings' FallbackHome answer HOME too: neither is a launcher.
+        homes = list(re.finditer(r'^K3_HOME ([\w.]+)/([.\w$]+)$', transcript, re.M))
+        launcher = homes[-1][1] if homes and homes[-1][1] != 'android' and not homes[-1][2].endswith(
+            'FallbackHome') else None
+        after = transcript[homes[-1].end():] if homes else ''
+        checks['foreground HOME candidate'] = (
+            launcher is not None and len(homes) >= 2 and homes[-1].groups() == homes[-2].groups()
+            and all(re.search(r'^[^\n]*' + label + r'[^\n]*\b' + re.escape(launcher) + '/', after, re.M)
+                    for label in ('mResumedActivity', 'mCurrentFocus')))
         checks['DPU image candidate'] = any(shot['valid'] and shot['sample_colours'] > 1 for shot in screens.values())
     status = 'FAIL' if errors else 'PASS' if all(checks.values()) else 'INCOMPLETE'
     return {'phase': phase, 'status': status, 'checks': checks, 'errors': errors[:10], 'irqs': irqs,
