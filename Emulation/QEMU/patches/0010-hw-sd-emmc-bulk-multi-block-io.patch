@@ -1,0 +1,225 @@
+From: K706 NEXT Engineering <k706-engineering@localhost.invalid>
+Subject: [PATCH] hw/sd: whole-block multi-block transfers and one host write per transfer
+SPDX-License-Identifier: GPL-2.0-or-later
+
+READ_ and WRITE_MULTIPLE_BLOCK moved one byte per call, and each call ran
+blk_is_inserted(), a coroutine outside coroutine context: 512 coroutines per
+block in the vCPU thread under the BQL. CMD25 also wrote each 512-byte block
+with its own blk_pwrite. With the new eMMC property bulk-io (off by default; the
+A10_EMU_KVM_GICV3 runs set it) a call moves up to the end of the current block
+and the blocks of one write transfer reach the image with one request when the
+transfer ends, at 1 MiB, before any other command, at reset and before migration.
+
+diff --git a/hw/sd/sd.c b/hw/sd/sd.c
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -204,6 +204,16 @@
+     uint8_t *ra_buf;
+     uint64_t ra_start;
+     uint32_t ra_len;
++    /*
++     * K706 NEXT: property "bulk-io" (off by default): READ_ and WRITE_MULTIPLE_BLOCK
++     * move up to the end of the current block per call instead of one byte, and
++     * the blocks of one write transfer are gathered for one host request (host
++     * side only, written out before every command, reset and migration).
++     */
++    bool bulk_io;
++    uint8_t *wb_buf;
++    uint64_t wb_start;              /* image offset of the first byte */
++    uint32_t wb_len;
+     struct {
+         uint32_t write_counter;
+         uint8_t key[RPMB_KEY_MAC_LEN];
+@@ -901,6 +911,37 @@
+     }
+ }
+ 
++/*
++ * K706 NEXT: READ_MULTIPLE_BLOCK and WRITE_MULTIPLE_BLOCK moved one byte per
++ * call of sd_read_data()/sd_write_data(), and every call first asked
++ * blk_is_inserted(), which outside a coroutine creates, enters and polls one:
++ * 512 coroutines per 512-byte block, in the vCPU thread with the BQL held.
++ * Under KVM on the CM3588 that was about half of the time of the vCPU doing
++ * the I/O and the e2fsck of userdata took 368 s. With "bulk-io" a call moves
++ * up to the end of the current block (the checks at the start of a block, the
++ * block count and the state changes are those of the byte-wise code), and the
++ * blocks of one write transfer are written with one request: when the
++ * transfer ends (its CMD23 count is reached), when SD_WB_MAX bytes are
++ * gathered, and before the card handles any other command (CMD12 of an
++ * open-ended transfer, a status poll, a read), a reset or a migration. The
++ * guest learns that a transfer is complete only after that point: data, card
++ * status and the order of events it sees are unchanged. RPMB frames are never
++ * gathered.
++ */
++#define SD_WB_MAX   (1 * MiB)
++
++static void sd_wb_flush(SDState *sd)
++{
++    if (!sd->wb_len) {
++        return;
++    }
++    trace_sdcard_write_block(sd->wb_start, sd->wb_len);
++    if (!sd->blk || blk_pwrite(sd->blk, sd->wb_start, sd->wb_len, sd->wb_buf, 0) < 0) {
++        fprintf(stderr, "sd_blk_write: write error on host side\n");
++    }
++    sd->wb_len = 0;
++}
++
+ static uint64_t sd_req_get_address(SDState *sd, SDRequest req)
+ {
+     uint64_t addr;
+@@ -941,6 +982,7 @@
+ 
+     sd->state = sd_idle_state;
+     sd->ra_len = 0;
++    sd_wb_flush(sd);
+ 
+     /* card registers */
+     sd->rca = sd_is_emmc(sd) ? 0x0001 : 0x0000;
+@@ -1069,6 +1111,13 @@
+     },
+ };
+ 
++static int sd_vmstate_pre_save(void *opaque)
++{
++    /* gathered blocks reach the image before the device state is saved */
++    sd_wb_flush(opaque);
++    return 0;
++}
++
+ static int sd_vmstate_pre_load(void *opaque)
+ {
+     SDState *sd = opaque;
+@@ -1098,6 +1147,7 @@
+     .name = "sd-card",
+     .version_id = 2,
+     .minimum_version_id = 2,
++    .pre_save = sd_vmstate_pre_save,
+     .pre_load = sd_vmstate_pre_load,
+     .post_load = sd_vmstate_post_load,
+     .fields = (const VMStateField[]) {
+@@ -1153,6 +1203,28 @@
+     }
+ }
+ 
++/* One block of WRITE_MULTIPLE_BLOCK: gathered with "bulk-io", else written at once. */
++static void sd_blk_write_gather(SDState *sd, uint64_t addr, uint32_t len)
++{
++    if (!sd->bulk_io || !sd->blk || len > SD_WB_MAX) {
++        sd_blk_write(sd, addr, len);
++        return;
++    }
++    addr += sd_part_offset(sd);
++    if (sd->wb_len && (sd->wb_start + sd->wb_len != addr ||
++                       sd->wb_len + len > SD_WB_MAX)) {
++        sd_wb_flush(sd);
++    }
++    if (!sd->wb_buf) {
++        sd->wb_buf = blk_blockalign(sd->blk, SD_WB_MAX);
++    }
++    if (!sd->wb_len) {
++        sd->wb_start = addr;
++    }
++    memcpy(sd->wb_buf + sd->wb_len, sd->data, len);
++    sd->wb_len += len;
++}
++
+ /*
+  * K706 NEXT: READ_MULTIPLE_BLOCK fetched every 512-byte block with its own
+  * blk_pread from the vCPU thread. On a Windows host with a qcow2 backing
+@@ -2604,6 +2676,8 @@
+ 
+     /* a command ends the transfer that the read-ahead window belongs to */
+     sd->ra_len = 0;
++    /* and the blocks gathered from a write transfer are programmed first */
++    sd_wb_flush(sd);
+ 
+     if (!sd->blk || !blk_is_inserted(sd->blk)) {
+         return 0;
+@@ -2814,10 +2888,10 @@
+ 
+     case 25:  /* CMD25:  WRITE_MULTIPLE_BLOCK */
+         /*
+-         * Only read one byte at a time. We will be called again with the
+-         * remaining.
++         * Only read one byte at a time (with "bulk-io": up to the end of the
++         * block). We will be called again with the remaining.
+          */
+-        length = 1;
++        length = sd->bulk_io ? MIN(length, blk_len - sd->data_offset) : 1;
+ 
+         if (sd->data_offset == 0) {
+             /* Start of the block - let's check the address is valid */
+@@ -2832,7 +2906,8 @@
+                 }
+             }
+         }
+-        sd->data[sd->data_offset++] = value[0];
++        memcpy(sd->data + sd->data_offset, value, length);
++        sd->data_offset += length;
+         if (sd->data_offset >= blk_len) {
+             /* TODO: Check CRC before committing */
+             sd->state = sd_programming_state;
+@@ -2841,7 +2916,7 @@
+             if (partition_access == EXT_CSD_PART_CONFIG_ACC_RPMB) {
+                 emmc_rpmb_blk_write(sd, sd->data_start, sd->data_offset);
+             } else {
+-                sd_blk_write(sd, sd->data_start, sd->data_offset);
++                sd_blk_write_gather(sd, sd->data_start, sd->data_offset);
+             }
+             sd->blk_written++;
+             sd->data_start += blk_len;
+@@ -2852,6 +2927,7 @@
+             if (sd->multi_blk_cnt != 0) {
+                 if (--sd->multi_blk_cnt == 0) {
+                     /* Stop! */
++                    sd_wb_flush(sd);
+                     sd->state = sd_transfer_state;
+                     break;
+                 }
+@@ -2972,15 +3048,15 @@
+ 
+     case 18:  /* CMD18:  READ_MULTIPLE_BLOCK */
+         /*
+-         * We will only read one byte at a time. We will be called again with
+-         * the remaining buffer.
++         * We will only read one byte at a time (with "bulk-io": up to the end
++         * of the block). We will be called again with the remaining buffer.
+          */
+-        length = 1;
++        length = sd->bulk_io ? MIN(length, blk_len - sd->data_offset) : 1;
+ 
+         if (sd->data_offset == 0) {
+             if (!address_in_range(sd, "READ_MULTIPLE_BLOCK",
+                                   sd->data_start, blk_len)) {
+-                *value = dummy_byte;
++                memset(value, dummy_byte, length);
+                 return length;
+             }
+             partition_access = sd->ext_csd[EXT_CSD_PART_CONFIG]
+@@ -2991,7 +3067,8 @@
+                 sd_blk_read_ahead(sd, sd->data_start, blk_len);
+             }
+         }
+-        *value = sd->data[sd->data_offset++];
++        memcpy(value, sd->data + sd->data_offset, length);
++        sd->data_offset += length;
+ 
+         if (sd->data_offset >= blk_len) {
+             sd->data_start += blk_len;
+@@ -3194,6 +3271,7 @@
+ 
+     timer_free(sd->ocr_power_timer);
+     qemu_vfree(sd->ra_buf);
++    qemu_vfree(sd->wb_buf);
+ }
+ 
+ static void sd_blk_size_error(SDState *sd, int64_t blk_size,
+@@ -3338,6 +3416,7 @@
+     DEFINE_PROP_UINT8("boot-config", SDState, boot_config, 0x0),
+     DEFINE_PROP_UINT64("rpmb-partition-size", SDState, rpmb_part_size, 0),
+     DEFINE_PROP_STRING("auth-key", SDState, preset_auth_key),
++    DEFINE_PROP_BOOL("bulk-io", SDState, bulk_io, false),
+ };
+ 
+ static void sdmmc_common_class_init(ObjectClass *klass, const void *data)

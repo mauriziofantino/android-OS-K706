@@ -49,9 +49,9 @@ ENTROPY_BOOTARG = 'rdinit=/k706-entropy'    # it executes /k706-sockbuf, which e
 # SC2730 PMIC watchdog; psci_sys_reset is not built). Its node is kept, the PMIC below it stays disabled.
 ADI = '/soc/aon/spi@32100000'
 MACHINE_OPTIONS = 'pmic-reset=on,entropy-bridge=on'
-# Patch 0010: the blocks of one eMMC multi-block write reach the image with one host request instead of one
-# synchronous request per 512-byte block under the BQL (init stalled for tens of seconds under KVM).
-DEVICE_GLOBALS = ('-global', 'emmc.write-coalesce=on')
+# Patch 0010: eMMC multi-block transfers move whole blocks (not one byte per call, each with a coroutine for
+# blk_is_inserted) and one write transfer reaches the image with one host request (e2fsck of userdata: 368 s).
+DEVICE_GLOBALS = ('-global', 'emmc.bulk-io=on')
 
 
 def require(ok, why):

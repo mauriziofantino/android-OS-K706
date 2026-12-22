@@ -177,23 +177,32 @@ class KvmContracts(unittest.TestCase):
         patch = (ROOT / 'Emulation/QEMU/patches/0009-hw-misc-sprd-adi-build.patch').read_text()
         self.assertIn("+system_ss.add(when: 'CONFIG_K706', if_true: files('sprd_glb.c', 'sprd_adi.c'))", patch)
 
-    def test_emmc_write_gathering_is_kvm_only_and_flushed_before_anything_else(self):
-        patch = (ROOT / 'Emulation/QEMU/patches/0010-hw-sd-emmc-gather-multi-block-writes.patch').read_text()
+    def test_emmc_bulk_io_is_kvm_only_and_keeps_the_byte_wise_semantics(self):
+        patch = (ROOT / 'Emulation/QEMU/patches/0010-hw-sd-emmc-bulk-multi-block-io.patch').read_text()
         added = '\n'.join(line[1:] for line in patch.splitlines() if line.startswith('+'))
         removed = [line[1:].strip() for line in patch.splitlines() if line.startswith('-') and not line.startswith('---')]
-        self.assertEqual(['sd_blk_write(sd, sd->data_start, sd->data_offset);'], removed)   # CMD25 only, CMD24 kept
-        for needle in ('DEFINE_PROP_BOOL("write-coalesce", SDState, wb_enabled, false)',
-                       'if (!sd->wb_enabled || !sd->blk || len > SD_WB_MAX)',
+        self.assertEqual(['* Only read one byte at a time. We will be called again with the', '* remaining.',
+                          'length = 1;', 'sd->data[sd->data_offset++] = value[0];',
+                          'sd_blk_write(sd, sd->data_start, sd->data_offset);',
+                          '* We will only read one byte at a time. We will be called again with',
+                          '* the remaining buffer.', 'length = 1;', '*value = dummy_byte;',
+                          '*value = sd->data[sd->data_offset++];'], removed)     # CMD24 and CMD17 unchanged
+        for needle in ('DEFINE_PROP_BOOL("bulk-io", SDState, bulk_io, false)',
+                       'length = sd->bulk_io ? MIN(length, blk_len - sd->data_offset) : 1;',
+                       'memcpy(sd->data + sd->data_offset, value, length);',
+                       'memcpy(value, sd->data + sd->data_offset, length);',
+                       'if (!sd->bulk_io || !sd->blk || len > SD_WB_MAX)',
                        'sd->wb_start + sd->wb_len != addr', 'sd->wb_len + len > SD_WB_MAX',
                        '.pre_save = sd_vmstate_pre_save,', 'qemu_vfree(sd->wb_buf);'):
             self.assertIn(needle, added)
+        self.assertEqual(2, added.count('length = sd->bulk_io ? MIN(length, blk_len - sd->data_offset) : 1;'))
         # flushed at the start of every command, at reset, at the end of a counted transfer, before a save and
         # before gathering a block that does not follow the gathered ones or would exceed SD_WB_MAX
         self.assertEqual(5, added.count('sd_wb_flush(sd);') + added.count('sd_wb_flush(opaque);'))
         self.assertIn('    sd->ra_len = 0;\n+    /* and the blocks gathered from a write transfer are programmed first */\n'
                       '+    sd_wb_flush(sd);', patch)
         self.assertIn('/* Stop! */\n+                    sd_wb_flush(sd);', patch)
-        self.assertEqual(('-global', 'emmc.write-coalesce=on'), kvm.DEVICE_GLOBALS)
+        self.assertEqual(('-global', 'emmc.bulk-io=on'), kvm.DEVICE_GLOBALS)
 
     def test_invalid_topology_controller_timer_or_clock(self):
         for path, field, value in [('/cpus/cpu@1', 'reg', [1, 1]), ('/cpus/cpu@3', 'reg', [0, 0x300]),
@@ -256,7 +265,7 @@ class KvmContracts(unittest.TestCase):
                 machine = argv[argv.index('-machine') + 1]
                 self.assertNotIn('pmic-reset', machine)
                 self.assertNotIn('entropy-bridge', machine)
-                self.assertFalse(any('write-coalesce' in str(arg) for arg in argv))
+                self.assertFalse(any('bulk-io' in str(arg) for arg in argv))
                 self.assertEqual(accel == 'tcg', '-bios' in argv)
                 self.assertEqual('host' if accel == 'hvf' else 'cortex-a55', run.cpu)
 
@@ -581,7 +590,7 @@ class ExportTests(unittest.TestCase):
         self.assertEqual('reboot', run.guest_reset)
         self.assertNotIn('-no-reboot', args)                    # the guest's restart resets the machine
         self.assertNotIn('-seed', args)                         # host random bytes stay non-deterministic
-        self.assertEqual('-global', args[args.index('emmc.write-coalesce=on') - 1])
+        self.assertEqual('-global', args[args.index('emmc.bulk-io=on') - 1])
         _, stamp = guest.portable_program(kvm.ENTROPY_PROGRAM)
         self.assertEqual(stamp['sha256'], run.entropy_record['program_sha256'])
         self.assertEqual(stock.sha256(run.ramdisk), run.entropy_record['sha256'])
