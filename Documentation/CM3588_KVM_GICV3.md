@@ -273,3 +273,8 @@ Verified on 22 December from `kvm3-clean-1` with the identity file: session 1797
 (what Ctrl+C sends) ended it in 6 s; session 1797960000406915858-watch (cbfeedf), `boot_completed` 53.6 s,
 launcher 56.0 s, identity reported, overlay area 0.0, console 3 B/s after the last probe (about 15 KiB/s before),
 stop file removed at the end.
+
+Not yet verified on the CM3588: `Scripts/radio.sh` and the viewer's `--screen-only` mode (commit 9a555af; unit
+tests pass on Windows and on the CM3588, 46 + 12). The chain from `kvm3-clean-1` at 9a555af passed preflight, p1,
+p2 and p3; the CM3588 was switched off during its p4 (started 17:52 UTC), so watch is refused at this commit until
+a p4 passes again: preflight, p1, p2, p3, then p4 `--reboots 2`, all with `--state kvm3-clean-1` (about 10 min).
