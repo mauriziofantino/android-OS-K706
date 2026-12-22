@@ -20,6 +20,7 @@ Branch only, not merged into `main`. Details and numbers in `Documentation/CM358
   --identity auto|none`): `androidboot.serialno` and the DT `serial-number` from the captured runtime device tree;
   the original firmware derives `ro.serialno` and `ro.qf.cpu.id` itself; values never enter Git or reports.
   The DT edit list of a run records `androidboot.serialno=<identity file>` instead of the value.
+  With it (commit cbfeedf) p4 passes 45/45 from both disks and the QF activation overlay no longer appears.
 - Manual session on the CM3588: `bash Scripts/cm3588.sh watch` (after a passing p4 with the same settings, on the
   same commit or one that differs only in documentation) boots the KVM profile with screen and touch on the
   loopback VNC for `Scripts/cm3588_viewer.py`, types only progress probes and runs until Ctrl+C,

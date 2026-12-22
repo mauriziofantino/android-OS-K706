@@ -11,6 +11,9 @@ original system is in Git.
 
 The original Android 10 of the radio boots to its own QF launcher (`com.android.launcher.city`) on every boot,
 restarts itself through the PMIC watchdog model and answers touch input given through QEMU's VNC console.
+With the radio's own identity (commit cbfeedf, section "Radio identity") both chains pass p4 45/45 and the QF
+activation overlay no longer appears; `bash Scripts/cm3588.sh watch` starts a manual session (section "Manual
+session (watch)").
 
 | Phase (commit daab758, two chains on 22 December) | From `a10emu-start-a2d954a5` | From `kvm3-clean-1` |
 |---|---|---|
@@ -169,6 +172,24 @@ prefixes printed by the guest, and that the overlay area of the final scan-out i
 command line on the console, so the serial is in the local console logs and receipts of the CM3588 (not in Git).
 The firmware's authorization logic is not modified: it runs unchanged on the radio's own identity.
 
+Results with the identity file applied (commit cbfeedf, 22 December; the 42 checks of the anonymous runs plus
+`radio identity: ro.serialno`, `radio identity: ro.qf.cpu.id` and `QF activation overlay absent`):
+
+| Phase | From `a10emu-start-a2d954a5` | From `kvm3-clean-1` |
+|---|---|---|
+| preflight | 1797958831473640455 PASS | 1797959443829176920 PASS |
+| p1 | 1797958842883241177 PASS | 1797959451413111896 PASS |
+| p2 | 1797958919567809628 PASS | 1797959524333225507 PASS |
+| p3 | 1797958955431429969 PASS | 1797959553577732529 PASS |
+| p4 `--reboots 2` | 1797959016308759903 PASS (45/45) | 1797959607442447180 PASS (45/45) |
+| `sys.boot_completed` / launcher, boots 1–3 (s) | 74.5 / 197.9, 54.4 / 57.3, 55.5 / 58.2 | 53.1 / 55.9, 55.6 / 58.3, 57.0 / 59.6 |
+
+The white share of the overlay area on the final scan-out is 0.0 in both (0.67 in the anonymous runs, where
+`UUID:unknown` and the activation QR code cover the launcher). The same result at commit a849322 (p4
+1797957519563400877 and 1797958111722289309, 45/45). `kvm3-clean-1`, saved by an anonymous run, needs nothing
+else. No report, chain log or DT edit list of these runs holds either value (checked against the identity file
+on the CM3588).
+
 ## Reproduce on the CM3588
 
 ```bash
@@ -219,3 +240,10 @@ bash Scripts/cm3588.sh stop                           # or Ctrl+C in the first t
   `Local/k706-qemu/runs` (a few hundred MB for a short session) until removed by hand.
 - A guest restart chosen in Android resets the machine as on the radio (`--guest-reset reboot`, default);
   `--guest-reset stop` ends the session there instead.
+
+Verified on 22 December from `kvm3-clean-1` with the identity file: session 1797958463596520671-watch (a849322),
+`boot_completed` 53.4 s, launcher 58.2 s, identity reported, overlay area 0.0, ended 6 s after
+`cm3588.sh stop` with status DONE; session 1797958624609380527-watch, SIGINT to the process group of the launcher
+(what Ctrl+C sends) ended it in 6 s; session 1797960000406915858-watch (cbfeedf), `boot_completed` 53.6 s,
+launcher 56.0 s, identity reported, overlay area 0.0, console 3 B/s after the last probe (about 15 KiB/s before),
+stop file removed at the end.
