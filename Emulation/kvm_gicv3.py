@@ -83,6 +83,12 @@ def identity_bootargs(identity):
     return (f'androidboot.serialno={identity["serialno"]}',)
 
 
+def recorded_bootargs(args):
+    """Boot arguments as receipts and reports keep them: the identity value replaced by a placeholder."""
+    return [arg.split('=', 1)[0] + '=<identity file>' if arg.startswith('androidboot.serialno=') else arg
+            for arg in args]
+
+
 def identity_record(identity):
     """What a run result keeps about the identity: its file fingerprint and what it set, never the values."""
     return {'file_sha256_16': identity['file_sha256'][:16], 'values': 'not recorded',

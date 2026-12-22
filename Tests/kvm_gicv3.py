@@ -286,6 +286,8 @@ class KvmContracts(unittest.TestCase):
             stock.StockRun('k706', accel='kvm')
         with self.assertRaises(ValueError):
             stock.StockRun('k706', accel='tcg', kvm_guest_reset='stop')
+        with self.assertRaises(ValueError):
+            stock.StockRun('k706', accel='tcg', stop_file='watch.stop')          # stop file: KVM sessions only
 
     def test_tcg_and_hvf_have_no_profile_leakage(self):
         with mock.patch.object(stock, 'load_stock', return_value=(b'Image', b'rd')), \
@@ -613,6 +615,8 @@ class KvmContracts(unittest.TestCase):
 
     def test_radio_identity_file_contract(self):
         fake_serial, fake_dt = 'TESTSERIAL0001', 'ab' * 32               # fixtures only, never a real identity
+        self.assertEqual(['loglevel=8', 'androidboot.serialno=<identity file>'],
+                         kvm.recorded_bootargs(['loglevel=8', 'androidboot.serialno=' + fake_serial]))
         with tempfile.TemporaryDirectory(dir=ROOT / 'Tests') as tmp:
             good = Path(tmp) / 'k706-identity.json'
             good.write_text(json.dumps({'schema': kvm.IDENTITY_SCHEMA, 'values': {
@@ -640,6 +644,10 @@ class KvmContracts(unittest.TestCase):
                 cmd = ctl.make_command(ctl.cli(['p4']), 'x.qcow2')
                 self.assertEqual(str(good), cmd[cmd.index('--kvm-identity') + 1])
                 self.assertNotIn('--kvm-identity', ctl.make_command(ctl.cli(['p4', '--identity', 'none']), 'x.qcow2'))
+                watch = ctl.make_command(ctl.cli(['watch']), 'x.qcow2')
+                self.assertEqual(str(good), watch[watch.index('--kvm-identity') + 1])
+                self.assertEqual(ctl.watch_commands(True), console_typed(watch))
+                self.assertIn(ctl.quiet(ctl.IDENTITY_PROBE), console_typed(watch))
             with mock.patch.object(ctl, 'IDENTITY', Path(tmp) / 'absent.json'):
                 self.assertNotIn('--kvm-identity', ctl.make_command(ctl.cli(['p4']), 'x.qcow2'))
             with mock.patch.object(stock, 'load_stock', return_value=(b'Image', b'rd')), mock.patch.object(stock, 'Kallsyms'):
@@ -671,6 +679,73 @@ class KvmContracts(unittest.TestCase):
         white = ctl.screen_info(b'P6 1280 720 255\n' + bytes(frame))
         dark = ctl.screen_info(b'P6 1280 720 255\n' + bytes(1280 * 720 * 3))
         self.assertEqual((1.0, 0.0), (white['overlay_area_white'], dark['overlay_area_white']))
+
+    def test_watch_session_command(self):
+        cmd = ctl.make_command(ctl.cli(['watch']), 'kvm3-test.qcow2')
+        for key, value in [('--seconds', str(ctl.WATCH_SECONDS)), ('--display', 'dpu'), ('--vnc', '127.0.0.1:0'),
+                           ('--stop-file', str(ctl.WATCH_STOP)), ('--kvm-guest-reset', 'reboot'),
+                           ('--from-state', kvm.STATE), ('--console-done', ctl.DONE), ('--mcu', 'firmware')]:
+            self.assertEqual(value, cmd[cmd.index(key) + 1], key)
+        for absent in ('--stop-marker', '--screendump-at', '--save-state', '--kvm-identity', '--console-await'):
+            self.assertNotIn(absent, cmd)
+        typed = console_typed(cmd)
+        self.assertEqual([ctl.BOOTED + '; ' + ctl.LAUNCHED + '; ' + ctl.quiet(ctl.FRAMEWORK)], typed)
+        for probe in (ctl.TOUCH, ctl.BACKTAP, ctl.REBOOT, ctl.FINISHED, ctl.quiet(ctl.HOMES)):
+            self.assertNotIn(probe, typed)                          # nothing tapped, restarted or ended for the user
+        self.assertEqual([], [text for text in typed if re.search(r'(?<!echo; )echo K3_', text)])
+        self.assertEqual('600', ctl.make_command(ctl.cli(['watch', '--seconds', '600']), 'x.qcow2')[
+            cmd.index('--seconds') + 1])
+        self.assertEqual('kvm3-clean-1', ctl.make_command(ctl.cli(['watch', '--state', 'kvm3-clean-1']), 'x.qcow2')[
+            cmd.index('--from-state') + 1])
+        for argv in (['watch', '--reboots', '1'], ['watch', '--save-state', 'kvm3-x', '--guest-reset', 'stop'],
+                     ['watch', '--seconds', '20000']):
+            with self.subTest(argv=argv), self.assertRaises(ValueError):
+                ctl.make_command(ctl.cli(argv), 'kvm3-test.qcow2')
+        self.assertEqual(ctl.LOGS / 'watch.stop', ctl.WATCH_STOP)          # Scripts/cm3588.sh stop creates it
+        script = (ROOT / 'Scripts' / 'cm3588.sh').read_text(encoding='utf-8')
+        self.assertIn(': > Local/cm3588/watch.stop', script)
+        self.assertLess(script.index('watch.stop'), script.index('flock -n 9'))   # stop works while watch holds it
+
+    def test_watch_report_is_an_observation(self):
+        banner = '[    0.000000] c0 Booting Linux on physical CPU 0x0\n'
+        expected = {'ro.serialno': '1' * 16, 'ro.qf.cpu.id': '2' * 16}
+        report = ctl.watch_report({}, banner, {})
+        self.assertEqual(('watch', 'DONE', 'time limit', None), (report['phase'], report['status'],
+                                                                 report['ended_by'], report['identity_reported']))
+        self.assertNotIn('checks', report)                          # never a PASS: a manual session is not a test
+        self.assertEqual(1, len(report['boots']))
+        stopped = ctl.watch_report({'stopped_on_request': {'file': 'x', 'seconds': 9.0}}, banner, {})
+        self.assertEqual('stop request', stopped['ended_by'])
+        failed = ctl.watch_report({}, banner + '[   80.000000] c1 Kernel panic - not syncing: test\n', {})
+        self.assertEqual('FAIL', failed['status'])
+        self.assertEqual('FAIL', ctl.watch_report({'nisv': True}, banner, {})['status'])
+        seen = ctl.watch_report({}, banner + f'K3_IDENTITY {"1" * 16} {"2" * 16}\n',
+                                {'screen.ppm': {'overlay_area_white': 0.0}}, expected)
+        self.assertEqual((True, 0.0), (seen['identity_reported'], seen['overlay_area_white']))
+        self.assertFalse(ctl.watch_report({}, banner + f'K3_IDENTITY {"1" * 16} {"3" * 16}\n', {}, expected)
+                         ['identity_reported'])
+        echo = ctl.watch_report({}, '\n'.join(ctl.watch_commands(True)), {}, expected)    # typed text only
+        self.assertEqual((False, []), (echo['identity_reported'], echo['boots']))
+        self.assertEqual(ctl.failure_lines({}, 'EXT4-fs error (device mmcblk0p46)'), ['EXT4-fs error (device mmcblk0p46)'])
+
+    def test_watch_gate_follows_p4_and_documentation_only_commits(self):
+        def row(phase, ok=True, **changes):
+            return None, dict(phase=phase, parameters=dict({'commit': 'a', 'state': 's'}, **changes),
+                              status='PASS' if ok else 'FAIL')
+        chain = [row(phase) for phase in ('preflight', 'p1', 'p2', 'p3', 'p4')]
+        settings = {'commit': 'a', 'state': 's'}
+        self.assertTrue(ctl.watch_gate(chain, settings))
+        self.assertFalse(ctl.watch_gate(chain[:-1], settings))                 # p3 is not enough
+        self.assertFalse(ctl.watch_gate(chain + [row('p4', ok=False)], settings))   # a failed retry invalidates
+        self.assertFalse(ctl.watch_gate(chain, dict(settings, state='other')))
+        self.assertTrue(ctl.watch_gate(chain + [(None, dict(phase='watch', parameters=settings, status='DONE'))],
+                                       settings))                              # a session does not use up the gate
+        later = dict(settings, commit='b')
+        for changed, allowed in ((['Documentation/CM3588_KVM_GICV3.md', 'CHANGELOG.md'], True),
+                                 (['Documentation/CM3588_KVM_GICV3.md', 'Scripts/cm3588.py'], False),
+                                 (['Tests/kvm_gicv3.md.py'], False), (None, False)):
+            with self.subTest(changed=changed), mock.patch.object(ctl, 'changed_files', return_value=changed):
+                self.assertEqual(allowed, ctl.watch_gate(chain, later))
 
     def test_timer_ticks_compared_within_one_boot(self):
         def irq(cpu0, cpu1):

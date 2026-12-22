@@ -163,7 +163,8 @@ phasecheck SN1 of `miscdata` and appears in the recovery logs of `cache`). They 
 `Local/identity/k706-identity.json` (Git-ignored, mode 600 on the CM3588), never in Git. `Scripts/cm3588.py`
 passes the file with `--identity auto` (default) when it exists: `stock.py --kvm-identity FILE` adds
 `androidboot.serialno` and sets the DT root `serial-number` (KVM profile only). Receipts and reports keep the
-file fingerprint and what was set, not the values; p4 checks `ro.serialno` and `ro.qf.cpu.id` through sha256
+file fingerprint and what was set, not the values (the DT edit list records `androidboot.serialno=<identity file>`);
+p4 checks `ro.serialno` and `ro.qf.cpu.id` through sha256
 prefixes printed by the guest, and that the overlay area of the final scan-out is not white. The kernel prints its
 command line on the console, so the serial is in the local console logs and receipts of the CM3588 (not in Git).
 The firmware's authorization logic is not modified: it runs unchanged on the radio's own identity.
@@ -187,3 +188,29 @@ passing p4 whose guest stopped itself). Later phases take `--state kvm3-clean-1`
 Each phase needs the previous one passed with the same settings and commit. A p4 report lists the boot table,
 `guest_input` (the two taps sent through VNC) and every check; the receipt
 `Local/k706-qemu/runs/kvm3-<ns>-p4.zip` holds the console, mmio.log and the persistent logcat of the run overlay.
+
+## Manual session (watch)
+
+A session that stays on for a person at the CM3588: the same KVM profile and settings as p4 (identity included
+with `--identity auto`), the radio's screen and touch on the loopback VNC, and only console probes that report
+progress (`boot_completed`, launcher in front, identity digests). Nothing is tapped, restarted or ended for you.
+
+```bash
+cd /mnt/nvme/android-OS-K706
+bash Scripts/cm3588.sh watch --state kvm3-clean-1     # launcher after about 1 min; without --state: approved disk
+python3 Scripts/cm3588_viewer.py --launch             # second terminal or SSH: screen, console, milestones
+bash Scripts/cm3588.sh stop                           # or Ctrl+C in the first terminal
+```
+
+- Gate: a passing p4 with the same settings (state, identity, RAM, CPUs, DPU rate…), on the same commit or on one
+  that differs from it only in documentation (`Documentation/`, `*.md`). Otherwise run the chain first.
+- Input: a click on the picture in the viewer is a touch at that point (VNC pointer -> touch bridge ->
+  `k706-touchd`). There is no HOME or BACK key: the back arrow of the QF status bar (top right) goes back.
+- End: Ctrl+C, `bash Scripts/cm3588.sh stop`, or `--seconds N` (default and maximum 14400 s). The launcher stops
+  the guest, writes the receipt `Local/k706-qemu/runs/kvm3-<ns>-watch.zip` and the report
+  `Local/cm3588/<ns>-watch/report.json` (status DONE or FAIL, never PASS: a session is not a test). From SSH, start
+  it detached: `nohup bash Scripts/cm3588.sh watch --state kvm3-clean-1 > Local/cm3588/watch.out 2>&1 &`.
+- Disk: each session writes only its own new run overlay; the next one starts again from the unchanged state, so
+  changes made in a session are not kept.
+- A guest restart chosen in Android resets the machine as on the radio (`--guest-reset reboot`, default);
+  `--guest-reset stop` ends the session there instead.

@@ -12,6 +12,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -32,7 +33,13 @@ IMG = BIN / 'qemu-img'
 # Host observation windows (maxima): p2..p4 end at MARKER once their last probe has run. From the approved
 # disk the first boot checks userdata in full (it was not cleanly unmounted); a clean KVM disk does not.
 SECONDS = {'p1': 60, 'p2': 600, 'p3': 1200, 'p4': 3000}
-PREVIOUS = {'p1': 'preflight', 'p2': 'p1', 'p3': 'p2', 'p4': 'p3'}
+PREVIOUS = {'p1': 'preflight', 'p2': 'p1', 'p3': 'p2', 'p4': 'p3', 'watch': 'p4'}
+# Manual session (watch), after a passing p4 with the same settings: the radio's screen and touch over the loopback
+# VNC (Scripts/cm3588_viewer.py), only probes that report progress, nothing tapped. It ends with Ctrl+C,
+# 'bash Scripts/cm3588.sh stop' (which creates WATCH_STOP) or after WATCH_SECONDS. It writes only its own new run
+# overlay, as every run does: the next session starts again from the unchanged state.
+WATCH_SECONDS = 14400
+WATCH_STOP = LOGS / 'watch.stop'
 MARKER = 'K3_FINISHED'
 FINISHED = 'echo "K3_FIN""ISHED"'      # the typed text never contains MARKER, only the output does
 # Sequential console (stock.py --console-done): every typed probe ends by printing DONE, and the tap types the next
@@ -190,11 +197,20 @@ def commands(phase, reboots=0, final_reboot=False):
     return probes
 
 
+def watch_commands(identity=False):
+    """watch: boot_completed, the launcher in front and, with the radio identity, its digests; nothing more."""
+    probes = [BOOTED + '; ' + LAUNCHED + '; ' + quiet(FRAMEWORK)]
+    if identity:
+        probes.append(quiet(IDENTITY_PROBE))
+    return probes
+
+
 def make_command(args, overlay):
     phase = args.phase
-    seconds = args.seconds if args.seconds is not None else SECONDS[phase]
+    watch = phase == 'watch'
+    seconds = args.seconds if args.seconds is not None else WATCH_SECONDS if watch else SECONDS[phase]
     kvm.require(10 <= seconds <= 14400, 'wall time outside 10..14400 s')
-    screen = phase in ('p3', 'p4')
+    screen = phase in ('p3', 'p4', 'watch')
     final_reboot = bool(args.save_state)
     kvm.require(not args.reboots or phase == 'p4', '--reboots applies to p4')
     kvm.require(not args.save_state or args.guest_reset == 'stop',
@@ -207,15 +223,18 @@ def make_command(args, overlay):
            '--permctrl-multiplier', str(args.permission), '--kvm-bootanimation', args.bootanimation,
            '--kvm-guest-reset', args.guest_reset]
     kvm.require(args.guest_reset == 'reboot' or not args.reboots, 'guest restarts need --guest-reset reboot')
-    for text in commands(phase, args.reboots, final_reboot):
+    probes = watch_commands(bool(identity_file(args))) if watch else commands(phase, args.reboots, final_reboot)
+    for text in probes:
         if isinstance(text, Await):
             cmd.extend(['--console-await', str(text)])
         else:
             cmd.extend(['--console-cmd', text + DONE_SUFFIX])
     cmd.extend(['--console-done', DONE])
-    if phase != 'p1' and not final_reboot:
+    if watch:
+        cmd.extend(['--stop-file', str(WATCH_STOP)])
+    elif phase != 'p1' and not final_reboot:
         cmd.extend(['--stop-marker', MARKER])
-    if screen:
+    if screen and not watch:
         for instant in sorted({seconds // 3, seconds // 2, max(1, seconds - 10)}):
             cmd.extend(['--screendump-at', str(instant)])
     if screen:
@@ -271,6 +290,23 @@ def clean(console):
 
 
 BANNER = r'^[^\n]*?\[\s*0\.0+\]\s+(?:c\d+\s+)?Booting Linux on physical CPU'
+FAILURE = re.compile(r'Kernel panic|Unhandled fault|Synchronous External Abort|Unable to handle kernel|'
+                     r'SError Interrupt|rcu_sched detected stalls|KVM_EXIT_FAIL_ENTRY|Failed to put registers|'
+                     r'KVM unable to emulate|timed out sending r/w cmd|^\s*Err:\s*[1-9]|Reboot failed|'
+                     r'Unable to restart system|verity: .* block \d+ is corrupted|EXT4-fs error', re.I)
+
+
+def failure_lines(result, log):
+    """Run errors and the kernel or console lines that mean a failure, whatever the phase."""
+    errors = []
+    if result.get('error'):
+        errors.append(str(result['error']))
+    if result.get('nisv'):
+        errors.append('KVM_EXIT_ARM_NISV')
+    for line in (log + '\n' + result.get('stderr', '')).splitlines():
+        if FAILURE.search(line):
+            errors.append(line[:220])
+    return errors
 
 
 def boot_parts(transcript):
@@ -319,17 +355,7 @@ def evaluate(phase, smp, result, console, screens, plan=None, identity=None):
     transcript = clean(console)
     log = transcript + '\n' + '\n'.join(result.get('dmesg', []))
     boots = boot_table(transcript)
-    errors = []
-    if result.get('error'):
-        errors.append(str(result['error']))
-    if result.get('nisv'):
-        errors.append('KVM_EXIT_ARM_NISV')
-    for line in (log + '\n' + result.get('stderr', '')).splitlines():
-        if re.search(r'Kernel panic|Unhandled fault|Synchronous External Abort|Unable to handle kernel|'
-                     r'SError Interrupt|rcu_sched detected stalls|KVM_EXIT_FAIL_ENTRY|Failed to put registers|'
-                     r'KVM unable to emulate|timed out sending r/w cmd|^\s*Err:\s*[1-9]|Reboot failed|'
-                     r'Unable to restart system|verity: .* block \d+ is corrupted|EXT4-fs error', line, re.I):
-            errors.append(line[:220])
+    errors = failure_lines(result, log)
     if result.get('guest_stopped') and not plan['final_reboot']:
         errors.append(f'the guest restarted itself and stopped the run: {result["guest_stopped"]}')
     expected_boots = 1 + (plan['reboots'] if phase == 'p4' else 0)
@@ -461,6 +487,22 @@ def evaluate(phase, smp, result, console, screens, plan=None, identity=None):
             'arch_timer_mhz': timer[1] if timer else None, 'screens': screens, 'boots': boots, 'plan': plan,
             'visible_interactive_launcher': 'NOT VERIFIED: inspect frames and test live input separately'}
 
+
+def watch_report(result, console, screens, identity=None):
+    """A manual session is observed, never judged PASS: DONE without a failure line, else FAIL. It keeps the boots
+    seen, how the session ended and, with the radio identity, whether the guest reported it (digests compared, not
+    kept) and the overlay area of the last scan-out."""
+    transcript = clean(console)
+    errors = failure_lines(result, transcript + '\n' + '\n'.join(result.get('dmesg', [])))
+    seen = re.findall(r'^K3_IDENTITY ([0-9a-f]{16}) ([0-9a-f]{16})\s*$', transcript, re.M)
+    final = screens.get('screen.ppm') or {}
+    ended = ('stop request' if result.get('stopped_on_request') else 'guest restart (--guest-reset stop)'
+             if result.get('guest_stopped') else 'error' if result.get('error') else 'time limit')
+    return {'phase': 'watch', 'status': 'FAIL' if errors else 'DONE', 'errors': errors[:10], 'ended_by': ended,
+            'boots': boot_table(transcript), 'screens': screens,
+            'identity_reported': None if identity is None else bool(seen) and all(
+                serial == identity['ro.serialno'] and cpu == identity['ro.qf.cpu.id'] for serial, cpu in seen),
+            'overlay_area_white': final.get('overlay_area_white')}
 
 
 def preflight(args, folder):
@@ -622,6 +664,9 @@ class GuestInput:
 
 def run_phase(args, folder):
     stem = 'kvm3-' + folder.name
+    watch = args.phase == 'watch'
+    if watch:
+        WATCH_STOP.unlink(missing_ok=True)                      # a stop left from an earlier session
     cmd = make_command(args, stem + '.qcow2')
     plan = {'reboots': args.reboots, 'final_reboot': bool(args.save_state), 'guest_reset': args.guest_reset,
             'memory_mib': args.mem}
@@ -630,21 +675,34 @@ def run_phase(args, folder):
         plan['tap'] = args.tap
         guest_input = GuestInput(stock.K706_RUNS / (stem + '.console.log'), 5900 + args.vnc_display, args.tap)
     started = time.monotonic()
+    previous = {}
+    if watch:
+        # Ctrl+C, the end of the terminal or a kill end the session as 'cm3588.sh stop' does: the launcher stops
+        # the guest and writes its receipt. It runs in a session of its own, so the terminal's signal reaches
+        # only this process.
+        print(f'watch: VNC 127.0.0.1:{5900 + args.vnc_display} (python3 Scripts/cm3588_viewer.py --launch); '
+              f'Ctrl+C or "bash Scripts/cm3588.sh stop" ends the session', flush=True)
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            previous[number] = signal.signal(number, lambda *_: WATCH_STOP.touch())
     with (folder / 'launch.log').open('wb') as log, (folder / 'host.jsonl').open('w') as host:
         # Separate process: QEMU is pinned before it initializes any vCPU. MCU relay and logger are not pinned.
-        child = subprocess.Popen(cmd, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
-        sampled = 0.0
-        while child.poll() is None:
-            now = time.monotonic()
-            if now - sampled >= 2:
-                print(json.dumps(sample_host()), file=host, flush=True)
-                sampled = now
-            if guest_input:
-                guest_input.poll(now - started)
-            try:
-                child.wait(timeout=0.5)
-            except subprocess.TimeoutExpired:
-                pass
+        child = subprocess.Popen(cmd, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=watch)
+        try:
+            sampled = 0.0
+            while child.poll() is None:
+                now = time.monotonic()
+                if now - sampled >= 2:
+                    print(json.dumps(sample_host()), file=host, flush=True)
+                    sampled = now
+                if guest_input:
+                    guest_input.poll(now - started)
+                try:
+                    child.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    pass
+        finally:
+            for number, handler in previous.items():
+                signal.signal(number, handler)
     wall = round(time.monotonic() - started, 3)
     path = stock.K706_RUNS / (stem + '.zip')
     if not path.is_file():
@@ -666,8 +724,11 @@ def run_phase(args, folder):
     if child.returncode and not result.get('error'):
         result['error'] = f'launcher exit code {child.returncode}'
     identity = kvm.load_identity(identity_file(args)) if identity_file(args) else None
-    report = evaluate(args.phase, args.smp, result, console, screens, plan,
-                      kvm.identity_digests(identity) if identity else None)
+    digests = kvm.identity_digests(identity) if identity else None
+    if watch:
+        report = watch_report(result, console, screens, digests)
+    else:
+        report = evaluate(args.phase, args.smp, result, console, screens, plan, digests)
     report['identity'] = result.get('kvm_identity')        # fingerprint and what was set, never the values
     if guest_input:
         report['guest_input'] = guest_input.actions
@@ -675,7 +736,8 @@ def run_phase(args, folder):
                   kvm_timing=result.get('kvm_timing'), saved_state=result.get('saved_state'),
                   nisv=result.get('nisv'), nisv_emulated=result.get('nisv_emulated'),
                   guest_resets=result.get('guest_resets'), guest_stopped=result.get('guest_stopped'),
-                  stopped_on_marker=result.get('stopped_on_marker'), kvm_entropy=result.get('kvm_entropy'),
+                  stopped_on_marker=result.get('stopped_on_marker'),
+                  stopped_on_request=result.get('stopped_on_request'), kvm_entropy=result.get('kvm_entropy'),
                   kvm_stats=result.get('kvm_stats'), kvm_stats_error=result.get('kvm_stats_error'),
                   last_guest_sample=result.get('samples', [])[-1:])
     return report
@@ -718,9 +780,34 @@ def previous_ok(entries, settings, stage):
     return PREVIOUS[stage] in passed
 
 
+DOCUMENTATION = re.compile(r'Documentation/.+|[^/]+\.md')
+
+
+def changed_files(commit, head):
+    """Paths that differ between two commits, or None when Git cannot compare them."""
+    done = subprocess.run(['git', '-C', str(ROOT), 'diff', '--name-only', '-z', commit, head, '--'],
+                          capture_output=True, text=True)
+    return [name for name in done.stdout.split('\0') if name] if done.returncode == 0 else None
+
+
+def watch_gate(entries, settings):
+    """watch: a passing p4 chain with these settings, on this commit or on one that differs from it only in
+    documentation (a commit that records results does not ask for the chain again)."""
+    entries = list(entries)
+    commits = {(row.get('parameters') or {}).get('commit') for _, row in entries} - {None}
+    for commit in sorted(commits):
+        if commit != settings['commit']:
+            changed = changed_files(commit, settings['commit'])
+            if changed is None or not all(DOCUMENTATION.fullmatch(name) for name in changed):
+                continue
+        if previous_ok(entries, dict(settings, commit=commit), 'watch'):
+            return True
+    return False
+
+
 def cli(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('phase', choices=['verify', 'preflight', *SECONDS, 'report'])
+    parser.add_argument('phase', choices=['verify', 'preflight', *SECONDS, 'watch', 'report'])
     parser.add_argument('--bundle', type=Path, default=ROOT, help='verify only: portable export root')
     parser.add_argument('--host-cpus', default=kvm.MASK)
     parser.add_argument('--smp', type=int, default=kvm.SMP)
@@ -728,7 +815,8 @@ def cli(argv=None):
     parser.add_argument('--hz', type=int, default=kvm.DPU_HZ)
     parser.add_argument('--attempts', type=int, default=10, choices=range(1, 21))
     parser.add_argument('--state', default=kvm.STATE)
-    parser.add_argument('--seconds', type=int, help='host observation window, not an Android timeout')
+    parser.add_argument('--seconds', type=int, help='host observation window, not an Android timeout '
+                                                    f'(watch: the session ends after it, default {WATCH_SECONDS})')
     parser.add_argument('--watchdog', type=float, default=1.0)
     parser.add_argument('--permission', type=float, default=1.0)
     parser.add_argument('--vnc-display', type=int, default=0)
@@ -782,7 +870,10 @@ def main(argv=None):
     folder = LOGS / f'{time.time_ns()}-{args.phase}'
     folder.mkdir(parents=True)
     print(f'{kvm.PROFILE}: {folder}', flush=True)
-    if args.phase != 'preflight':
+    if args.phase == 'watch':
+        kvm.require(watch_gate(reports(), settings), 'watch: first pass p4 with the same settings, on this commit '
+                    'or one that differs from it only in documentation')
+    elif args.phase != 'preflight':
         kvm.require(previous_ok(reports(), settings, args.phase), f'first pass {PREVIOUS[args.phase]} with matching settings')
     try:
         report = preflight(args, folder) if args.phase == 'preflight' else run_phase(args, folder)
@@ -790,9 +881,11 @@ def main(argv=None):
         report = {'phase': args.phase, 'status': 'FAIL', 'errors': [str(exc)]}
     report['parameters'] = settings
     (folder / 'report.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
-    print(json.dumps({name: report.get(name) for name in ('phase', 'status', 'checks', 'errors', 'receipt',
-                                                'console', 'nisv', 'visible_interactive_launcher')}, indent=2))
-    return 0 if report['status'] == 'PASS' else 1
+    shown = ('phase', 'status', 'errors', 'ended_by', 'boots', 'identity_reported', 'overlay_area_white', 'receipt',
+             'console') if args.phase == 'watch' else ('phase', 'status', 'checks', 'errors', 'receipt', 'console',
+                                                       'nisv', 'visible_interactive_launcher')
+    print(json.dumps({name: report.get(name) for name in shown}, indent=2))
+    return 0 if report['status'] in ('PASS', 'DONE') else 1
 
 
 if __name__ == '__main__':

@@ -204,12 +204,16 @@ class StockRun:
                  display='dpu', graphics='mali', screendumps=(), from_state=None, save_state=None, adapt=(),
                  adapt_settings=None, demo_snapshot=None, demo_snapshot_at=None, run_overlay=None,
                  accel='tcg', el3=True, stop_marker=None, dpu_refresh_hz=0, host_cpus=None, vnc=None,
-                 kvm_bootanimation=True, kvm_guest_reset='reboot', kvm_identity=None):
+                 kvm_bootanimation=True, kvm_guest_reset='reboot', kvm_identity=None, stop_file=None):
         self.kvm3 = profile == kvm3.PROFILE
         # The radio's identity (serial number, DT serial-number) only from an explicit local file, KVM only.
         if kvm_identity is not None and not self.kvm3:
             raise ValueError('--kvm-identity applies only to A10_EMU_KVM_GICV3')
         self.identity = kvm3.load_identity(kvm_identity) if kvm_identity is not None else None
+        # KVM manual sessions (Scripts/cm3588.py watch): the run ends, evidence collected, once this file exists.
+        if stop_file is not None and not self.kvm3:
+            raise ValueError('--stop-file applies only to A10_EMU_KVM_GICV3')
+        self.stop_file = Path(stop_file) if stop_file is not None else None
         self.kvm_bootanimation = bool(kvm_bootanimation)
         if not self.kvm3 and not self.kvm_bootanimation:
             raise ValueError('--kvm-bootanimation off applies only to A10_EMU_KVM_GICV3')
@@ -482,8 +486,11 @@ class StockRun:
             return False
         return self.stop_marker.encode() in bytes(tap.data[tap.input_offset:])
 
+    def stop_requested(self):
+        return self.stop_file is not None and self.stop_file.exists()
+
     def marker_ready(self):
-        return self.demo_ready() if self.demo_snapshot is not None else self.stop_ready()
+        return self.demo_ready() if self.demo_snapshot is not None else self.stop_ready() or self.stop_requested()
 
     KVM_STATS = ('exits', 'mmio_exit_user', 'mmio_exit_kernel', 'wfi_exit_stat', 'wfe_exit_stat', 'irq_exits',
                  'signal_exits', 'hvc_exit_stat', 'halt_successful_poll', 'halt_attempted_poll', 'halt_wakeup',
@@ -709,7 +716,8 @@ class StockRun:
                 guest_stopped = None
                 next_stats = start if self.kvm3 else None
                 for boundary in sorted(set([*self.samples, *self.screendumps, self.seconds])):
-                    watching = self.demo_snapshot is not None or self.stop_marker is not None
+                    watching = self.demo_snapshot is not None or self.stop_marker is not None or \
+                        self.stop_file is not None
                     while time.monotonic() < start + boundary and not (watching and self.marker_ready()):
                         remaining = start + boundary - time.monotonic()
                         if self.kvm3 and vm.proc.poll() is not None:
@@ -737,10 +745,14 @@ class StockRun:
                     if watching and self.marker_ready():
                         if self.demo_snapshot is not None:
                             result['demo_snapshot'] = self.take_demo_snapshot(vm, folder, start)
-                        else:
+                        elif self.stop_ready():
                             vm.request('stop')
                             result['stopped_on_marker'] = {'marker': self.stop_marker,
                                                            'seconds': round(time.monotonic() - start, 1)}
+                        else:
+                            vm.request('stop')
+                            result['stopped_on_request'] = {'file': str(self.stop_file),
+                                                            'seconds': round(time.monotonic() - start, 1)}
                         info = vm.hmp('info registers')            # the guest stays stopped from here on
                         break
                     if self.kvm3:
@@ -921,7 +933,7 @@ def derive_k706_dtb(original, ram_bytes, smp, initrd_size, display='dpu', extra_
     chosen.set('linux,initrd-end', struct.pack('>Q', K706_INITRD + initrd_size))
     edits.append('/chosen: rebuilt; bootargs = allowlisted original keys + loglevel=8; initrd at %#x' % K706_INITRD)
     if extra_args:
-        edits.append('/chosen: A10_EMU boot arguments appended: ' + ' '.join(extra_args))
+        edits.append('/chosen: A10_EMU boot arguments appended: ' + ' '.join(kvm3.recorded_bootargs(extra_args)))
     tree.find('/memory').set('reg', [0, 0x80000000, ram_bytes >> 32, ram_bytes & 0xFFFFFFFF])
     edits.append('/memory: reg = 0x80000000 + %#x (guest RAM; original 0x17ffff000)' % ram_bytes)
     cpus = tree.find('/cpus')
@@ -1287,6 +1299,9 @@ def main():
     parser.add_argument('--stop-marker', metavar='TEXT',
                         help='end the run (guest stopped, evidence collected) as soon as the console prints TEXT; '
                              'used by Emulation/bench.py')
+    parser.add_argument('--stop-file', metavar='FILE',
+                        help='KVM only: end the run (guest stopped, evidence collected) as soon as FILE exists; '
+                             'manual sessions of Scripts/cm3588.py watch')
     parser.add_argument('--demo-snapshot-at', metavar='SECONDS', type=float,
                         help='with --demo-snapshot: take it after this many seconds instead of at the console '
                              'marker (checks of the snapshot mechanism)')
@@ -1352,7 +1367,7 @@ def main():
                    host_cpus=options.host_cpus, vnc=options.vnc,
                    kvm_bootanimation=options.kvm_bootanimation == 'on' or not on_kvm,
                    kvm_guest_reset=options.kvm_guest_reset if on_kvm else 'reboot',
-                   kvm_identity=options.kvm_identity)
+                   kvm_identity=options.kvm_identity, stop_file=options.stop_file)
     with KeepAwake(options.keep_awake) as awake:
         run.keep_awake = awake.active
         result = run.run()

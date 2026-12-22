@@ -8,8 +8,8 @@ VOLUME="${K706_VOLUME:-/mnt/nvme}"
 PHASE="${1:-help}"
 shift || true
 case "$PHASE" in
-  build|verify|preflight|p1|p2|p3|p4|report) ;;
-  *) echo 'usage: bash Scripts/cm3588.sh {build|verify|preflight|p1|p2|p3|p4|report} [options]' >&2; exit 2 ;;
+  build|verify|preflight|p1|p2|p3|p4|watch|stop|report) ;;
+  *) echo 'usage: bash Scripts/cm3588.sh {build|verify|preflight|p1|p2|p3|p4|watch|stop|report} [options]' >&2; exit 2 ;;
 esac
 mountpoint -q "$VOLUME" || { echo "$VOLUME is not mounted; stopping" >&2; exit 1; }
 [[ "$ROOT" == "$(realpath "$VOLUME")/"* ]] || { echo "clone outside $VOLUME" >&2; exit 1; }
@@ -24,6 +24,12 @@ export PYTHONDONTWRITEBYTECODE=1
 if [[ -d Local/py ]]; then export PYTHONPATH="$ROOT/Local/py"; fi
 export K706_QEMU_IMG="$ROOT/Local/k706-qemu/bin-kvm3/qemu-img"
 mkdir -p "$TMPDIR" Local/cm3588
+if [[ "$PHASE" = stop ]]; then
+  # Ends a running watch session as Ctrl+C in its terminal does: the guest is stopped and the receipt written.
+  : > Local/cm3588/watch.stop
+  echo 'stop requested: the watch session ends within a few seconds'
+  exit 0
+fi
 # Mutating operations must not overlap. No changes to the system's other QEMU.
 exec 9>Local/cm3588/lock
 flock -n 9 || { echo 'a K706 phase is already running' >&2; exit 1; }
