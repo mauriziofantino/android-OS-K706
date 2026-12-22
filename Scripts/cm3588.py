@@ -406,12 +406,17 @@ def evaluate(phase, smp, result, console, screens, plan=None):
             tap = plan.get('tap') or TAP
             touched = re.findall(r'^K3_TOUCHED (\d+) (\S*)\s*$', transcript, re.M)
             backed = re.findall(r'^K3_BACKED (\d+) (\S*)\s*$', transcript, re.M)
-            downs = [(float(x), float(y)) for x, y in re.findall(
-                r'^K3_RECENT .*?action=(?:DOWN|0x0+|0)\b.*?\(([-\d.]+), ([-\d.]+)\)', transcript, re.M)]
+            # position: the evdev contact of k706-testbench-touch (getevent); the user build's dispatcher prints
+            # its recent MotionEvents without coordinates, so it only shows that they were dispatched
+            axes = {}
+            for axis, value in re.findall(r'^K3_GETEVENT .*?ABS_MT_POSITION_([XY])\s+([0-9a-f]{8})\b', transcript, re.M):
+                axes.setdefault(axis, int(value, 16))
+            dispatched = len(re.findall(r'^K3_RECENT MotionEvent\b', transcript, re.M))
             checks['tap on the launcher starts an activity'] = (
                 launcher is not None and len(touched) == 1 and int(touched[0][0]) < 30
                 and bool(touched[0][1]) and not touched[0][1].startswith(launcher + '/')
-                and any(abs(x - tap[0]) <= 2 and abs(y - tap[1]) <= 2 for x, y in downs))
+                and abs(axes.get('X', -99) - tap[0]) <= 2 and abs(axes.get('Y', -99) - tap[1]) <= 2
+                and dispatched >= 2)
             checks['back arrow returns to the launcher'] = (
                 launcher is not None and len(backed) == 1 and int(backed[0][0]) < 30
                 and backed[0][1].startswith(launcher + '/'))

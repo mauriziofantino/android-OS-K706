@@ -636,9 +636,12 @@ class KvmContracts(unittest.TestCase):
         front = (f'K3_LAUNCHER com.android.launcher.city\n  mCurrentFocus=Window{{1 u0 {launcher}}}\n'
                  f'    mResumedActivity: ActivityRecord{{2 u0 {launcher} t5}}\n')
         x, y = ctl.TAP
-        touched = (f'K3_TOUCH_READY 80.10\nK3_TOUCHED 1 com.qf.musicplayer/.ui.MainActivity\n'
-                   f'K3_RECENT MotionEvent(deviceId=4, source=0x00001002, displayId=0, action=DOWN, actionButton=0x0, '
-                   f'pointers=[0: ({x - 0.6}, {y - 1.2})]), policyFlags=0x62000000, age=812.1ms\n')
+        touched = (f'K3_TOUCH_READY 80.10 /dev/input/event0 4878\n'
+                   f'K3_GETEVENT [      75.010196] EV_ABS       ABS_MT_TRACKING_ID   00000000\n'
+                   f'K3_GETEVENT [      75.010196] EV_ABS       ABS_MT_POSITION_X    {x - 1:08x}\n'
+                   f'K3_GETEVENT [      75.010196] EV_ABS       ABS_MT_POSITION_Y    {y - 1:08x}\n'
+                   f'K3_TOUCHED 1 com.qf.musicplayer/.ui.MainActivity\n'
+                   + 'K3_RECENT MotionEvent, age=1308.7ms\n' * 4)
         backed = f'K3_BACK_READY 85.00\nK3_BACKED 1 {launcher}\n'
 
         def checks(transcript, plan=None):
@@ -646,17 +649,17 @@ class KvmContracts(unittest.TestCase):
 
         good = checks(touched + backed)
         self.assertTrue(good['tap on the launcher starts an activity'])
-        self.assertTrue(checks(touched.replace('action=DOWN', 'action=0x00000000') + backed)[
-            'tap on the launcher starts an activity'])                            # numeric action format
-        self.assertFalse(checks(touched.replace('action=DOWN', 'action=UP') + backed)[
-            'tap on the launcher starts an activity'])
+        self.assertFalse(checks(touched.replace('K3_RECENT MotionEvent, age=1308.7ms\n', '') + backed)[
+            'tap on the launcher starts an activity'])                            # never dispatched
         self.assertTrue(good['back arrow returns to the launcher'])
         self.assertFalse(checks(touched.replace('com.qf.musicplayer/.ui.MainActivity', launcher))[
             'tap on the launcher starts an activity'])                            # nothing opened
         self.assertFalse(checks(touched.replace('K3_TOUCHED 1', 'K3_TOUCHED 30'))[
             'tap on the launcher starts an activity'])                            # timed out
-        self.assertFalse(checks(touched.replace(f'({x - 0.6}, {y - 1.2})', f'({y}.0, {x}.0)'))[
+        self.assertFalse(checks(touched.replace(f'X    {x - 1:08x}', f'X    {y:08x}'))[
             'tap on the launcher starts an activity'])                            # delivered at the wrong place
+        self.assertFalse(checks(touched.replace(f'X    {x - 1:08x}', 'X    00000000').replace(
+            f'Y    {y - 1:08x}', 'Y    00000000'))['tap on the launcher starts an activity'])   # relative VNC: (0, 0)
         self.assertFalse(checks(touched + backed.replace(launcher, 'com.qf.musicplayer/.ui.MainActivity'))[
             'back arrow returns to the launcher'])
         saving = checks(touched + backed, {'reboots': 0, 'final_reboot': True})
