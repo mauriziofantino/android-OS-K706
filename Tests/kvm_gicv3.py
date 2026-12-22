@@ -452,6 +452,9 @@ class KvmContracts(unittest.TestCase):
             'eMMC DMA write, read-back and persistence'])
         self.assertEqual('FAIL', ctl.evaluate('p4', 4, resets, good + '[  130.0] c1 device-mapper: verity: 254:3: '
                                               'data block 7 is corrupted\n', {}, {'reboots': 1})['status'])
+        table = ("[  381.0] c1 init: [libfs_avb]Built verity table: '1 /dev/block/by-name/socko /dev/block/by-name/socko "
+                 "4096 4096 18877 18877 sha1 4f6f 9680 10 restart_on_corruption ignore_zero_blocks'\n")
+        self.assertEqual([], ctl.evaluate('p1', 4, {}, first + table, {})['errors'])
         self.assertFalse(ctl.evaluate('p4', 4, {}, first + second, {}, {'reboots': 1})['checks'][
             'guest restarts through the PMIC watchdog'])
         uncredited = (first + second).replace('credited 512 bits, input pool 3 -> 387 bits',

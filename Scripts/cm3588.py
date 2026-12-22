@@ -35,6 +35,10 @@ FINISHED = 'echo "K3_FIN""ISHED"'      # the typed text never contains MARKER, o
 
 # Each line is sent to the original Android serial shell. Never use a string
 # merely echoed back by the terminal as proof of execution. No adb or network.
+# Kernel messages (permissive SELinux audit records above all) used to break evidence lines in the middle:
+# a probe lowers the console log level only while it prints (dmesg -n 1) and restores loglevel=8 after.
+# The kernel log buffer keeps every message; only their console copy for those seconds is not printed.
+QUIET, LOUD = 'dmesg -n 1; ', '; dmesg -n 8'
 IRQ = r"printf '\nK3_IRQ\n'; cat /proc/interrupts; cat /sys/devices/system/cpu/online; cat /proc/uptime"
 ELF32 = (
     r'h=$(sha256sum /system/bin/dhcpcd | cut -d" " -f1); '
@@ -62,13 +66,13 @@ BOOTANIM = r'echo K3_BOOTANIM $(getprop init.svc.bootanim) nobootanimation=$(get
 # Raw eMMC read rate (userdata partition, page cache dropped) and the busiest guest processes.
 EMMC_READ = (r'echo 3 > /proc/sys/vm/drop_caches; a=$(cut -d" " -f1 /proc/uptime); '
              r'dd if=/dev/block/mmcblk0p46 of=/dev/null bs=1048576 count=64 2>/dev/null; '
-             r'echo K3_DD 64 $a $(cut -d" " -f1 /proc/uptime)')
+             r'b=$(cut -d" " -f1 /proc/uptime); dmesg -n 1; echo K3_DD 64 $a $b; dmesg -n 8')
 TOP = r'echo K3_TOP $(cut -d" " -f1,2 /proc/uptime); top -b -n 1 -m 15 2>/dev/null | head -24'
 # system_server must follow zygote (the original system_rescue.sh restarts the radio after 2 minutes without
 # it). If it does not come within 240 s, the zygote threads and the recent framework log are recorded.
 SYSTEM_SERVER = (
     r'n=0; until [ -n "$(pidof system_server)" ] || [ $n -ge 240 ]; do sleep 1; n=$((n+1)); done; '
-    r'echo K3_SS_WAIT $n $(cut -d" " -f1 /proc/uptime) $(pidof system_server); '
+    r'dmesg -n 1; echo K3_SS_WAIT $n $(cut -d" " -f1 /proc/uptime) $(pidof system_server); dmesg -n 8; '
     r'if [ -z "$(pidof system_server)" ]; then z=$(pidof zygote64); echo K3_ZDIAG begin $z; '
     r'for t in /proc/$z/task/*; do echo K3_ZT $(cut -d" " -f3 $t/stat) $(cut -d" " -f1 $t/syscall) '
     r'$(cat $t/wchan) $(cat $t/comm); done; '
@@ -76,41 +80,49 @@ SYSTEM_SERVER = (
     r'timeout 60 debuggerd -b $z | head -250; echo K3_ZDIAG end; fi'
 )
 BOOTED = (r'until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 1; done; '
-          r'echo K3_BOOTDONE $(cut -d" " -f1 /proc/uptime) $(getprop sys.boot.reason)')
+          r'dmesg -n 1; echo K3_BOOTDONE $(cut -d" " -f1 /proc/uptime) $(getprop sys.boot.reason); dmesg -n 8')
 REBOOT = r'sleep 5; echo K3_REBOOT $(cut -d" " -f1 /proc/uptime); reboot'
 # DMA path of the eMMC model (dma-coherent under KVM): 64 MiB written, read back from the device after the
 # page cache is dropped, and again after every guest restart; /system and /vendor are covered by dm-verity.
 DMA_FILE = '/data/local/tmp/k3-dma.bin'
 DMA_WRITE = (f'dd if=/dev/urandom of={DMA_FILE} bs=1048576 count=64 2>/dev/null; sync; '
              f'a=$(sha256sum {DMA_FILE} | cut -d" " -f1); echo 3 > /proc/sys/vm/drop_caches; '
-             f'b=$(sha256sum {DMA_FILE} | cut -d" " -f1); echo K3_DMA write $a $b')
-DMA_READ = (f'echo 3 > /proc/sys/vm/drop_caches; echo K3_DMA reboot $(sha256sum {DMA_FILE} | cut -d" " -f1)')
+             f'b=$(sha256sum {DMA_FILE} | cut -d" " -f1); dmesg -n 1; echo K3_DMA write $a $b; dmesg -n 8')
+DMA_READ = (f'echo 3 > /proc/sys/vm/drop_caches; d=$(sha256sum {DMA_FILE} | cut -d" " -f1); '
+            f'dmesg -n 1; echo K3_DMA reboot $d; dmesg -n 8')
+
+
+def quiet(probe):
+    """The probe's output part with the console kept free of kernel messages."""
+    return QUIET + probe + LOUD
 
 
 def commands(phase, reboots=0, final_reboot=False):
     """Console probes in order. p4 repeats boot_completed and framework probes after each of `reboots` guest
     restarts (the original 'reboot' command, PMIC watchdog of the ADI model); `final_reboot` restarts the guest
     once more at the end, which stops a --guest-reset stop run with a cleanly unmounted disk."""
-    probes = [IRQ + '; sleep 3; ' + IRQ]
+    probes = [quiet(IRQ + '; sleep 3; ' + IRQ)]
     if phase != 'p1':
-        probes += [ELF32, 'cat /proc/mounts | grep -E "dm-|mmcblk0"; ' + SERVICES, TOP + '; ' + EMMC_READ]
+        probes += [quiet(ELF32), quiet('cat /proc/mounts | grep -E "dm-|mmcblk0"; ' + SERVICES),
+                   quiet(TOP) + '; ' + EMMC_READ]
     if phase in ('p3', 'p4'):
         probes.append('until [ "$(getprop init.svc.surfaceflinger)" = running ]; do sleep 2; done; '
-                      'sleep 5; ' + SERVICES + '; ' + BOOTANIM + '; ' + IRQ)
-        probes.append('sleep 10; ' + SERVICES + '; ' + BOOTANIM + '; dumpsys SurfaceFlinger --list | head -25')
+                      'sleep 5; ' + quiet(SERVICES + '; ' + BOOTANIM + '; ' + IRQ))
+        probes.append('sleep 10; ' + quiet(SERVICES + '; ' + BOOTANIM + '; dumpsys SurfaceFlinger --list | head -25'))
         probes.append(SYSTEM_SERVER)
-        probes.append(TOP)
+        probes.append(quiet(TOP))
     if phase == 'p4':
         for boot in range(reboots + 1):
             if boot:
                 probes.append(SYSTEM_SERVER)
-            probes.append(BOOTED + '; ' + FRAMEWORK)
-            probes.append('sleep 10; ' + FRAMEWORK)
+            probes.append(BOOTED + '; ' + quiet(FRAMEWORK))
+            probes.append('sleep 10; ' + quiet(FRAMEWORK))
             if reboots:
                 probes.append(DMA_READ if boot else DMA_WRITE)
             if boot < reboots or final_reboot:
                 probes.append(REBOOT)
     if phase != 'p1' and not final_reboot:
+        probes.append(quiet(IRQ))                 # timer ticks of every vCPU over the whole probe sequence
         probes.append(FINISHED)
     return probes
 
@@ -219,7 +231,7 @@ def evaluate(phase, smp, result, console, screens, plan=None):
         if re.search(r'Kernel panic|Unhandled fault|Synchronous External Abort|Unable to handle kernel|'
                      r'SError Interrupt|rcu_sched detected stalls|KVM_EXIT_FAIL_ENTRY|Failed to put registers|'
                      r'KVM unable to emulate|timed out sending r/w cmd|^\s*Err:\s*[1-9]|Reboot failed|'
-                     r'Unable to restart system|verity.*corrupt|EXT4-fs error', line, re.I):
+                     r'Unable to restart system|verity: .* block \d+ is corrupted|EXT4-fs error', line, re.I):
             errors.append(line[:220])
     if result.get('guest_stopped') and not plan['final_reboot']:
         errors.append(f'the guest restarted itself and stopped the run: {result["guest_stopped"]}')
