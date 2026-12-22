@@ -39,6 +39,36 @@ BOOTANIM_ON = BOOTANIM_OFF.replace(BOOTANIM_LINE, b'#' + BOOTANIM_LINE[1:])
 require(BOOTANIM_OFF.count(BOOTANIM_LINE) == 1 and len(BOOTANIM_ON) == len(BOOTANIM_OFF), 'unexpected W-47 B rc')
 
 
+# A10_EMU_KVM_GICV3 software Keymaster 4.0 (Emulation/guest/k706_keymaster.c): the original vendor HAL needs the
+# Trusty TEE, which is not modelled (A10_EMU quiet-services keeps it stopped). Without any keymaster, keystore never
+# registers android.security.keystore and under KVM system_server dies at boot phase 600 in TrustManagerService.
+# Two new vendor files in the run overlay; their mode, owner and SELinux label are those of the original HAL's.
+KEYMASTER_PROGRAM = 'k706-keymaster'
+KEYMASTER_BINARY = '/bin/hw/k706-keymaster'
+KEYMASTER_RC = '/etc/init/k706-kvm-keymaster.rc'
+KEYMASTER_TEMPLATES = {
+    KEYMASTER_BINARY: ('/bin/hw/android.hardware.keymaster@4.0-unisoc.service', 0o100755, 0, 2000,
+                       'u:object_r:hal_keymaster_unisoc_exec:s0'),
+    KEYMASTER_RC: ('/etc/init/android.hardware.keymaster@4.0-unisoc.service.rc', 0o100644, 0, 0,
+                   'u:object_r:vendor_configs_file:s0'),
+}
+KEYMASTER_RC_TEXT = (
+    '# K706 NEXT A10_EMU_KVM_GICV3: testbench only, not part of the original firmware. The original keymaster\n'
+    '# (vendor.unisoc.keymaster-4-0) needs the Trusty TEE, which is not modelled (A10_EMU quiet-services keeps it\n'
+    '# stopped). k706-keymaster registers the software Keymaster 4.0 of the original /vendor/lib64/libkeymaster4.so\n'
+    '# as android.hardware.keymaster@4.0::IKeymasterDevice/default with SecurityLevel::SOFTWARE: keys are not\n'
+    '# hardware-backed.\n'
+    'service vendor.k706.keymaster-4-0 /vendor/bin/hw/k706-keymaster\n'
+    '    interface android.hardware.keymaster@4.0::IKeymasterDevice default\n'
+    '    class early_hal\n'
+    '    user system\n'
+    '    group system drmrpc\n')
+
+
+def keymaster_files(binary):
+    return ((KEYMASTER_BINARY, binary), (KEYMASTER_RC, KEYMASTER_RC_TEXT.encode('ascii')))
+
+
 def plan_bootanimation(content, enabled):
     require(content in (BOOTANIM_OFF, BOOTANIM_ON), f'{BOOTANIM_PATH}: not the A10_EMU bootanim-off rc')
     return BOOTANIM_ON if enabled else BOOTANIM_OFF
@@ -115,8 +145,9 @@ def plan_file(content, key, factor, inherited):
                       'offsets': [offset for offset, _ in sites]}
 
 
-def apply(overlay, settings, inherited, *, root, bootanimation=True):
-    """Only write newly created run overlays, never a backing or a reusable state."""
+def apply(overlay, settings, inherited, *, root, bootanimation=True, keymaster=None):
+    """Only write newly created run overlays, never a backing or a reusable state. `keymaster`: (binary, stamp) of
+    k706-keymaster, whose two vendor files are created unless the state already carries exactly them."""
     overlay = Path(overlay).resolve()
     require(overlay.parent == Path(root).resolve() and overlay.name.startswith('kvm3-') and
             overlay.suffix == '.qcow2' and overlay.stat().st_nlink == 1, 'not an isolated KVM run overlay')
@@ -158,6 +189,34 @@ def apply(overlay, settings, inherited, *, root, bootanimation=True):
         boot = {'path': '/vendor' + BOOTANIM_PATH, 'enabled': bool(bootanimation),
                 'property': f'{a.BOOTANIM_PROPERTY} ' + ('unset (original)' if bootanimation else '= 1 (W-47 B)'),
                 'before_sha256': digest(content), 'after_sha256': digest(wanted), 'changed_bytes': len(changed)}
+        keys = None
+        if keymaster is not None:
+            binary, stamp = keymaster
+            wanted_files = keymaster_files(binary)
+            present = []
+            for path, data in wanted_files:
+                try:
+                    present.append(digest(vendor.read(vendor.inode(vendor.lookup(path)))) == digest(data))
+                except ext4edit.Ext4Error:
+                    present.append(None)
+            if all(present):
+                records = [{'path': '/vendor' + path, 'created': False, 'sha256_after': digest(data)}
+                           for path, data in wanted_files]
+            else:
+                require(not any(item is not None for item in present), 'a different k706-keymaster is in the state')
+                require(vendor.writable, 'vendor partition of the state is read-only (shared blocks)')
+                records = a.create_vendor_files(vendor, wanted_files, KEYMASTER_TEMPLATES)
+                check = vendor.check()
+                require(check['ok'], f'vendor fails the consistency check after k706-keymaster: {check}')
+                for index, block in sorted(vendor.overlay.items()):
+                    if block != vendor.source(index):
+                        pos = vendor_position(index)
+                        require(pos not in writes, 'k706-keymaster block overlaps another change')
+                        writes[pos] = bytes(block)
+            records[1]['content'] = KEYMASTER_RC_TEXT
+            keys = {'files': records, 'program': a.program_record(stamp), 'security_level': 'SOFTWARE',
+                    'service': 'vendor.k706.keymaster-4-0',
+                    'interface': 'android.hardware.keymaster@4.0::IKeymasterDevice/default'}
     with tempfile.TemporaryDirectory(dir=overlay.parent) as tmp:
         raw = Path(tmp) / 'timing.raw'
         for pos, block in sorted(writes.items()):
@@ -172,6 +231,10 @@ def apply(overlay, settings, inherited, *, root, bootanimation=True):
         vendor, _, _ = logical_view(disk, 'vendor')
         require(digest(vendor.read(vendor.inode(vendor.lookup(BOOTANIM_PATH)))) == boot['after_sha256'],
                 'bootanimation rc read-back mismatch')
+        if keys is not None:
+            for record in keys['files']:
+                actual = vendor.read(vendor.inode(vendor.lookup(record['path'][len('/vendor'):])))
+                require(digest(actual) == record['sha256_after'], f"{record['path']}: read-back mismatch")
         # A partial write may allocate a full qcow2 cluster. Verify every
         # allocated guest byte outside the intended blocks against its parent.
         seen = set()
@@ -187,5 +250,5 @@ def apply(overlay, settings, inherited, *, root, bootanimation=True):
                     seen.add(pos)
             require(disk.read(start, size) == expected, 'unexpected change next to timing data')
         require(seen == writes.keys(), 'qemu-img map differs from intended timing changes')
-    return {'settings': chosen, 'files': files, 'bootanimation': boot, 'written_blocks': len(writes),
-            'verified': True}
+    return {'settings': chosen, 'files': files, 'bootanimation': boot, 'keymaster': keys,
+            'written_blocks': len(writes), 'verified': True}

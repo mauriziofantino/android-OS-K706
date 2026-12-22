@@ -611,9 +611,11 @@ class StockRun:
                     # load_state already verified all backing layers. Never re-use a writable overlay.
                     self.overlay = K706_RUNS / overlay_name
                     emmc.qemu_img('create', '-f', 'qcow2', '-F', 'qcow2', '-b', self.state['image'], self.overlay)
-                    result['kvm_timing'] = kvm_timing.apply(self.overlay, self.adapt_settings,
-                                                           self.inherited, root=K706_RUNS,
-                                                           bootanimation=self.kvm_bootanimation)
+                    from Emulation.guest import build as guest_build
+                    result['kvm_timing'] = kvm_timing.apply(
+                        self.overlay, self.adapt_settings, self.inherited, root=K706_RUNS,
+                        bootanimation=self.kvm_bootanimation,
+                        keymaster=guest_build.portable_program(kvm_timing.KEYMASTER_PROGRAM))
                     result['adaptations'] = {'configuration': self.configuration,
                                              'adaptations': list(self.adaptations), 'via_state': self.state['name']}
                 elif self.from_state:

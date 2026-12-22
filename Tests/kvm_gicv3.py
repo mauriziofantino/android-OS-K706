@@ -151,6 +151,30 @@ class KvmContracts(unittest.TestCase):
         for absent in ('RNDADDTOENTCNT', 'RNDCLEARPOOL', 'RNDZAPENTCNT', '/dev/urandom'):
             self.assertNotIn(absent, source)
 
+    def test_software_keymaster_service_is_the_vendor_one_at_software_level(self):
+        self.assertEqual('k706_keymaster.c', guest.PROGRAMS[kvm_timing.KEYMASTER_PROGRAM])
+        self.assertEqual({'libc.so', 'libdl.so'}, set(guest.DYNAMIC[kvm_timing.KEYMASTER_PROGRAM]))
+        for flag in ('-pie', '--dynamic-linker', '/system/bin/linker64', '--no-undefined'):
+            self.assertIn(flag, guest.DYNAMIC_LINK_FLAGS)
+        source = (ROOT / 'Emulation/guest/k706_keymaster.c').read_text()
+        for needle in ('_ZN9keymaster4V4_02ng21CreateKeymasterDeviceEN7android8hardware9keymaster4V4_013SecurityLevelE',
+                       '#define SECURITY_LEVEL_SOFTWARE 0u', 'device = create(SECURITY_LEVEL_SOFTWARE);',
+                       'symbol("libkeymaster4.so", CREATE)', 'string_init(name, "default", 7);',
+                       'status = register_service(device, name);', 'configure(1, 1);', 'join();',
+                       '__libc_init(raw_args, 0, main, structors);'):
+            self.assertIn(needle, source)
+        self.assertNotIn('TRUSTED_ENVIRONMENT', source.split('*/', 1)[1])     # never claims a TEE
+        rc = kvm_timing.KEYMASTER_RC_TEXT
+        for needle in ('service vendor.k706.keymaster-4-0 /vendor/bin/hw/k706-keymaster\n',
+                       '    interface android.hardware.keymaster@4.0::IKeymasterDevice default\n',
+                       '    class early_hal\n', '    user system\n', 'not part of the original firmware'):
+            self.assertIn(needle, rc)
+        self.assertTrue(all(line.startswith('#') for line in rc.splitlines()[:5]))
+        binary, rc_file = kvm_timing.keymaster_files(b'\x7fELF')
+        self.assertEqual(('/bin/hw/k706-keymaster', '/etc/init/k706-kvm-keymaster.rc'), (binary[0], rc_file[0]))
+        self.assertEqual(('/bin/hw/android.hardware.keymaster@4.0-unisoc.service', 0o100755, 0, 2000,
+                          'u:object_r:hal_keymaster_unisoc_exec:s0'), kvm_timing.KEYMASTER_TEMPLATES[binary[0]])
+
     def test_entropy_source_and_pmic_watchdog_models(self):
         uart = (ROOT / 'Emulation/QEMU/src/hw/char/sprd_uart.c').read_text()
         tick = uart.split('static void sprd_uart_entropy_tick(void *opaque)', 1)[1].split('\n}\n', 1)[0]
@@ -656,6 +680,29 @@ class ExportTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'unexpected inherited'):
                         kvm_timing.apply(disk, {}, {}, root=base)
         self.assertTrue(kvm.verify_bundle(self.bundle)['hashed_all_layers'])
+
+    def test_software_keymaster_files_in_a_disposable_overlay(self):
+        tmp = ROOT / 'Local/tmp'
+        tmp.mkdir(parents=True, exist_ok=True)
+        program = guest.portable_program(kvm_timing.KEYMASTER_PROGRAM)
+        with tempfile.TemporaryDirectory(dir=tmp) as directory:
+            base = Path(directory)
+            disk = base / 'kvm3-test-keymaster.qcow2'
+            emmc.overlay_on(disk, self.top)
+            result = kvm_timing.apply(disk, {}, dict.fromkeys(kvm_timing.SITES, 20), root=base, keymaster=program)
+            keys = result['keymaster']
+            self.assertEqual([True, True], [item['created'] for item in keys['files']])
+            self.assertEqual(program[1]['sha256'], keys['files'][0]['sha256_after'])
+            self.assertEqual('u:object_r:hal_keymaster_unisoc_exec:s0', keys['files'][0]['selinux'])
+            self.assertEqual('SOFTWARE', keys['security_level'])
+            self.assertGreater(result['written_blocks'], 4)
+            from contextlib import closing
+            from Emulation import datafs
+            with closing(datafs.Qcow2(disk)) as image:
+                vendor, _, _ = kvm_timing.logical_view(image, 'vendor')
+                self.assertTrue(vendor.check()['ok'])
+                rc = vendor.read(vendor.inode(vendor.lookup(kvm_timing.KEYMASTER_RC)))
+                self.assertEqual(kvm_timing.KEYMASTER_RC_TEXT.encode('ascii'), rc)
 
 
 if __name__ == '__main__':

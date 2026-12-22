@@ -28,7 +28,22 @@ PROGRAMS = {
     'k706-sockbuf': 'k706_sockbuf.c',            # W-39 C: net.core.wmem_default before /init, and its probe
     'k706-touchd': 'k706_touchd.c',              # demo: testbench touch bridge UART -> uinput touch + keys
     'k706-entropy': 'k706_entropy.c',            # KVM: host random bytes (testbench UART) -> RNDADDENTROPY
+    'k706-keymaster': 'k706_keymaster.c',        # KVM: software Keymaster 4.0 HAL of the original libkeymaster4.so
 }
+# Dynamic bionic executables (the others are static, freestanding): built for Android 10 without its C library.
+# At link time ld.lld sees stub libraries with these names and symbols; at run time /system/bin/linker64 loads the
+# guest's own libc.so and libdl.so.
+DYNAMIC = {
+    'k706-keymaster': {'libc.so': ('__libc_init', 'open', 'write', 'close'),
+                       'libdl.so': ('dlopen', 'dlsym', 'dlerror')},
+}
+DYNAMIC_COMPILE_FLAGS = ['--target=aarch64-linux-android29', '-O2', '-fPIE', '-ffreestanding', '-fno-builtin',
+                         '-fno-stack-protector', '-fno-asynchronous-unwind-tables', '-mgeneral-regs-only', '-Wall',
+                         '-Werror']
+DYNAMIC_LINK_FLAGS = ['-m', 'aarch64linux', '-pie', '--dynamic-linker', '/system/bin/linker64', '-z', 'now', '-z',
+                      'relro', '-z', 'noexecstack', '--hash-style=both', '--build-id=none', '-e', '_start',
+                      '--no-undefined', '--as-needed']
+INTERPRETER = b'/system/bin/linker64\0'
 COMPILE_FLAGS = ['--target=aarch64-linux-gnu', '-O2', '-ffreestanding', '-fno-builtin', '-fno-stack-protector',
                  '-fno-pic', '-fno-asynchronous-unwind-tables', '-mgeneral-regs-only', '-Wall', '-Werror',
                  '-ffile-prefix-map=' + str(HERE) + '=.']
@@ -83,8 +98,13 @@ def build(name, force=False):
             if stamp.get('source_sha256') == source_digest and stamp.get('sha256') == sha256(output.read_bytes()):
                 return stamp
         raise
+    dynamic = DYNAMIC.get(name)
+    compile_flags = DYNAMIC_COMPILE_FLAGS if dynamic else COMPILE_FLAGS[:-1]
+    link_flags = DYNAMIC_LINK_FLAGS if dynamic else LINK_FLAGS
     identity = {'program': name, 'source': f'Emulation/guest/{PROGRAMS[name]}', 'source_sha256': source_digest,
-                'compiler': version, 'compile_flags': COMPILE_FLAGS[:-1], 'link_flags': LINK_FLAGS}
+                'compiler': version, 'compile_flags': compile_flags, 'link_flags': link_flags}
+    if dynamic:
+        identity['needed'] = sorted(dynamic)
     if output.is_file() and stamp_path.is_file() and not force:
         stamp = json.loads(stamp_path.read_text(encoding='utf-8'))
         if all(stamp.get(key) == value for key, value in identity.items()) and \
@@ -93,15 +113,36 @@ def build(name, force=False):
     OUTPUT.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
     obj = OUTPUT / f'{name}.o'
-    for argv in ([str(clang), *COMPILE_FLAGS, '-c', str(source), '-o', str(obj)],
-                 [str(lld), *LINK_FLAGS, str(obj), '-o', str(output)]):
+    steps = []
+    stubs = []
+    if dynamic:
+        for library, symbols in sorted(dynamic.items()):
+            stub_source = OUTPUT / f'{name}-stub-{library}.c'
+            stub_obj, stub = stub_source.with_suffix('.o'), OUTPUT / f'{name}-stub' / library
+            stub.parent.mkdir(parents=True, exist_ok=True)
+            stub_source.write_text(''.join(f'void {symbol}(void) {{}}\n' for symbol in symbols), encoding='ascii')
+            steps += [[str(clang), '--target=aarch64-linux-android29', '-fPIC', '-O2', '-c', str(stub_source), '-o',
+                       str(stub_obj)],
+                      [str(lld), '-m', 'aarch64linux', '-shared', '-soname', library, '--build-id=none', str(stub_obj),
+                       '-o', str(stub)]]
+            stubs.append(stub)
+    steps += [[str(clang), *compile_flags, '-c', str(source), '-o', str(obj)],
+              [str(lld), *link_flags, str(obj), *map(str, stubs), '-o', str(output)]]
+    for argv in steps:
         done = subprocess.run(argv, capture_output=True, text=True, timeout=300)
         if done.returncode:
             raise BuildError(f'{Path(argv[0]).name} failed ({done.returncode}): {done.stderr.strip()[:2000]}')
     obj.unlink()
+    for stub in stubs:
+        for leftover in (stub, OUTPUT / f'{name}-stub-{stub.name}.c', OUTPUT / f'{name}-stub-{stub.name}.o'):
+            leftover.unlink(missing_ok=True)
+    if stubs:
+        stubs[0].parent.rmdir()
     data = output.read_bytes()
     if data[:4] != b'\x7fELF' or data[4] != 2 or int.from_bytes(data[18:20], 'little') != 183:
         raise BuildError(f'{output} is not a 64-bit AArch64 ELF program')
+    if dynamic and (int.from_bytes(data[16:18], 'little') != 3 or INTERPRETER not in data):
+        raise BuildError(f'{output} is not a position-independent bionic executable')
     stamp = dict(identity, path=str(output), bytes=len(data), sha256=sha256(data),
                  compiler_path=str(clang), build_s=round(time.monotonic() - started, 2),
                  utc=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
