@@ -789,7 +789,10 @@ def previous_ok(entries, settings, stage):
     return PREVIOUS[stage] in passed
 
 
-DOCUMENTATION = re.compile(r'Documentation/.+|[^/]+\.md')
+# Files that cannot change a run: documentation, the read-only viewer (and its tests) and the wrapper that starts
+# watch for a person at the monitor (its settings are still checked against the p4 below).
+OUTSIDE_THE_RUN = re.compile(r'Documentation/.+|[^/]+\.md|Scripts/cm3588_viewer\.py|Tests/cm3588_viewer\.py|'
+                             r'Scripts/radio\.sh')
 
 
 def changed_files(commit, head):
@@ -800,14 +803,15 @@ def changed_files(commit, head):
 
 
 def watch_gate(entries, settings):
-    """watch: a passing p4 chain with these settings, on this commit or on one that differs from it only in
-    documentation (a commit that records results does not ask for the chain again)."""
+    """watch: a passing p4 chain with these settings, on this commit or on one that differs from it only in files
+    outside the run (OUTSIDE_THE_RUN: a commit that records results or changes the viewer does not ask for the
+    chain again)."""
     entries = list(entries)
     commits = {(row.get('parameters') or {}).get('commit') for _, row in entries} - {None}
     for commit in sorted(commits):
         if commit != settings['commit']:
             changed = changed_files(commit, settings['commit'])
-            if changed is None or not all(DOCUMENTATION.fullmatch(name) for name in changed):
+            if changed is None or not all(OUTSIDE_THE_RUN.fullmatch(name) for name in changed):
                 continue
         if previous_ok(entries, dict(settings, commit=commit), 'watch'):
             return True
@@ -881,7 +885,7 @@ def main(argv=None):
     print(f'{kvm.PROFILE}: {folder}', flush=True)
     if args.phase == 'watch':
         kvm.require(watch_gate(reports(), settings), 'watch: first pass p4 with the same settings, on this commit '
-                    'or one that differs from it only in documentation')
+                    'or one that differs from it only in documentation or the viewer')
     elif args.phase != 'preflight':
         kvm.require(previous_ok(reports(), settings, args.phase), f'first pass {PREVIOUS[args.phase]} with matching settings')
     try:

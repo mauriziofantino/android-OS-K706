@@ -27,6 +27,10 @@ Branch only, not merged into `main`. Details and numbers in `Documentation/CM358
   `bash Scripts/cm3588.sh stop` (`stock.py --stop-file`, KVM only) or `--seconds` (default 4 h); report status
   DONE/FAIL, never PASS; each session writes only its own new run overlay, so the next one starts again from the
   unchanged state.
+- `Scripts/radio.sh start|stop|restart|status|viewer` for a person at the CM3588's monitor (watch in the background
+  plus the viewer); viewer `--screen-only` (key S): only the radio's screen, scaled to the monitor; `--launch` picks
+  an interpreter with Tk, Pillow and gi; the picture of a stopped VM is cleared. Commits that change only
+  documentation, the viewer or `radio.sh` keep the watch gate of the last p4.
 - Console tap: opt-in `Await` items (`stock.py --console-await`) and sequential mode (`--console-done`), used by
   the KVM probes only; `Scripts/cm3588.py` p4 `--reboots N`,
   `--save-state`, `--tap X,Y`, per-boot table with launcher time, VNC tap/back interaction test, input-path and

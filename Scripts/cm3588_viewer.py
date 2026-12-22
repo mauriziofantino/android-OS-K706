@@ -15,8 +15,13 @@ threads pinned on 4-7. Standard library and tkinter; Pillow when present.
 
 From SSH on the CM3588:
     python3 Scripts/cm3588_viewer.py --launch     find the desktop session, start detached
+    python3 Scripts/cm3588_viewer.py --launch --screen-only    only the radio's screen, filling the monitor
     python3 Scripts/cm3588_viewer.py --stop
-Keys: F11 full screen, Esc window, R replay at guest-time pace, + / - replay speed, L live, O rotation, Q quit.
+Keys: F11 full screen, Esc window, S radio screen only / dashboard, R replay at guest-time pace, + / - replay speed,
+L live, O rotation, Q quit.
+--launch starts the viewer with an interpreter that has Tk and Pillow (any scale; Tk alone only shrinks by whole
+factors) and, where possible, gi (the screen is kept on); /usr/bin/python3 when the python3 on PATH lacks them.
+The picture of a VM that has stopped is cleared: a new session never starts on the previous one's last frame.
 
 The K706 panel is a 720x1280 portrait panel mounted turned: QF composes the UI already rotated
 (persist.sys.qf.sf.hwrotation=90). A portrait scan-out is therefore shown turned 90 degrees
@@ -307,10 +312,14 @@ class VncClient(threading.Thread):
             except (OSError, ValueError, struct.error) as error:
                 self.state = f'{"disconnesso" if self.connected else "non disponibile"}: {error}'
             finally:
+                was_connected = self.connected
                 self.connected = False
                 sock, self.sock = self.sock, None
                 if sock is not None:
                     sock.close()
+                if was_connected:
+                    with self.lock:                     # the picture of a VM that has stopped is not kept
+                        self.resize(0, 0)
             self.stopping.wait(self.retry)
 
     def receive(self, count, into=None):
@@ -488,6 +497,8 @@ class Viewer:
         self.problem = None
         self.closing = False
         self.layout = None
+        self.screen_only = bool(getattr(args, 'screen_only', False))
+        self.picture = None                     # (size, offset) of the last picture drawn, for the status file
         self.vnc = None
         if args.vnc != 'none':
             host, _, display = args.vnc.rpartition(':')
@@ -513,7 +524,8 @@ class Viewer:
                             ('<R>', self.start_replay), ('<l>', self.go_live), ('<L>', self.go_live),
                             ('<plus>', self.faster), ('<KP_Add>', self.faster),
                             ('<minus>', self.slower), ('<KP_Subtract>', self.slower),
-                            ('<o>', self.cycle_rotation), ('<O>', self.cycle_rotation)):
+                            ('<o>', self.cycle_rotation), ('<O>', self.cycle_rotation),
+                            ('<s>', self.toggle_screen_only), ('<S>', self.toggle_screen_only)):
             self.root.bind(key, action)
         self.root.protocol('WM_DELETE_WINDOW', self.quit)
         signal.signal(signal.SIGTERM, self.on_signal)
@@ -536,6 +548,7 @@ class Viewer:
         tk = self.tk
         header = tk.Frame(self.root, bg=BACKGROUND)
         header.pack(fill='x', padx=16, pady=(12, 6))
+        self.header = header
         titles = tk.Frame(header, bg=BACKGROUND)
         titles.pack(side='left', fill='x', expand=True)
         tk.Label(titles, text='Radio ROCO K706 · Android 10 su CM3588 (KVM + GICv3)', font=self.fonts['title'],
@@ -598,12 +611,35 @@ class Viewer:
         self.console.tag_configure('note', foreground=DIM)
 
     def arrange(self):
-        layout = 'screen' if self.frame is not None else 'console'
+        layout = 'radio' if self.screen_only else 'screen' if self.frame is not None else 'console'
         if layout == self.layout:
             return
-        self.layout = layout
+        previous, self.layout = self.layout, layout
         for widget in (self.screen, self.milestone_box, self.console_box):
             widget.pack_forget()
+        if layout == 'radio':
+            # only the radio's screen, on black, as large as the monitor allows
+            self.header.pack_forget()
+            self.footer.pack_forget()
+            self.body.pack_configure(padx=0, pady=0)
+            self.right.grid_remove()
+            self.body.columnconfigure(0, weight=1, uniform='')
+            self.body.columnconfigure(1, weight=0, uniform='')
+            self.left.grid_configure(columnspan=2, padx=0)
+            for widget in (self.root, self.body, self.left):
+                widget.configure(bg='black')
+            self.screen.pack(in_=self.left, fill='both', expand=True)
+            self.render()
+            return
+        if previous == 'radio':
+            self.body.pack_forget()
+            self.header.pack(fill='x', padx=16, pady=(12, 6))
+            self.footer.pack(side='bottom', fill='x')
+            self.body.pack(fill='both', expand=True, padx=16, pady=(0, 10))
+            self.left.grid_configure(columnspan=1, padx=(0, 10))
+            self.right.grid()
+            for widget in (self.root, self.body, self.left):
+                widget.configure(bg=BACKGROUND)
         if layout == 'screen':
             self.body.columnconfigure(0, weight=3, uniform='columns')
             self.body.columnconfigure(1, weight=2, uniform='columns')
@@ -615,6 +651,10 @@ class Viewer:
             self.body.columnconfigure(1, weight=2, uniform='columns')
             self.console_box.pack(in_=self.left, fill='both', expand=True)
             self.milestone_box.pack(in_=self.right, fill='x')
+
+    def toggle_screen_only(self, event=None):
+        self.screen_only = not self.screen_only
+        self.arrange()
 
     # ---- console ---------------------------------------------------------------------------------------
     def current_log(self):
@@ -685,6 +725,12 @@ class Viewer:
 
     # ---- screen ----------------------------------------------------------------------------------------
     def pump_screen(self, now):
+        if self.vnc is not None and not self.vnc.connected and self.frame is not None:
+            self.frame, self.photo = None, None             # the VM stopped: no picture of it stays on screen
+            self.shown_version = -1
+            self.arrange()
+            self.render()
+            return
         if self.vnc is None or self.vnc.version == self.shown_version or now - self.last_render < 0.1:
             return
         snapshot = self.vnc.snapshot()
@@ -697,6 +743,14 @@ class Viewer:
 
     def render(self):
         if self.frame is None:
+            self.picture = None
+            self.screen.delete('all')
+            if self.layout == 'radio':                      # what the monitor shows while there is no picture
+                connected = self.vnc is not None and self.vnc.connected
+                note = ('Radio K706 · avvio…' if connected else
+                        'Radio K706 spenta · in attesa della VM (bash Scripts/radio.sh start)')
+                self.screen.create_text(self.screen.winfo_width() // 2, self.screen.winfo_height() // 2,
+                                        text=note, fill=DIM, font=self.fonts['sub'])
             return
         width, height, data = self.frame
         area_w, area_h = self.screen.winfo_width(), self.screen.winfo_height()
@@ -724,6 +778,7 @@ class Viewer:
             target = (width // factor, height // factor)
         self.scale = scale
         self.offset = ((area_w - target[0]) // 2, (area_h - target[1]) // 2)
+        self.picture = (list(target), list(self.offset))
         self.screen.delete('all')
         self.screen.create_image(*self.offset, image=self.photo, anchor='nw')
 
@@ -846,6 +901,8 @@ class Viewer:
                        'screen': [self.root.winfo_screenwidth(), self.root.winfo_screenheight()],
                        'focus': self.focus()},
             'display': os.environ.get('DISPLAY'), 'layout': self.layout,
+            'picture': None if self.picture is None else {'size': self.picture[0], 'offset': self.picture[1]},
+            'pillow': self.Image is not None, 'python': sys.executable,
             'console': str(self.follower.path) if self.follower.path else None, 'lines': len(log.lines),
             'replay': None if self.replay is None else {'speed': self.speed, 'done': self.replay.done},
             'milestones': {label: hit[0] for label, hit in log.reached.items()}, 'errors': len(log.errors),
@@ -906,6 +963,30 @@ class Viewer:
 
 
 # ---- process handling ------------------------------------------------------------------------------------
+VIEWER_MODULES = ('import tkinter\nfrom PIL import Image, ImageTk\ntry:\n    import gi\n    print(2)\n'
+                  'except ImportError:\n    print(1)\n')
+
+
+def viewer_python(candidates=None, probe=None):
+    """The interpreter for the viewer: one with Tk and Pillow's ImageTk, preferring one that also has gi (the
+    screen is kept on). The python3 on PATH can be another installation (conda) without them."""
+    candidates = candidates or [sys.executable, '/usr/bin/python3']
+    probe = probe or (lambda python: subprocess.run([python, '-c', VIEWER_MODULES], capture_output=True,
+                                                    text=True, timeout=30))
+    best = None
+    for python in dict.fromkeys(candidates):
+        if not python or not Path(python).exists():
+            continue
+        try:
+            done = probe(python)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        score = int(done.stdout.strip() or 0) if done.returncode == 0 and done.stdout.strip().isdigit() else 0
+        if score and (best is None or score > best[0]):
+            best = (score, python)
+    return best[1] if best else sys.executable
+
+
 def session_environment(display):
     """DISPLAY, XAUTHORITY and the session bus of the desktop of this user, for a start from SSH."""
     runtime = Path(f'/run/user/{os.getuid()}')
@@ -948,8 +1029,9 @@ def launch(paths, argv, display, settle=5.0):
     paths.logs.mkdir(parents=True, exist_ok=True)
     replaced = stop_viewer(paths)
     forwarded = [item for item in argv if item != '--launch']
+    python = viewer_python()
     with paths.viewer_log.open('ab') as log:
-        child = subprocess.Popen([sys.executable, '-B', str(Path(__file__).resolve()), *forwarded],
+        child = subprocess.Popen([python, '-B', str(Path(__file__).resolve()), *forwarded],
                                  cwd=paths.root, env=session_environment(display), stdin=subprocess.DEVNULL,
                                  stdout=log, stderr=log, start_new_session=True)
     deadline = time.monotonic() + settle
@@ -963,7 +1045,7 @@ def launch(paths, argv, display, settle=5.0):
         if status.get('pid') == child.pid and status['window']['mapped']:
             break
     alive = child.poll() is None
-    print(json.dumps({'pid': child.pid, 'alive': alive, 'replaced': replaced, 'display': display,
+    print(json.dumps({'pid': child.pid, 'alive': alive, 'replaced': replaced, 'display': display, 'python': python,
                       'status': status if status and status.get('pid') == child.pid else None}, indent=1))
     return 0 if alive else 1
 
@@ -975,6 +1057,8 @@ def cli(argv=None):
     parser.add_argument('--vnc', default='127.0.0.1:0', help="QEMU VNC display HOST:N, or 'none'")
     parser.add_argument('--replay', action='store_true', help='start by replaying the transcript at guest time')
     parser.add_argument('--window', action='store_true', help='start in a window instead of full screen')
+    parser.add_argument('--screen-only', action='store_true',
+                        help="only the radio's screen, as large as the monitor allows (key S switches)")
     parser.add_argument('--cpus', default='0-3', help="host CPUs for the viewer, or 'all'")
     parser.add_argument('--no-inhibit', action='store_true', help='let the desktop blank the screen')
     parser.add_argument('--exit-after', type=float, default=0, help='close after this many seconds (tests)')

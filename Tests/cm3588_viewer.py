@@ -241,6 +241,75 @@ class VncClientTest(unittest.TestCase):
         finally:
             client.stop()
 
+    def test_frame_of_a_stopped_vm_is_not_kept(self):
+        listener = socket.create_server(('127.0.0.1', 0))
+        port = listener.getsockname()[1]
+        sent = threading.Event()
+        close = threading.Event()
+
+        def serve():
+            link, _ = listener.accept()
+            with link:
+                link.sendall(b'RFB 003.008\n')
+                link.recv(12)
+                link.sendall(b'\x01\x01')
+                link.recv(1)
+                link.sendall(struct.pack('>I', 0))
+                link.recv(1)
+                link.sendall(struct.pack('>HH', 2, 1) + bytes(16) + struct.pack('>I', 0))
+                received = b''
+                while len(received) < 20 + 16 + 10:                  # pixel format, encodings, first request
+                    received += link.recv(64)
+                link.sendall(struct.pack('>BxH', 0, 1) + struct.pack('>HHHHi', 0, 0, 2, 1, 0) + bytes(range(8)))
+                sent.set()
+                close.wait(10)                                      # then QEMU exits: the connection closes
+            listener.close()
+
+        threading.Thread(target=serve, daemon=True).start()
+        client = viewer.VncClient('127.0.0.1', port, retry=30, pace=0)
+        client.start()
+        try:
+            self.assertTrue(sent.wait(10))
+            for _ in range(100):
+                if client.snapshot():
+                    break
+                threading.Event().wait(0.05)
+            self.assertEqual((2, 1), client.snapshot()[:2])
+            close.set()
+            for _ in range(100):
+                if not client.connected:
+                    break
+                threading.Event().wait(0.05)
+            self.assertFalse(client.connected)
+            self.assertIsNone(client.snapshot())                    # nothing of the old session stays shown
+        finally:
+            client.stop()
+
+
+class LaunchTest(unittest.TestCase):
+    def test_interpreter_with_tk_and_pillow_is_chosen(self):
+        class Done:
+            def __init__(self, code, out):
+                self.returncode, self.stdout = code, out
+
+        answers = {'/conda/python3': Done(1, ''), '/usr/bin/python3': Done(0, '2\n'), '/other/python3': Done(0, '1\n')}
+        with tempfile.TemporaryDirectory() as folder:
+            pythons = []
+            for name in answers:
+                path = Path(folder) / name.strip('/').replace('/', '_')
+                path.write_text('')
+                pythons.append(str(path))
+            probes = dict(zip(pythons, answers.values()))
+            # conda python3 without Pillow is skipped; the one that also has gi wins over Tk and Pillow alone
+            self.assertEqual(pythons[1], viewer.viewer_python(pythons, probe=probes.get))
+            self.assertEqual(pythons[2], viewer.viewer_python([pythons[0], pythons[2]], probe=probes.get))
+            self.assertEqual(sys.executable, viewer.viewer_python([pythons[0]], probe=probes.get))
+            self.assertEqual(sys.executable, viewer.viewer_python([str(Path(folder) / 'absent')], probe=probes.get))
+
+    def test_screen_only_option(self):
+        self.assertTrue(viewer.cli(['--launch', '--screen-only']).screen_only)
+        self.assertFalse(viewer.cli([]).screen_only)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

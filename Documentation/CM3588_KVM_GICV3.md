@@ -216,15 +216,35 @@ A session that stays on for a person at the CM3588: the same KVM profile and set
 with `--identity auto`), the radio's screen and touch on the loopback VNC, and only console probes that report
 progress (`boot_completed`, launcher in front, identity digests). Nothing is tapped, restarted or ended for you.
 
+For a person at the CM3588's monitor, from SSH or a terminal of its desktop, `Scripts/radio.sh` does all of it:
+
+```bash
+cd /mnt/nvme/android-OS-K706
+bash Scripts/radio.sh start      # VM in the background (kvm3-clean-1) + only the radio's screen, full monitor
+bash Scripts/radio.sh restart    # stop, then start again from the unchanged disk state
+bash Scripts/radio.sh stop       # VM off (receipt written) and viewer closed
+bash Scripts/radio.sh status     # on or off, boot_completed and launcher times; 'viewer' reopens the screen
+```
+
+`K706_STATE=<state>` chooses another approved disk state; options after `start` go to `cm3588.sh watch`. The
+viewer opens before the VM boots, so the whole boot is seen, and shows a note while there is no picture. The same
+by hand:
+
 ```bash
 cd /mnt/nvme/android-OS-K706
 bash Scripts/cm3588.sh watch --state kvm3-clean-1     # launcher after about 1 min; without --state: approved disk
-python3 Scripts/cm3588_viewer.py --launch             # second terminal or SSH: screen, console, milestones
+python3 Scripts/cm3588_viewer.py --launch --screen-only    # second terminal or SSH; without: dashboard
 bash Scripts/cm3588.sh stop                           # or Ctrl+C in the first terminal
 ```
 
 - Gate: a passing p4 with the same settings (state, identity, RAM, CPUs, DPU rate…), on the same commit or on one
-  that differs from it only in documentation (`Documentation/`, `*.md`). Otherwise run the chain first.
+  that differs from it only in files outside the run (`Documentation/`, `*.md`, the viewer and its tests,
+  `Scripts/radio.sh`). Otherwise run the chain first.
+- Viewer: `--screen-only` (key S switches) shows only the radio's screen, scaled to the monitor (1280x720 to
+  1920x1080); the dashboard keeps console and boot milestones beside a smaller picture. `--launch` starts it with an
+  interpreter that has Tk, Pillow and gi (`/usr/bin/python3` on the CM3588): the `python3` of the conda
+  installation on PATH lacks Pillow, so the picture could only be shrunk by whole factors (640x360), and gi, so the
+  desktop blanked the monitor. The picture of a VM that has stopped is cleared, never shown again at the next start.
 - Input: a click on the picture in the viewer is a touch at that point (VNC pointer -> touch bridge ->
   `k706-touchd`). There is no HOME or BACK key: the back arrow of the QF status bar (top right) goes back.
 - End: Ctrl+C, `bash Scripts/cm3588.sh stop`, or `--seconds N` (default and maximum 14400 s). The launcher stops

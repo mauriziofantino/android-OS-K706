@@ -756,10 +756,24 @@ class KvmContracts(unittest.TestCase):
                                        settings))                              # a session does not use up the gate
         later = dict(settings, commit='b')
         for changed, allowed in ((['Documentation/CM3588_KVM_GICV3.md', 'CHANGELOG.md'], True),
+                                 (['Scripts/cm3588_viewer.py', 'Tests/cm3588_viewer.py', 'Scripts/radio.sh'], True),
                                  (['Documentation/CM3588_KVM_GICV3.md', 'Scripts/cm3588.py'], False),
+                                 (['Scripts/cm3588.sh'], False), (['Emulation/stock.py'], False),
                                  (['Tests/kvm_gicv3.md.py'], False), (None, False)):
             with self.subTest(changed=changed), mock.patch.object(ctl, 'changed_files', return_value=changed):
                 self.assertEqual(allowed, ctl.watch_gate(chain, later))
+
+    def test_radio_wrapper_only_starts_the_gated_watch(self):
+        script = (ROOT / 'Scripts' / 'radio.sh').read_text(encoding='utf-8')
+        self.assertNotIn('\r', script)
+        self.assertIn('setsid nohup bash Scripts/cm3588.sh watch --state "$STATE" "$@"', script)
+        self.assertIn('STATE="${K706_STATE:-kvm3-clean-1}"', script)
+        self.assertIn('Scripts/cm3588_viewer.py --launch --screen-only', script)
+        self.assertIn('bash Scripts/cm3588.sh stop', script)
+        # never a gated phase, a disk state written or the QEMU process signalled directly
+        for forbidden in ('cm3588.sh p4', 'cm3588.sh preflight', '--save-state', 'kill ', 'pkill'):
+            self.assertNotIn(forbidden, script)
+        self.assertTrue(ctl.OUTSIDE_THE_RUN.fullmatch('Scripts/radio.sh'))
 
     def test_timer_ticks_compared_within_one_boot(self):
         def irq(cpu0, cpu1):
