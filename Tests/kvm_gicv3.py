@@ -440,7 +440,7 @@ class KvmContracts(unittest.TestCase):
         repeated = ctl.make_command(ctl.cli(['p4', '--reboots', '2']), 'x.qcow2')
         typed = [repeated[i + 1] for i, arg in enumerate(repeated) if arg == '--console-cmd']
         self.assertEqual(2, sum(text.endswith('; reboot; sleep 3600') for text in typed))
-        self.assertEqual(3, sum(text.startswith(ctl.BOOTED) for text in typed))
+        self.assertEqual(3, sum(text.startswith(ctl.BOOTED + '; ' + ctl.LAUNCHED) for text in typed))
         self.assertEqual(3, typed.count(ctl.SYSTEM_SERVER))
         self.assertEqual((1, 2), (typed.count(ctl.DMA_WRITE), typed.count(ctl.DMA_READ)))
         self.assertLess(typed.index(ctl.DMA_WRITE), typed.index(ctl.DMA_READ))
@@ -479,7 +479,8 @@ class KvmContracts(unittest.TestCase):
                 '[    9.000000] c1 e2fsck: userdata: {check}\n'
                 "[   20.000000] c2 init: starting service 'zygote'...\n"
                 'K3_SS_WAIT 12 32.50 2122\n'
-                'K3_BOOTDONE 95.20 reboot,shell\n')
+                'K3_BOOTDONE 95.20 reboot,shell\n'
+                'K3_LAUNCHED 9 104.30\n')
         first = (boot.format(check='2446/3661824 files (0.6% non-contiguous), 297637/29276663 blocks') +
                  "[  120.000000] c0 init: Got shutdown_command 'reboot,' Calling HandlePowerctlMessage()\n"
                  '[  125.000000] c0 reboot: Restarting system\n')
@@ -488,6 +489,9 @@ class KvmContracts(unittest.TestCase):
         self.assertEqual(2, len(rows))
         self.assertEqual(['full', 'clean'], [row['userdata_check'] for row in rows])
         self.assertEqual([95.2, 95.2], [row['boot_completed_s'] for row in rows])
+        self.assertEqual([104.3, 104.3], [row['launcher_s'] for row in rows])
+        late = ctl.boot_table(first.replace('K3_LAUNCHED 9 104.30', 'K3_LAUNCHED 240 335.30'))
+        self.assertEqual([None], [row['launcher_s'] for row in late])             # never in front
         self.assertEqual(['reboot', None], [row['restart'] for row in rows])
         self.assertEqual('reboot,', rows[0]['shutdown_command'])
         self.assertEqual((512, 1.21, 20.0), (rows[0]['entropy']['credited_bits'], rows[0]['crng_init_s'],
@@ -502,7 +506,8 @@ class KvmContracts(unittest.TestCase):
         planned = ctl.evaluate('p4', 4, resets, first + second, {}, {'reboots': 1})
         self.assertEqual([], [error for error in planned['errors'] if 'restart' in error])
         for key in ('guest restarts through the PMIC watchdog', 'userdata clean after a guest restart',
-                    'entropy credited', 'CRNG ready before 30 s', 'boot_completed at each boot'):
+                    'entropy credited', 'CRNG ready before 30 s', 'boot_completed at each boot',
+                    'QF launcher at each boot'):
             self.assertTrue(planned['checks'][key], key)
         self.assertFalse(planned['checks']['eMMC DMA write, read-back and persistence'])     # no K3_DMA lines
         digest, other = 'a' * 64, 'b' * 64
@@ -579,7 +584,8 @@ class KvmContracts(unittest.TestCase):
             self.assertEqual('INCOMPLETE', report['status'])
             for key in ('guest ELF32', 'sys.boot_completed', 'launcher in front', 'SurfaceFlinger PID',
                         'system_server after zygote', 'boot_completed at each boot', 'entropy credited',
-                        'tap on the launcher starts an activity', 'HOME key returns to the launcher'):
+                        'tap on the launcher starts an activity', 'HOME key returns to the launcher',
+                        'QF launcher at each boot'):
                 self.assertFalse(report['checks'][key], key)
             self.assertEqual([], report['boots'])
 
