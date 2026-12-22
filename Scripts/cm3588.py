@@ -28,7 +28,7 @@ QEMU = BIN / 'qemu-k706-system-aarch64'
 IMG = BIN / 'qemu-img'
 # Host observation windows (maxima): p2..p4 end at MARKER once their last probe has run. From the approved
 # disk the first boot checks userdata in full (it was not cleanly unmounted); a clean KVM disk does not.
-SECONDS = {'p1': 60, 'p2': 300, 'p3': 600, 'p4': 2400}
+SECONDS = {'p1': 60, 'p2': 600, 'p3': 1200, 'p4': 3000}
 PREVIOUS = {'p1': 'preflight', 'p2': 'p1', 'p3': 'p2', 'p4': 'p3'}
 MARKER = 'K3_FINISHED'
 FINISHED = 'echo "K3_FIN""ISHED"'      # the typed text never contains MARKER, only the output does
@@ -374,9 +374,11 @@ def sample_host():
                 continue
             for task in (proc / 'task').iterdir():
                 fields = (task / 'stat').read_text().rsplit(')', 1)[1].split()
-                # utime + stime (clock ticks) and the host CPU it last ran on
+                call = (task / 'syscall').read_text().split()
+                # utime + stime (clock ticks), the host CPU it last ran on, its state and the system call it is in
+                # (29 with 0xae80 = KVM_RUN, 98 = futex, for instance the BQL; 'running' = in QEMU's own code)
                 threads[task.name] = [(task / 'comm').read_text().strip(), int(fields[11]) + int(fields[12]),
-                                      int(fields[36])]
+                                      int(fields[36]), fields[0], ' '.join(call[:1] + call[2:3])]
         except OSError:
             continue
     return {
@@ -400,7 +402,7 @@ def run_phase(args, folder):
         while child.poll() is None:
             print(json.dumps(sample_host()), file=host, flush=True)
             try:
-                child.wait(timeout=10)
+                child.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 pass
     wall = round(time.monotonic() - started, 3)
@@ -430,6 +432,7 @@ def run_phase(args, folder):
                   nisv=result.get('nisv'), nisv_emulated=result.get('nisv_emulated'),
                   guest_resets=result.get('guest_resets'), guest_stopped=result.get('guest_stopped'),
                   stopped_on_marker=result.get('stopped_on_marker'), kvm_entropy=result.get('kvm_entropy'),
+                  kvm_stats=result.get('kvm_stats'), kvm_stats_error=result.get('kvm_stats_error'),
                   last_guest_sample=result.get('samples', [])[-1:])
     return report
 

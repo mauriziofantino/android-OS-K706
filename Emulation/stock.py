@@ -475,6 +475,18 @@ class StockRun:
     def marker_ready(self):
         return self.demo_ready() if self.demo_snapshot is not None else self.stop_ready()
 
+    KVM_STATS = ('exits', 'mmio_exit_user', 'mmio_exit_kernel', 'wfi_exit_stat', 'wfe_exit_stat', 'irq_exits',
+                 'signal_exits', 'hvc_exit_stat', 'halt_successful_poll', 'halt_attempted_poll', 'halt_wakeup',
+                 'halt_poll_success_ns', 'halt_poll_fail_ns', 'halt_wait_ns')
+
+    def kvm_stats(self, vm):
+        """Cumulative KVM counters of each vCPU (QMP query-stats; read-only, KVM runs only)."""
+        rows = []
+        for record in vm.request('query-stats', target='vcpu'):
+            rows.append({item['name']: item['value'] for item in record.get('stats', [])
+                         if item['name'] in self.KVM_STATS and isinstance(item['value'], int)})
+        return rows
+
     def take_demo_snapshot(self, vm, folder, started):
         """Stop the guest and keep its RAM and device state in DEMO/<name>/ram.vmstate (QEMU migration stream,
         Emulation/vmstate_file.py) with the boot files it was started from; the disk becomes --save-state."""
@@ -678,12 +690,21 @@ class StockRun:
                 info = ''
                 displayed = self.profile == 'k706' and self.display in ('dpu', 'dpu-reset')
                 guest_stopped = None
+                next_stats = start if self.kvm3 else None
                 for boundary in sorted(set([*self.samples, *self.screendumps, self.seconds])):
                     watching = self.demo_snapshot is not None or self.stop_marker is not None
                     while time.monotonic() < start + boundary and not (watching and self.marker_ready()):
                         remaining = start + boundary - time.monotonic()
                         if self.kvm3 and vm.proc.poll() is not None:
                             raise RuntimeError(f'KVM process exited early (rc={vm.proc.returncode})')
+                        if next_stats is not None and time.monotonic() >= next_stats:
+                            next_stats += 30
+                            try:
+                                result.setdefault('kvm_stats', []).append(
+                                    {'t': round(time.monotonic() - start, 1), 'vcpus': self.kvm_stats(vm)})
+                            except Exception as exc:          # diagnostics never end a run
+                                result['kvm_stats_error'] = repr(exc)
+                                next_stats = None
                         if self.kvm3 and self.guest_reset == 'stop':
                             status = vm.request('query-status')
                             if not status['running'] and status.get('status') == 'shutdown':
