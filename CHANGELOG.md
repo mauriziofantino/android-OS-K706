@@ -1,5 +1,26 @@
 # Change log
 
+## 0.3.16-kvm3 · 2026-12-22 UTC · experimental/cm3588-kvm-gicv3 (CM3588 KVM: launcher, restarts, touch)
+
+Branch only, not merged into `main`. Details and numbers in `Documentation/CM3588_KVM_GICV3.md`.
+
+- A10_EMU_KVM_GICV3 boots the original Android 10 to the QF launcher on every boot of a three-boot run (gates
+  preflight–p4 PASS from the approved disk and from the clean KVM disk `kvm3-clean-1`, commit daab758): CRNG ready
+  under 1 s (testbench entropy UART + `k706-entropy`, was 222 s), userdata check under 6 s (QEMU patch 0010
+  `emmc.bulk-io`, was 368 s), `sys.boot_completed` at 53–56 s and the launcher at 57–60 s (first boot from the
+  approved disk: 69 s and 243 s, original QF first-boot setup).
+- QEMU patch 0009 `hw/misc/sprd_adi.c`: ADI bus and SC2730 PMIC watchdog/reset (`pmic-reset=on`); guest restarts
+  reset the machine (`--kvm-guest-reset reboot|stop`); patch 0008 sign-extension fix for LDP/LDNP Wt with the
+  bare-metal KVM test `Tests/kvm_nisv.py`.
+- Software Keymaster 4.0 service from the original `libkeymaster4.so` (`k706-keymaster`, KVM run overlay only):
+  no more system_server crash loop at boot phase 600.
+- KVM bootargs pass `androidboot.ddrsize(.range)` for the VM's RAM: the original `init_expand.rc` sizes the ART
+  heap (512m/192m) instead of ART's 16 MiB default; the STOCK/TCG whitelist is unchanged (open decision).
+- Console tap: opt-in `Await` items (`stock.py --console-await`) and sequential mode (`--console-done`), used by
+  the KVM probes only; `Scripts/cm3588.py` p4 `--reboots N`,
+  `--save-state`, `--tap X,Y`, per-boot table with launcher time, VNC tap/back interaction test, input-path and
+  heap probes; VNC consoles of KVM runs turned to 1280x720 (`console-rotation=90`).
+
 ## 0.3.15 · 2026-12-20 UTC · checkpoint 3p (DPU rate, accelerated hosts, Android 16 plan)
 
 - QEMU `sprd-dpu-r4p0.refresh-hz` (0 = panel timing); `stock.py --dpu-refresh-hz N` for A10_EMU only (refused for

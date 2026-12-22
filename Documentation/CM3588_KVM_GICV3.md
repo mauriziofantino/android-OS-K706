@@ -1,101 +1,166 @@
-# A10_EMU_KVM_GICV3 on the CM3588 — checkpoint 21 December 2026
+# A10_EMU_KVM_GICV3 on the CM3588 — checkpoint 22 December 2026
 
 Branch `experimental/cm3588-kvm-gicv3` (from `main` 9f95007; independent of `experimental/pi4-kvm-gicv2`).
 Host: FriendlyElec CM3588 (RK3588: 4x Cortex-A76 + 4x Cortex-A55, no FEAT_S2FWB), Ubuntu 24.04,
-kernel 6.1.99, 16 GiB, NVMe at `/mnt/nvme`. QEMU 11.1.4 with the K706 patch series, stage `bin-kvm3`.
-Guest: original K706 kernel, ramdisk and runtime DT (unchanged), A10_EMU disk state `a10emu-start-a2d954a5`,
-4 vCPUs pinned on host CPUs 4-7, 6143 MiB, in-kernel VGICv3. Nothing here is STOCK and no firmware is in Git.
+kernel 6.1.99, 16 GiB, NVMe at `/mnt/nvme`. QEMU 11.1.4 with the K706 patch series 0001–0010, stage `bin-kvm3`.
+Guest: original K706 kernel, ramdisk and runtime DT, A10_EMU disk state `a10emu-start-a2d954a5`, 4 vCPUs pinned on
+host CPUs 4–7, 6143 MiB, in-kernel VGICv3. Nothing here is STOCK and no firmware, screenshot or log of the
+original system is in Git.
 
 ## Where it stands
 
-| Evidence | Result |
-|---|---|
-| preflight 1797867753177312081 (commit ebb9bce) | PASS |
-| p1 1797867765413542511 (commit ebb9bce) | PASS: kernel, PSCI over HVC, 4 vCPUs, GICR affinity, arch timer 24 MHz, no NISV |
-| p2 1797867840966935998 (commit ebb9bce) | INCOMPLETE: the 120 s window ended inside e2fsck of userdata (see below) |
-| observation 1797870296589294388 (commit b262533, QEMU exe b2461c24…) | eMMC, init, /data, zygote, SurfaceFlinger, DPU modeset, **original bootanimation shown over VNC**; halted at 626 s by a vendor reboot request |
+The original Android 10 of the radio boots to its own QF launcher (`com.android.launcher.city`) on every boot,
+restarts itself through the PMIC watchdog model and answers touch input given through QEMU's VNC console.
 
-Observation runs use the p4 command of `Scripts/cm3588.py` with a long window and a `kvm3-<ns>-watch`
-overlay; they are outside the phase gates and are not phase results. p2–p4 still have to pass as phases.
+| Phase (commit daab758, two chains on 22 December) | From `a10emu-start-a2d954a5` | From `kvm3-clean-1` |
+|---|---|---|
+| preflight: paused VGICv3, MPIDR, PMU, affinity; ADI and three SPRD UARTs present | 1797948181065489348 PASS | 1797948839140404809 PASS |
+| p1: kernel, PSCI, 4 vCPUs, GICR affinity, timer, entropy credit, CRNG | 1797948192720831233 PASS | 1797948847043314088 PASS |
+| p2: eMMC, init, logical partitions, 32-bit ELF, services, ART heap | 1797948269723718139 PASS | 1797948920356456179 PASS |
+| p3: SurfaceFlinger, DPU, original bootanimation, zygote/system_server | 1797948305543314894 PASS | 1797948948636121257 PASS |
+| p4 `--reboots 2`: three boots, two PMIC restarts, DMA persistence, QF launcher at each boot, tap and back arrow | 1797948367518905934 PASS (42/42) | 1797949003236181901 PASS (42/42) |
 
-Guest times of the observation run (TCG run10 on Windows in brackets):
+Boot times, guest uptime in seconds, three consecutive boots of one p4 run each. From the approved disk
+(p4 1797948367518905934), whose userdata was not cleanly unmounted and has never run the QF first-boot setup:
 
-| Milestone | Guest time |
-|---|---|
-| all four vCPUs (SMP) | 0.16 s |
-| init second stage | 5.05 s (TCG 16–28 s) |
-| `random: crng init done` | 222 s (TCG 230 s) |
-| e2fsck of userdata returned | 405 s (TCG 487 s) |
-| zygote started | 426 s |
-| surfaceflinger started | 448 s |
-| bootanim `running` (console probe) | by 587 s |
-| `sys.powerctl=reboot,shell` | 616.6 s |
+| Milestone | boot 1 (first) | boot 2 (after restart) | boot 3 (after restart) |
+|---|---|---|---|
+| `random: crng init done` | 0.82 | 0.75 | 0.70 |
+| e2fsck of userdata returned | 5.9 (full) | 1.9 (clean) | 2.0 (clean) |
+| zygote started | 7.7 | 3.9 | 4.1 |
+| system_server seen by its probe | 40.8 | 11.1 | 10.9 |
+| `sys.boot_completed` | 69.0 | 54.4 | 54.6 |
+| QF launcher resumed (`K3_LAUNCHED`) | 242.6 | 57.2 | 57.2 |
+| ended by | guest restart (PMIC watchdog, 'shell') | guest restart (PMIC watchdog, 'shell') | end of run |
 
-## Causes found and fixed today
+From `kvm3-clean-1`, the disk kept after the first boot and a clean guest restart (p4 1797949003236181901):
 
-1. **Secondary vCPUs and VGICv3 (81f8159).** With `el3=off` only CPU0 was reset; the secondaries kept
-   ICC_SRE_EL1 = 0 and KVM refused the VGICv3 state (KVM_SET_DEVICE_ATTR EINVAL). `k706_el1_reset` resets
-   every vCPU under KVM before the GIC state is put; secondaries stay powered off until PSCI CPU_ON.
-2. **No partition table under KVM (123732b).** QEMU's device models read and write guest RAM through
-   cacheable host mappings; without FEAT_S2FWB a non-cacheable guest mapping can see stale lines. The eMMC
-   ADMA2 descriptors were read stale: `mmcblk0` without `p1 … p46`, first stage init could not find
-   `super`/`metadata`. The derived KVM DT marks `/soc` `dma-coherent` (checked by `validate_tree`); kernel
-   and drivers are unchanged. With it: partitions at 0.7 s, second stage at 5 s.
-3. **VNC refused (89da9d6).** A build without xkbcommon needs `keymaps/en-us`; `build-unix.sh` stages it
-   (hash in the build receipt) and `stock.py` passes `-L <stage>` with `--vnc` on KVM.
-4. **DPU scan-out coherency (89da9d6, 6d67b65).** Under KVM on aarch64 Linux the DPU model maps each page
-   it scans (IOMMU entries and layers) and runs DC CIVAC before reading it, so write-combine guest buffers
-   are not shown from stale host lines. TCG keeps `address_space_read`.
-5. **Display never initialised (91dd0aa, patch 0008).** The original `dpu_init` writes PANEL_SIZE and
-   BLEND_SIZE (0x20/0x24) with one STP. A pair has no instruction syndrome: KVM exited with NISV, QEMU
-   injected an external abort and SurfaceFlinger's first commit stayed stuck. Patch 0008 decodes STP, LDP,
-   LDPSW, STNP and LDNP on general registers, performs both MMIO accesses in order with writeback and steps
-   the PC; anything else keeps the logged abort without the synced registers undoing it. Seen in the run:
-   `emulated STP 2x32` at 0x20300020 and 0x20300008. `stock.kvm_nisv()` counts emulated pairs apart; only
-   aborted NISV fail a run.
-6. **Bootanimation (123732b, ebb9bce).** W-47 B `bootanim-off` was a TCG measure. KVM runs comment its rc
-   line in the fresh run overlay (one byte; read back; every other allocated byte compared with the
-   backing), so `debug.sf.nobootanimation` stays unset as in the original firmware. `--bootanimation off`
-   keeps W-47 B. p3/p4 probe `K3_BOOTANIM` and check it. Logical partitions are mapped across all LP
-   extents (vendor has several).
-7. **Viewer (123732b … this commit).** `Scripts/cm3588_viewer.py` shows, full screen on the CM3588 desktop,
-   the console mirror with boot milestones, the radio screen from QEMU's loopback VNC (shared session;
-   mouse forwarded) and the phase report; it only reads. The 720x1280 panel is turned 90° counter-clockwise
-   as on the radio (QF composes with `persist.sys.qf.sf.hwrotation=90`); `O` toggles. Start from SSH:
-   `python3 Scripts/cm3588_viewer.py --launch`, stop with `--stop`.
+| Milestone | boot 1 (cold start) | boot 2 (after restart) | boot 3 (after restart) |
+|---|---|---|---|
+| `random: crng init done` | 0.81 | 0.81 | 0.77 |
+| e2fsck of userdata returned | 1.9 (clean) | 1.9 (clean) | 1.9 (clean) |
+| zygote started | 3.7 | 3.9 | 3.9 |
+| system_server seen by its probe | 36.2 | 10.8 | 10.8 |
+| `sys.boot_completed` | 55.8 | 54.0 | 52.8 |
+| QF launcher resumed (`K3_LAUNCHED`) | 59.8 | 57.4 | 57.4 |
+| ended by | guest restart (PMIC watchdog, 'shell') | guest restart (PMIC watchdog, 'shell') | end of run |
+
+The system_server row is the moment its probe ran (on the first boot of a run the earlier probes come first), not its start.
+`kvm3-clean-1` was saved by p4 1797947212555358331 (commit 2bf16af, PASS 40/40, `--guest-reset stop --save-state`): the
+KVM-only disk layer after the first boot and a clean guest restart, 498,532,352 bytes, SHA-256 49ca5f50…63fa.
+
+The same milestones on 21 December, before this checkpoint: CRNG ready at 222 s, e2fsck of userdata returned at
+405 s, zygote at 426 s, no `sys.boot_completed`; the vendor rescue service restarted the guest at 616 s and the
+machine halted (`Reboot failed`).
+
+What a boot does after `sys.boot_completed`: the first boot runs the QF first-boot setup. Settings' FallbackHome
+(`QFInstallationWizard`) installs the two APKs of `/system/etc/preload_apps` and waits for them; the second one sits
+in installd's queue behind the background dexopt of a product app (one dex2oat of YouTube took 115 s of wall time
+for 16 s of CPU). The launcher follows 155–175 s after `sys.boot_completed`. Later boots show the launcher
+2–4 s after `sys.boot_completed`. This is the original firmware's own first-boot work, not an emulation delay.
+
+## Causes found and fixed in this checkpoint
+
+1. **Entropy wait (222 s → under 1 s).** The original kernel has no hw_random driver and no seed path, and per-CPU
+   timer interrupts credit nothing, so `getrandom()` (e2fsck first) blocked until 222 s. A second SPRD UART at
+   0x70e00000 (SPI 16, machine option `entropy-bridge=on`) delivers host random bytes; the guest program
+   `Emulation/guest/k706_entropy.c` runs first from an appended ramdisk archive (`rdinit=/k706-entropy`), reads
+   128 bytes, credits 512 bits with `RNDADDENTROPY` and executes the original init chain. `crng init done` at
+   0.70–0.91 s in every boot. The kernel and the original ramdisk bytes are unchanged.
+2. **Guest restart (patch 0009).** The vendor `system_rescue` service and `reboot` restart through the SC2730
+   PMIC watchdog behind the ADI bus; the machine had no model and halted. `hw/misc/sprd_adi.c` models the ADI
+   controller and the PMIC watchdog/reset registers (`pmic-reset=on`); the derived DT keeps the ADI node with the
+   other PMIC children disabled. A KVM run resets the machine on a guest restart (`--kvm-guest-reset reboot`) or
+   stops (`stop`, for a disk saved after a clean shutdown). The reboot reason (mode 0x40 'shell') survives the
+   reset; userdata is clean afterwards (e2fsck 'clean' in under 2 s).
+3. **Patch 0008 bug.** LDP/LDNP of two 32-bit registers sign-extended the loaded words (`ldl_le_p` returns int).
+   Fixed with `(uint32_t)`; found by the new bare-metal KVM test `Tests/kvm_nisv.py` (17 cases at EL1 with the MMU
+   off: pairs emulated, no-device, page-crossing and SIMD accesses aborted with ESR 0x96000010). 17/17 PASS.
+4. **eMMC throughput (patch 0010).** Profiling QEMU (`Scripts/kvm_profile.py`, ptrace sampling) showed CMD18/CMD25
+   moving one byte per call, each through `blk_is_inserted()` and a coroutine under the BQL: 512 coroutines per
+   block. The eMMC property `bulk-io` (default off; KVM sets `-global emmc.bulk-io=on`) transfers whole blocks and
+   gathers CMD25 writes (flushed at the end of the CMD23 count, at 1 MiB, on any other command, reset and
+   migration). e2fsck of userdata 368 s → 3.8 s, `mount_all` 374 s → 4.3 s.
+5. **system_server crash loop at boot phase 600.** The original Keymaster HAL needs the Trusty TEE (not modelled,
+   its services are quieted), so keystore never registered and `TrustManagerService` dereferenced a null
+   `IKeystoreService` every ~25 s. `Emulation/guest/k706_keymaster.c` (a small dynamic bionic program) loads
+   `keymaster::V4_0::ng::CreateKeymasterDevice` from the original `/vendor/lib64/libkeymaster4.so` at
+   SecurityLevel::SOFTWARE and registers it as `IKeymasterDevice/default`; the KVM run overlay adds it as
+   `vendor.k706.keymaster-4-0` (class early_hal). Keys are software keys: not a security claim.
+6. **ART heap of 16 MiB (bootloader arguments).** The original `/vendor/etc/init/init_expand.rc` chooses
+   `dalvik.vm.heapsize`/`heapgrowthlimit` from `ro.boot.ddrsize.range`, which the original U-Boot passes
+   (`androidboot.ddrsize=6144M androidboot.ddrsize.range=[2048,)` in the runtime DT). `stock.K706_BOOTARGS` drops
+   both as if they were identity, so every Java process ran with ART's default 16 MiB heap and system_server died
+   with `OutOfMemoryError` (growth limit 16777216) during the first boot. The KVM profile passes both for the RAM
+   of the VM (`kvm_gicv3.ddr_bootargs`): 512m/192m. No system-process crash and no OutOfMemoryError since.
+7. **Console probes: one at a time, across restarts.** The console tap typed one command ahead of the shell and
+   `reboot` returns at once, so the probes of the next boot ran in the old system while it shut down, and the
+   echo of a probe typed ahead landed inside the output of the running one (twice it hid an evidence line). Two
+   opt-in modes of `Emulation/console_tap.py`: `Await` items (`stock.py --console-await TEXT`) stop typing until
+   the next kernel banner, and the sequential mode (`--console-done K3_DONE`) types the next probe only after
+   the running one has printed `K3_DONE`. cm3588 uses both; TCG runs and the bench keep the type-ahead default.
+8. **Launcher evidence.** QF's PackageManager answers a generic HOME query with the chooser or FallbackHome even
+   with its launcher in front, and Android 10 prints `mCurrentFocus` under `dumpsys window displays`. The check
+   now names the launcher of `persist.sys.qf.launcher` and requires it resumed and focused; `K3_LAUNCHED` records
+   when it is in front.
+9. **Interaction.** KVM VNC consoles turn the 720x1280 panel to the 1280x720 logical display
+   (`sprd-dpu-r4p0.console-rotation=90`, as the Windows demo), so a pointer position is the coordinate the touch
+   bridge reports. A VNC client must send SetEncodings first: before it QEMU stays in relative pointer mode and
+   the touch arrives at (0, 0). At the end of p4 the host taps the Music tile (370, 594) and then the back arrow
+   of the QF status bar (1232, 32) through the loopback VNC server; the probes see the touch in evdev
+   (`getevent`), `com.qf.musicplayer/.ui.MainActivity` resumed, and the launcher back. The k706-touchd keys
+   (F1 → KEY_HOMEPAGE, Esc → KEY_BACK) do nothing on this firmware: its `Generic.kl` comments out 172 and 158 and
+   maps HOME/BACK to 604/606.
+10. **Evidence fixes.** Timer interrupts are compared within one boot (counters restart with the kernel); the
+    panel scan-out is 720x1280 without console rotation; `boot_table()` gives each boot its entropy credit, CRNG,
+    userdata check, zygote, system_server, `sys.boot_completed`, launcher and restart.
+
+Earlier fixes of 21 December (secondary vCPU reset before VGICv3 state, `dma-coherent` /soc, VNC keymap, DPU
+scan-out coherency, patch 0008 STP/LDP emulation, original bootanimation, viewer) are unchanged. The DMA path is
+verified on every p4: 64 MiB written, read back after dropping the page cache, and read again after each guest
+restart with the same SHA-256.
 
 ## Open issues, in order
 
-1. **Entropy wait, about 210 s.** e2fsck (and every early `getrandom()` caller) blocks until crng init.
-   The original kernel has no hw_random driver, no `rng-seed`, no `random.trust_cpu`; per-CPU timer
-   interrupts (percpu_devid) feed no entropy, so `nohz=off` (b262533) changed nothing and was removed.
-   Candidates: an early interrupt source the original kernel already handles, or a seed path it supports.
-2. **Forced e2fsck of userdata, about 180 s after crng init.** The start state was saved with userdata not
-   cleanly unmounted (`fs_mgr` forces `-f`). A KVM state after a clean shutdown would avoid it; `stock.py`
-   currently treats a stopped KVM guest as an error, so this needs an explicit, gated clean-poweroff path.
-3. **Vendor rescue reboot at 616.6 s.** `system_rescue` (original vendor service) requested
-   `reboot,shell` while the boot was not complete; the k706 machine has no reset model, so the kernel
-   printed `Reboot failed -- System halted`. With the two waits above the boot does not complete in time.
-4. **Phase windows.** p2 (120 s) and p3 (420 s) are shorter than the current path to SurfaceFlinger.
-5. **Rotation for touch.** VNC runs could use `sprd-dpu-r4p0.console-rotation=90` (as `Emulation/demo.py`)
-   so that pointer coordinates are the logical 1280x720 display the touch-bridge expects.
-6. **Audit flood.** Permissive SELinux denials (`audit: backlog limit exceeded`) fill the console; each
+1. **STOCK and TCG profiles still drop `androidboot.ddrsize*`.** Their Java processes run with a 16 MiB heap,
+   which likely contributed to the system_server restarts of the TCG runs. Not changed here (STOCK is untouched);
+   a decision for the user.
+2. **First-boot QF setup.** 155–175 s after `sys.boot_completed` on the first boot from the approved disk
+   (original behaviour). The KVM disk `kvm3-clean-1` (above) starts past it.
+3. **TXZ voice assistant crash loop.** `com.txznet.txz` (32-bit) aborts in RenderThread every ~2 s
+   (`Failed to create context, error = EGL_NOT_INITIALIZED`): the 32-bit EGL path of the graphics profile.
+4. **Media codecs.** The SPRD OMX encoders/decoders abort at initialisation (no VSP model): 15 native crashes
+   of `media.codec` in a three-boot run.
+5. **Activation overlay.** `QF_Authorize` (`com.qf.upgrade.impls.AuthorizeService`) shows "UUID:unknown / device not
+   activated" over the launcher. The UUID it shows is `Build.SERIAL`, empty because `androidboot.serialno` is not
+   passed (identity); activation compares that serial and `ro.qf.cpu.id` with the AES-encrypted activation file
+   `/great/protect_dir/authorize` of the radio's `great` partition. Removing the overlay would mean giving the VM
+   the radio's identity: a decision for the user. Touch still reaches the launcher.
+6. **No USB device controller.** adbd re-arms FunctionFS about once a second (`read descriptors`) and init fails to
+   bind the gadget (`UDC: No such device`).
+7. **Console volume.** About 31 KB/s average over a three-boot run, mostly permissive-SELinux audit records; each
    console byte is an MMIO exit under KVM.
-7. **Linux public tests.** `Tests/run.py --public` on the CM3588 has two pre-existing Windows-only
-   failures (`ctypes.windll`, abbreviated layer name); 57/57 on Windows.
-8. Unchanged from before: full Pi 4 regression of 69d77f3 and the follow-up of the Windows TCG run 10.
+8. **Keymaster at software level** (cause 5 above): keys are not hardware-backed.
+9. **Linux public tests.** `Tests/run.py --public` on the CM3588 keeps two pre-existing Windows-only failures
+   (`ctypes.windll`, abbreviated layer name); 59/59 on Windows.
+10. Unchanged from before: full Pi 4 regression of 69d77f3 and the follow-up of the Windows TCG run 10.
 
 ## Reproduce on the CM3588
 
 ```bash
 cd /mnt/nvme/android-OS-K706
 git switch experimental/cm3588-kvm-gicv3
-K706_JOBS=7 bash Scripts/cm3588.sh build          # stage bin-kvm3 with patches 0001-0008 and the keymap
-bash Scripts/cm3588.sh preflight && bash Scripts/cm3588.sh p1
-python3 Scripts/cm3588_viewer.py --launch         # on the desktop session of the CM3588
-python3 -B Tests/kvm_gicv3.py --bundle . --qemu-img Local/k706-qemu/bin-kvm3/qemu-img
+K706_JOBS=7 bash Scripts/cm3588.sh build          # stage bin-kvm3, patches 0001-0010, keymap
+bash Scripts/cm3588.sh preflight && bash Scripts/cm3588.sh p1 && bash Scripts/cm3588.sh p2
+bash Scripts/cm3588.sh p3 && bash Scripts/cm3588.sh p4 --reboots 2
+python3 Scripts/cm3588_viewer.py --launch         # on the desktop session of the CM3588 (shows p3/p4 over VNC)
+PYTHONPATH=$PWD/Local/py python3 -B Tests/kvm_gicv3.py --bundle . --qemu-img Local/k706-qemu/bin-kvm3/qemu-img
 ```
 
-Observation run with display (outside the gates): build the p4 command with
-`Scripts.cm3588.make_command(cli(['p4', '--seconds', '1800']), 'kvm3-<ns>-watch.qcow2')` and run it; the
-receipt is `Local/k706-qemu/runs/kvm3-<ns>-watch.zip`, the console `…-watch.console.log`.
+A clean KVM disk: `bash Scripts/cm3588.sh p4 --guest-reset stop --save-state kvm3-clean-1` boots, runs the
+probes, restarts the guest cleanly and keeps the run's disk layer as state `kvm3-clean-1` (accepted only from a
+passing p4 whose guest stopped itself). Later phases take `--state kvm3-clean-1`.
+
+Each phase needs the previous one passed with the same settings and commit. A p4 report lists the boot table,
+`guest_input` (the two taps sent through VNC) and every check; the receipt
+`Local/k706-qemu/runs/kvm3-<ns>-p4.zip` holds the console, mmio.log and the persistent logcat of the run overlay.
