@@ -72,7 +72,8 @@ status() {
   if running; then
     log=$(console_log)
     echo "accesa: $(basename "$log" .console.log)"
-    grep -aE '^K3_(BOOTDONE|LAUNCHED) ' "$log" | sed 's/\r//; s/^K3_BOOTDONE \([0-9.]*\).*/  Android avviato a \1 s/; s/^K3_LAUNCHED [0-9]* \([0-9.]*\).*/  launcher a \1 s/' || true
+    # only the answers (the console also echoes the typed probe, which starts with the same word)
+    grep -aE '^K3_(BOOTDONE [0-9]|LAUNCHED [0-9]+ [0-9])' "$log" | sed 's/\r//; s/^K3_BOOTDONE \([0-9.]*\).*/  Android avviato a \1 s/; s/^K3_LAUNCHED [0-9]* \([0-9.]*\).*/  launcher a \1 s/' || true
   else
     echo 'spenta'
   fi

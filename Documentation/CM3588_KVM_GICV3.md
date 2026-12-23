@@ -274,7 +274,10 @@ Verified on 22 December from `kvm3-clean-1` with the identity file: session 1797
 launcher 56.0 s, identity reported, overlay area 0.0, console 3 B/s after the last probe (about 15 KiB/s before),
 stop file removed at the end.
 
-Not yet verified on the CM3588: `Scripts/radio.sh` and the viewer's `--screen-only` mode (commit 9a555af; unit
-tests pass on Windows and on the CM3588, 46 + 12). The chain from `kvm3-clean-1` at 9a555af passed preflight, p1,
-p2 and p3; the CM3588 was switched off during its p4 (started 17:52 UTC), so watch is refused at this commit until
-a p4 passes again: preflight, p1, p2, p3, then p4 `--reboots 2`, all with `--state kvm3-clean-1` (about 10 min).
+On 22 December the CM3588 was switched off during the p4 of the chain at 9a555af. On 23 December, at a036120
+(9a555af plus documentation): chain from `kvm3-clean-1` preflight 1798017584918297271, p1 1798017600683882112, p2
+1798017673783248686, p3 1798017703065847893, p4 1798017756905344952 PASS 45/45 (boots 53.8 / 57.8, 53.4 / 57.5,
+54.5 / 57.5 s, overlay area 0.0). Then `bash Scripts/radio.sh start` from SSH: session
+1798018120699001333-watch, `boot_completed` 54.4 s, launcher 58.2 s; the viewer ran under `/usr/bin/python3`
+with Pillow, full screen 1920x1080, layout `radio`, picture 1920x1080 at 0,0, screen blanking inhibited; a capture
+of its window shows the QF launcher filling the monitor without the activation overlay.
