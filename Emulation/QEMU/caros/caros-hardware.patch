@@ -1,0 +1,208 @@
+CarOS K706 only. Apply to disposable sources with the CM3588 KVM toolchain.
+This patch is deliberately outside the normal K706 QEMU patch set.
+
+The original USB tablet model (hw/usb/dev-hid.c) carries this notice:
+/*
+ * QEMU USB HID devices
+ *
+ * Copyright (c) 2005 Fabrice Bellard
+ * Copyright (c) 2007 OpenMoko, Inc.  (andrew@openedhand.com)
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ * THE SOFTWARE.
+ */
+
+--- a/hw/arm/k706.c
++++ b/hw/arm/k706.c
+@@ -554,6 +554,15 @@
+     k706_create_sprd_uart(kms, K706_UART1, K706_SPI_UART1, serial_hd(1));
+     if (kms->touch_bridge) {
+         k706_create_touch_bridge(kms);
++    } else {
++        /* CarOS build only: OHCI occupies the optional input UART's slot.
++         * No passthrough: the only attachments are virtual HID devices. */
++        DeviceState *dev = qdev_new("sysbus-ohci");
++        qdev_prop_set_uint32(dev, "num-ports", 2);
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, K706_UART_BRIDGE);
++        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
++                           qdev_get_gpio_in(kms->gic, K706_SPI_UART_BRIDGE));
+     }
+     if (kms->entropy_bridge) {
+         k706_create_entropy_bridge(kms);
+--- a/hw/display/sprd_dpu.c
++++ b/hw/display/sprd_dpu.c
+@@ -24,15 +24,15 @@
+  *  - scan-out to a QEMU graphic console, only when a display front end asks
+  *    for an update: background colour plus enabled layers in index order,
+  *    ARGB8888 (byte-swap and R/B swap variants) and RGB565, solid "pallete"
+- *    layers, layer/pixel/pre-multiplied alpha, crop and pitch, no scaling or
+- *    rotation. Layer addresses go through the DPU MMU: with translation
++ *    layers, layer/pixel/pre-multiplied alpha, crop and pitch, plus
++ *    clockwise 90 degree scan-out on RGB layers (r4p0 code 3). Layer addresses go through the DPU MMU: with translation
+  *    enabled, PTE = page table[(iova >> 12) - first_vpn], physical address =
+  *    PTE << 12 | offset (as written by the original sprd_iommuvau driver);
+  *    out-of-range addresses pass through only with the VA-out bypass bit.
+  * Not modelled (logged once, never answered with an invented status):
+  *  - DPU version register (reads 0), enhancement LUT read-back, checksum,
+  *    status registers, write-back (no WB_DONE/WB_FAIL), underflow, TE;
+- *    YUV and XFBC-compressed layers, rotation, the SR scaler;
++ *    YUV and XFBC-compressed layers, other rotations, the SR scaler;
+  *  - the GSP engine: a GSP run request is logged and never completes;
+  *  - the global reset line from AP AHB.
+  * Boot-loader handoff ("boot-running", default off): the original U-Boot brings
+@@ -451,6 +451,8 @@
+     int w = size & 0xffff, h = size >> 16;
+     int format = extract32(ctrl, 4, 4);
+     bool premult = ctrl & (1u << 16);
++    int rotation = extract32(ctrl, 20, 3);
++    int first_row, last_row, columns;
+     int bpp, row, col;
+     g_autofree uint8_t *line = NULL;
+ 
+@@ -465,9 +467,9 @@
+         }
+         return;
+     }
+-    if (extract32(ctrl, 20, 3)) {
++    if (rotation && rotation != 3) {
+         sprd_dpu_warn(s, WARN_ROTATION, "layer %d rotation %u not modelled; layer "
+-                      "not drawn", i, extract32(ctrl, 20, 3));
++                      "not drawn", i, rotation);
+         return;
+     }
+     if (format == 3) {
+@@ -479,15 +481,26 @@
+                       "modelled; layer not drawn", i, format);
+         return;
+     }
+-    line = g_malloc(w * bpp);
+-    for (row = 0; row < h && dy + row < height; row++) {
++    /* On a quarter turn the last source row becomes the leftmost
++     * column. Clip in source coordinates, before fetching any bytes. */
++    if (dx >= width || dy >= height || w == 0 || h == 0) {
++        return;
++    }
++    first_row = rotation ? MAX(0, h - (width - dx)) : 0;
++    last_row = rotation ? h : MIN(h, height - dy);
++    columns = MIN(w, rotation ? height - dy : width - dx);
++    line = g_malloc(columns * bpp);
++    for (row = first_row; row < last_row; row++) {
+         uint32_t pitch = LAYER(s, i, SPRD_LAYER_PITCH) & 0xffff;
+         uint32_t src = LAYER(s, i, SPRD_LAYER_ADDR0) +
+                        (((crop >> 16) + row) * pitch + (crop & 0xffff)) * bpp;
+-        uint32_t *out = &fb[(dy + row) * stride];
+-
+-        sprd_dpu_fetch(s, src, line, w * bpp);
+-        for (col = 0; col < w && dx + col < width; col++) {
++        int x = rotation ? dx + h - 1 - row : dx;
++        int y = rotation ? dy : dy + row;
++        size_t step = rotation ? stride : 1;
++        uint32_t *out = fb + (size_t)y * stride + x;
++
++        sprd_dpu_fetch(s, src, line, columns * bpp);
++        for (col = 0; col < columns; col++) {
+             uint32_t r, g, b, a;
+ 
+             if (bpp == 4) {
+@@ -523,7 +536,8 @@
+             } else if (ctrl & (1u << 3)) {          /* combo: pixel * layer */
+                 a = a * layer_alpha / 255;
+             }
+-            out[dx + col] = sprd_dpu_blend(out[dx + col], r, g, b, a, premult);
++            out[col * step] = sprd_dpu_blend(out[col * step], r, g, b,
++                                              a, premult);
+         }
+     }
+ }
+--- a/hw/usb/dev-hid.c
++++ b/hw/usb/dev-hid.c
+@@ -154,7 +154,7 @@
+                 0x00,          /*  u8  country_code */
+                 0x01,          /*  u8  num_descriptors */
+                 USB_DT_REPORT, /*  u8  type: Report */
+-                74, 0,         /*  u16 len */
++                51, 0,         /*  u16 len */
+             },
+         },
+     },
+@@ -184,7 +184,7 @@
+                 0x00,          /*  u8  country_code */
+                 0x01,          /*  u8  num_descriptors */
+                 USB_DT_REPORT, /*  u8  type: Report */
+-                74, 0,         /*  u16 len */
++                51, 0,         /*  u16 len */
+             },
+         },
+     },
+@@ -484,43 +484,18 @@
+ };
+ 
+ static const uint8_t qemu_tablet_hid_report_descriptor[] = {
+-    0x05, 0x01,		/* Usage Page (Generic Desktop) */
+-    0x09, 0x02,		/* Usage (Mouse) */
+-    0xa1, 0x01,		/* Collection (Application) */
+-    0x09, 0x01,		/*   Usage (Pointer) */
+-    0xa1, 0x00,		/*   Collection (Physical) */
+-    0x05, 0x09,		/*     Usage Page (Button) */
+-    0x19, 0x01,		/*     Usage Minimum (1) */
+-    0x29, 0x05,		/*     Usage Maximum (5) */
+-    0x15, 0x00,		/*     Logical Minimum (0) */
+-    0x25, 0x01,		/*     Logical Maximum (1) */
+-    0x95, 0x05,		/*     Report Count (5) */
+-    0x75, 0x01,		/*     Report Size (1) */
+-    0x81, 0x02,		/*     Input (Data, Variable, Absolute) */
+-    0x95, 0x01,		/*     Report Count (1) */
+-    0x75, 0x03,		/*     Report Size (3) */
+-    0x81, 0x01,		/*     Input (Constant) */
+-    0x05, 0x01,		/*     Usage Page (Generic Desktop) */
+-    0x09, 0x30,		/*     Usage (X) */
+-    0x09, 0x31,		/*     Usage (Y) */
+-    0x15, 0x00,		/*     Logical Minimum (0) */
+-    0x26, 0xff, 0x7f,	/*     Logical Maximum (0x7fff) */
+-    0x35, 0x00,		/*     Physical Minimum (0) */
+-    0x46, 0xff, 0x7f,	/*     Physical Maximum (0x7fff) */
+-    0x75, 0x10,		/*     Report Size (16) */
+-    0x95, 0x02,		/*     Report Count (2) */
+-    0x81, 0x02,		/*     Input (Data, Variable, Absolute) */
+-    0x05, 0x01,		/*     Usage Page (Generic Desktop) */
+-    0x09, 0x38,		/*     Usage (Wheel) */
+-    0x15, 0x81,		/*     Logical Minimum (-0x7f) */
+-    0x25, 0x7f,		/*     Logical Maximum (0x7f) */
+-    0x35, 0x00,		/*     Physical Minimum (same as logical) */
+-    0x45, 0x00,		/*     Physical Maximum (same as logical) */
+-    0x75, 0x08,		/*     Report Size (8) */
+-    0x95, 0x01,		/*     Report Count (1) */
+-    0x81, 0x06,		/*     Input (Data, Variable, Relative) */
+-    0xc0,		/*   End Collection */
+-    0xc0,		/* End Collection */
++    /* Single-contact touchscreen over QEMU's six-byte tablet report.
++     * Left button is tip switch, X/Y are absolute, wheel is padding. */
++    0x05, 0x0d, 0x09, 0x04, 0xa1, 0x01,    /* Digitizers: Touch Screen */
++    0x09, 0x22, 0xa1, 0x02,                /* Finger */
++    0x09, 0x42, 0x15, 0x00, 0x25, 0x01,    /* Tip Switch */
++    0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
++    0x75, 0x07, 0x81, 0x03,                /* 7 reserved bits */
++    0x05, 0x01, 0x09, 0x30, 0x09, 0x31,    /* Generic Desktop X and Y */
++    0x15, 0x00, 0x26, 0xff, 0x7f,
++    0x75, 0x10, 0x95, 0x02, 0x81, 0x02,
++    0x75, 0x08, 0x95, 0x01, 0x81, 0x03,    /* 1 reserved byte */
++    0xc0, 0xc0,
+ };
+ 
+ static const uint8_t qemu_keyboard_hid_report_descriptor[] = {
