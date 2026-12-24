@@ -4,6 +4,11 @@
 
 Diario in ordine cronologico inverso. Le date delle prove seguono i registri UTC del laboratorio. I riferimenti `E-…` rimandano al [registro delle evidenze](Documentation/EVIDENCE_REGISTER.csv). I dati grezzi restano locali: un riferimento a una traccia non indica che l’archivio sia distribuito da GitHub.
 
+## 2026-12-24 · W-54 — smoke test Pi 4 senza firmware
+
+- Due prove in pausa via QMP: `host-smoke` con QEMU di sistema e `virt`, poi `smoke` con il QEMU del progetto e `k706`. Entrambe richiedono GICv2 e KVM, senza dischi, rete o ripiego TCG. Il preflight completo si ferma se il bundle locale non passa la verifica.
+- Test pubblici: argomenti di avvio e risposte QMP simulate (KVM disabilitato, VM non in pausa, dialogo incompleto e timeout). Controllo negativo con QEMU 11.1.4 su Windows: dialogo QMP completato sia su `virt` sia su `k706`, TCG rifiutato in entrambi i casi. La connessione SSH alla Pi è scaduta: nessuna prova KVM o Android eseguita sulla scheda.
+
 ## 2026-12-21 · Branch experimental/pi4-kvm-gicv2 — A10_EMU con KVM su Raspberry Pi 4 (GICv2)
 
 - Richiesta dell'utente: variante sperimentale GICv2 per la Pi 4 (BCM2711, GIC-400; KVM rifiuta GICv3), worktree e branch separati, nessuna interruzione della corsa TCG in esecuzione su Windows, nessun merge su `main`.

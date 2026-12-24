@@ -8,6 +8,21 @@ Nessuna operazione sull'autoradio fisica.
 quanto segue va considerato verificato con KVM/GICv2 finché le fasi P0–P5 non sono state eseguite sulla
 Raspberry Pi 4.
 
+## Prima prova, senza firmware né compilazione K706
+
+Sulla Pi 4 con Linux ARM64, Python 3 e `/dev/kvm` accessibile all'utente, usa `qemu-system-aarch64`
+di sistema (per esempio dal pacchetto `qemu-system-arm` su Raspberry Pi OS/Debian).
+Dal clone del ramo Pi, anche via SSH:
+
+```bash
+bash Scripts/pi4_kvm.sh host-smoke
+```
+
+La prova inizializza `virt` con GICv2 e quattro vCPU KVM, verifica via QMP che KVM sia attivo e che
+la VM sia in pausa, poi la chiude. Nessuna rete, nessun disco, nessun codice guest eseguito e nessun
+ripiego su TCG. Se passa, compila il QEMU del progetto e lancia `smoke` per ripetere la prova sulla
+macchina `k706`. Solo dopo passa a `preflight` con il bundle e poi al boot Android 10.
+
 ## Perché serve una variante GICv2
 
 Il BCM2711 della Pi 4 ha un GIC-400 (GICv2). KVM su quell'host offre solo il vGIC v2: `gic-version=3` viene
@@ -58,7 +73,7 @@ firmware proprietario: solo uso privato, mai su GitHub. In PowerShell sul PC:
 
 ```powershell
 $K = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'Android Radio Virtualization\ROCO_K706_Development'
-$PI = 'roco@192.168.120.248'
+$PI = 'utente@indirizzo-della-pi'    # sostituire con il proprio utente e host SSH
 $REPO = '~/android-OS-K706'          # cartella del clone sulla Raspberry (adattare se diversa)
 ssh $PI "mkdir -p $REPO/Local && df -h $REPO"
 scp "$K\Local\bundle-macos\k706-bundle.json" "${PI}:$REPO/"
@@ -89,7 +104,8 @@ Il QEMU di sistema (10.0.13) non contiene la macchina `k706`: si usa solo quello
 ## Avvio progressivo e diagnostica
 
 ```bash
-bash Scripts/pi4_kvm.sh preflight          # P0: host, KVM, GIC, AArch32, spazio, QEMU staged, rifiuti
+bash Scripts/pi4_kvm.sh smoke              # K706 GICv2/KVM in pausa, senza firmware
+bash Scripts/pi4_kvm.sh preflight          # P0: host, smoke K706 e verifica obbligatoria del bundle locale
 bash Scripts/pi4_kvm.sh p1                 # P1/P2: 240 s di boot del kernel originale (GICv2, timer, PSCI, 4 CPU, eMMC)
 bash Scripts/pi4_kvm.sh p3                 # P3: 1200 s, init, servizi nativi, prova AArch32, zygote, SurfaceFlinger
 bash Scripts/pi4_kvm.sh p4                 # P4: fino a 4 ore, framework e launcher; VNC su 127.0.0.1:5900
@@ -105,9 +121,8 @@ Cosa cercare in P1 (`grep -E 'psci|CPU[0-9]: Booted|smp:|arch_timer|GIC|second s
 `init second stage started`; nessun `Unhandled fault`, `SError` o `rcu_sched detected stalls`.
 In `/proc/interrupts` (P3) le righe devono mostrare `GIC-0` invece di `GICv3`.
 
-Schermo da Windows (P4): `ssh -L 5900:127.0.0.1:5900 roco@192.168.120.248`, poi un client VNC su
-`localhost:5900` (sul PC non ne è installato uno: serve la decisione dell'utente). Il mouse arriva all'ospite
-tramite `touch-bridge`; da verificare.
+Schermo da Windows (P4): `ssh -N -L 5900:127.0.0.1:5900 utente@indirizzo-della-pi`, poi un client VNC su
+`localhost:5900`. Il mouse arriva all'ospite tramite `touch-bridge`; da verificare.
 
 ## Matrice
 
@@ -116,7 +131,8 @@ tramite `touch-bridge`; da verificare.
 | Compilazione `bin-gicv2` (MSYS2) | PASS (exe `b1a49669…ed45`) | NOT TESTED (`build-unix.sh`) |
 | GICv3 resta predefinito (sorgente, argv, DTB identico) | PASS | — |
 | Registri GICv2/GICv3 del modello (qtest: `GICD_TYPER` 288 IRQ/4 CPU, `GICC_IIDR` arch 2, `GICD_PIDR2` arch 3) | PASS | — |
-| Rifiuti (`gic-version=4`, `gic-version=2` con EL3, 9 CPU, STOCK, VNC non loopback) | PASS | NOT TESTED (preflight) |
+| Rifiuti (`gic-version=4`, `gic-version=2` con EL3, 9 CPU, STOCK, VNC non loopback) | PASS | NOT TESTED |
+| Smoke QMP senza firmware (`virt`, poi `k706`) | Risposte QMP simulate nei test pubblici | NOT TESTED |
 | DTB GICv2/KVM derivato e validato, originale invariato | PASS | — |
 | Kernel originale con GICv2: PSCI, 4 CPU, timer (PPI 27 su `GIC-0`), eMMC (SPI 42), IPI, second-stage init, zygote, SurfaceFlinger | PASS con TCG (`E-GICV2-TCG`, ricevuta `a10emu/k706-1797854138412675800/`) | NOT TESTED |
 | vGIC v2 in kernel, MPIDR KVM, PSCI di KVM | — (solo KVM) | NOT TESTED |

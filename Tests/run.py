@@ -3213,6 +3213,67 @@ class Pi4GicV2SourceTests(unittest.TestCase):
         self.assertIn('--gic-version 2', launcher)
         self.assertNotIn('\r', launcher)
 
+    def test_diskless_probe_requires_kvm_for_both_machines(self):
+        from unittest.mock import patch
+        from Scripts import pi4_kvm_probe
+
+        for mode, machine in (('host', 'virt,gic-version=2'), ('k706', 'k706,el3=off,gic-version=2')):
+            with self.subTest(mode=mode), patch.object(pi4_kvm_probe, 'exchange') as run:
+                run.return_value = self.probe_reply()
+                pi4_kvm_probe.probe('qemu-test', mode, 4)
+                argv = run.call_args.args[0]
+                self.assertEqual(machine, argv[argv.index('-machine') + 1])
+                self.assertEqual(1, argv.count('-accel'))
+                self.assertEqual('kvm', argv[argv.index('-accel') + 1])
+                self.assertTrue({'-S', '-nodefaults', '-no-user-config'} <= set(argv))
+                self.assertEqual('none', argv[argv.index('-nic') + 1])
+                self.assertFalse({'-drive', '-blockdev', '-kernel', '-initrd', '-vnc'} & set(argv))
+                self.assertEqual(20, run.call_args.kwargs['timeout'])
+
+    @staticmethod
+    def probe_reply(*, enabled=True, status='prelaunch'):
+        return {
+            'qmp_capabilities': {},
+            'query-kvm': {'present': True, 'enabled': enabled},
+            'query-status': {'running': status == 'running', 'status': status},
+            'quit': {},
+        }
+
+    def test_diskless_probe_rejects_false_passes(self):
+        from unittest.mock import patch
+        from Scripts import pi4_kvm_probe
+
+        for reply, error in ((self.probe_reply(enabled=False), 'KVM was enabled'),
+                             (self.probe_reply(status='running'), 'VM was paused')):
+            with self.subTest(error=error), patch.object(pi4_kvm_probe, 'exchange', return_value=reply):
+                with self.assertRaisesRegex(ValueError, error):
+                    pi4_kvm_probe.probe('qemu-test', 'host', 1)
+
+    def test_diskless_probe_qmp_dialogue(self):
+        from queue import Empty, Queue
+        from Scripts import pi4_kvm_probe
+
+        for truncation in (False, True):
+            incoming = Queue()
+            incoming.put('{"QMP": {}}')
+            incoming.put('{"event": "RESUME"}')
+            replies = self.probe_reply()
+            if truncation:
+                del replies['quit']
+            for name, response in replies.items():
+                incoming.put(json.dumps({'id': name, 'return': response}))
+            incoming.put(None)
+            output = io.StringIO()
+            if truncation:
+                with self.assertRaisesRegex(ValueError, 'incomplete QMP'):
+                    pi4_kvm_probe.qmp_dialogue(incoming, output, lambda: 0)
+            else:
+                self.assertEqual(replies, pi4_kvm_probe.qmp_dialogue(incoming, output, lambda: 0))
+            self.assertEqual(list(pi4_kvm_probe.COMMANDS),
+                             [json.loads(line)['execute'] for line in output.getvalue().splitlines()])
+        with self.assertRaises(Empty):
+            pi4_kvm_probe.qmp_dialogue(Queue(), io.StringIO(), lambda: 0)
+
 
 class Pi4GicV2LabTests(unittest.TestCase):
     """Private: the derived GICv2 DTB from the original runtime DTB, and the staged experimental QEMU under qtest."""
