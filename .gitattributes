@@ -16,3 +16,4 @@
 meson.build text eol=lf
 *.ps1 text eol=lf
 *.sh text eol=lf
+/Emulation/QEMU/pi4/start-radio text eol=lf

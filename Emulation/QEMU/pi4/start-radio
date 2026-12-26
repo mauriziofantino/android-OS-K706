@@ -1,0 +1,284 @@
+#!/usr/bin/python3
+"""K706 launcher for Pi 4. Radio-* disks are separate from their base images."""
+import argparse
+import locale
+import fcntl
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess as sp
+import sys
+import time
+
+root = Path(__file__).resolve().parent
+os.chdir(root)
+os.environ['LC_ALL'] = 'C'
+os.environ['LANGUAGE'] = 'en'
+locale.setlocale(locale.LC_MESSAGES, 'C')
+os.umask(0o077)
+profiles = {'roco': ('RoCoUART2', 'ROCO-K706-KVM'), 'caros': ('C140g2', 'carOS-16-K706-KVM')}
+binary = root / 'uart2/qemu-gl-bt'
+
+
+def check(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def environment():
+    # Use only the environment section of the local UART2 launcher.
+    header, marker, rest = Path('uart2/start.sh').read_text().partition('\nrun=$1\n')
+    check(marker and header.endswith('set -eu'), 'Unexpected UART2 environment')
+    output = sp.check_output(['bash', '-c', header + '\nunset DISPLAY XAUTHORITY\nenv -0'])
+    return dict(item.split('=', 1) for item in output.decode().split('\0') if item)
+
+
+def qmp(run, action):
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(6)
+        sock.connect(str(run / 'qmp.sock'))
+        with sock.makefile('rb') as stream:
+            check('QMP' in json.loads(stream.readline()), 'QMP is unavailable')
+            for name in ('qmp_capabilities', action):
+                sock.sendall(json.dumps({'execute': name}).encode() + b'\n')
+                while True:
+                    line = stream.readline()
+                    if not line and name == 'quit':
+                        return None
+                    reply = json.loads(line)
+                    if 'error' in reply:
+                        raise RuntimeError(str(reply['error']))
+                    if 'return' in reply:
+                        break
+            return reply['return']
+
+
+def directory(key):
+    return root / ('Radio-' + key)
+
+
+def active_vm():
+    for key in profiles:
+        run = directory(key)
+        pidfile = run / 'vm.pid'
+        if not pidfile.exists():
+            continue
+        pid = pidfile.read_text().strip()
+        check(pid.isdecimal(), 'Invalid PID')
+        proc = Path('/proc') / pid
+        check((proc / 'exe').resolve() == binary and (proc / 'cwd').resolve() == run,
+              'Check the PID in ' + str(pidfile))
+        check(qmp(run, 'query-name')['name'] == profiles[key][1], 'Unexpected VM identity')
+        return key
+    return None
+
+
+def halted(run):
+    with (run / 'console.log').open('rb') as log:
+        log.seek(max(0, os.fstat(log.fileno()).st_size - 1024))
+        return b'System halted' in log.read()
+
+
+def config(key, env):
+    base_name, vm_name = profiles[key]
+    base = root / base_name
+    check(not (base / 'vm.pid').exists() and halted(base), 'Base image was not shut down cleanly')
+    cmd = json.loads((base / 'args.json').read_text())
+    check(cmd[:4] == ['taskset', '-c', '0-3', str(binary)] and '-S' in cmd, 'Unexpected QEMU command')
+    prefix = 'if=sd,index=0,format=qcow2,file='
+    required = {'-name': vm_name, '-vnc': '127.0.0.1:2', '-nic': 'none', '-pidfile': 'vm.pid',
+                '-drive': prefix + str(base / 'boot.qcow2'), '-qmp': 'unix:qmp.sock,server=on,wait=off',
+                '-accel': 'kvm,kernel-irqchip=on'}
+    for flag, value in required.items():
+        check(cmd.count(flag) == 1 and cmd[cmd.index(flag)+1] == value, 'Check ' + flag)
+    cmd[cmd.index('-drive')+1] = prefix + str(directory(key) / 'boot.qcow2')
+    check(os.access('/dev/kvm', os.R_OK | os.W_OK), 'KVM is not accessible')
+    if key == 'caros':
+        check(os.access('/dev/dri/renderD128', os.R_OK | os.W_OK), 'GPU is not accessible')
+        sp.run(['python3', '-c', 'import model08, runner08, Automotive.qf'], env=env, check=True)
+    return base, cmd
+
+
+def prepare(key, env):
+    base, cmd = config(key, env)
+    run = directory(key)
+    disk = run / 'boot.qcow2'
+    if not run.exists():
+        run.mkdir(mode=0o700)
+        for name in ('Image', 'rd.gz', 'board.dtb'):
+            shutil.copyfile(base / name, run / name)
+        sp.run(['qemu-img', 'create', '-q', '-f', 'qcow2', '-F', 'qcow2', '-b',
+                base / 'boot.qcow2', disk], check=True)
+        (run / 'args.json').write_text(json.dumps(cmd, indent=2))
+    check(not run.is_symlink() and not disk.is_symlink(), 'Invalid working disk')
+    check(json.loads((run / 'args.json').read_text()) == cmd, 'Disk configuration has changed')
+    info = json.loads(sp.check_output(['qemu-img', 'info', '--output=json', disk]))
+    check(info['format'] == 'qcow2' and info.get('backing-filename') == str(base / 'boot.qcow2'),
+          'Unexpected backing image')
+    for name in ('qmp.sock', 'tty.sock', 'mcu.sock', 'uart2.sock'):
+        check(not (run / name).exists(), 'Socket already exists: ' + str(run / name))
+    for name in ('mcu.json', 'console.log', 'qemu.log', 'relay.log', 'input-recovery.log'):
+        file = run / name
+        if file.is_file():
+            file.replace(run / (name + '.prev'))
+    return run, cmd
+
+
+def wait_for(test, seconds, message, children=()):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if any(p.poll() is not None for p in children):
+            break
+        if test():
+            return
+        time.sleep(0.4)
+    raise RuntimeError(message)
+
+
+def viewers(run):
+    data = qmp(run, 'query-vnc')
+    check(data.get('enabled') and data.get('host') == '127.0.0.1' and data.get('service') == '5902',
+          'Local VNC is unavailable')
+    return len(data.get('clients', []))
+
+
+def recover_inputs(pid):
+    run = directory('caros')
+    pidfile = run / 'vm.pid'
+    for delay in (0, 50):
+        time.sleep(delay)
+        if not pidfile.exists() or pidfile.read_text().strip() != pid:
+            return
+        if active_vm() != 'caros' or not qmp(run, 'query-status')['running']:
+            return
+        if (run / 'console.log').exists() and halted(run):
+            return
+        if delay:
+            print('Checking input devices again after boot', flush=True)
+        result = sp.run(['python3', '-u', 'uart2/recover.py', run.name])
+        if result.returncode == 0:
+            return
+    sys.exit('Check the pointer and carOS navigation bar')
+
+
+def launch(key):
+    check(shutil.disk_usage(root).free > 1100 * 1024**2, 'Not enough free disk space on the Pi')
+    check(not list(root.glob('*/vm.pid')), 'Another VM or an existing vm.pid file was found')
+    with socket.socket() as probe:
+        probe.bind(('127.0.0.1', 5902))
+    env = environment()
+    run, cmd = prepare(key, env)
+    def spawn(log, args, cwd=root):
+        with (run / log).open('wb') as out:
+            return sp.Popen(args, cwd=cwd, env=env, start_new_session=True,
+                            stdin=sp.DEVNULL, stdout=out, stderr=sp.STDOUT)
+    def mcu():
+        state = run / 'mcu.json'
+        return json.loads(state.read_text())['state'] if state.exists() else ''
+    children = []
+    try:
+        if key == 'caros':
+            print('Starting V08 MCU...', flush=True)
+            children.append(spawn('relay.log', ['nice', '-n', '5', 'python3', '-u', 'relay140.py', run.name]))
+            wait_for(lambda: mcu() == 'ready', 130, 'Check ' + str(run / 'relay.log'), children)
+        children.append(spawn('qemu.log', cmd, run))
+        wait_for(lambda: (run / 'qmp.sock').is_socket() and (run / 'vm.pid').exists(),
+                 35, 'Check ' + str(run / 'qemu.log'), children)
+        if key == 'caros':
+            wait_for(lambda: mcu() in ('connected', 'running'), 25, 'MCU disconnected', children)
+        check(active_vm() == key and qmp(run, 'query-kvm')['enabled'], 'KVM verification failed')
+        check(len(qmp(run, 'query-cpus-fast')) == 4, 'Unexpected CPU count')
+        viewers(run)
+    except BaseException:
+        # Only terminate our new processes before the guest starts writing.
+        for child in reversed(children):
+            if child.poll() is None:
+                child.terminate()
+        raise
+    qmp(run, 'cont')
+    spawn('space.log', ['python3', 'space-caros.py', run.name])
+    if key == 'caros':
+        pid = (run / 'vm.pid').read_text().strip()
+        spawn('input-recovery.log', [sys.executable, str(Path(__file__).resolve()), '--input', pid])
+    print('VM started:', key, flush=True)
+
+
+def shutdown(run):
+    state = qmp(run, 'query-status')
+    if state['status'] == 'shutdown' and not state['running']:
+        print('Guest already shut down. Closing QEMU...', flush=True)
+    elif not (state['running'] and halted(run)):
+        check(state['running'], f"VM state: {state['status']}. Refusing to force a shutdown.")
+        print('Waiting for Android to shut down...', flush=True)
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.settimeout(6)
+            sock.connect(str(run / 'tty.sock'))
+            for part in (b'\x15sync; ', b'reboot -p\n'):
+                sock.sendall(part)
+                time.sleep(0.3)
+        wait_for(lambda: halted(run) or qmp(run, 'query-status')['status'] == 'shutdown', 90, 'Shutdown not confirmed. QEMU was left running.')
+    if (run / 'vm.pid').exists():
+        qmp(run, 'quit')
+    wait_for(lambda: not (run / 'vm.pid').exists(), 20, 'QEMU has not exited yet')
+    print('VM stopped. Working disk preserved.')
+
+
+def main():
+    parser = argparse.ArgumentParser(description='K706: closing TigerVNC does not stop Android.')
+    parser.add_argument('action', help='Start or reconnect to a profile, show status, stop the VM or check both profiles', type=str.lower, choices=['roco', 'caros', 'status', 'stop', 'check'])
+    action = parser.parse_args().action
+    with Path('.start-radio.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if action == 'check':
+            env = environment()
+            for key in profiles:
+                base, cmd = config(key, env)
+                sp.run(['qemu-img', 'info', '--backing-chain', base / 'boot.qcow2'], stdout=sp.DEVNULL, check=True)
+                print(key, base.name, 'OK')
+            sp.run([binary, '--version'], env=env, check=True)
+            return
+        active = active_vm()
+        if action == 'status':
+            if active:
+                run = directory(active)
+                state = qmp(run, 'query-status')['status']
+                print(active, state, 'KVM:', qmp(run, 'query-kvm')['enabled'],
+                      'VNC 127.0.0.1:5902 - clients:', viewers(run))
+                if state == 'shutdown':
+                    print('Guest is off. Run ./start-radio stop to close QEMU.')
+            else:
+                print('No managed VM is active.')
+            return
+        if action == 'stop':
+            if not active:
+                print('No managed VM is active.')
+                return
+            shutdown(directory(active))
+            return
+        if active and qmp(directory(active), 'query-status')['status'] == 'shutdown':
+            print(f'{active} has shut down. Run ./start-radio stop, then ./start-radio {action}.')
+            sys.exit(1)
+        check(not active or active == action, f'{active} is active. Run ./start-radio stop first.')
+        check(shutil.which('vncviewer'), 'TigerVNC is not installed')
+        check(os.getenv('DISPLAY') and sp.run(['xdpyinfo'], timeout=6, stdout=sp.DEVNULL).returncode == 0,
+              'Start XLaunch and connect using ssh -Y')
+        if not active:
+            launch(action)
+        viewers(directory(action))
+        check(qmp(directory(action), 'query-status')['running'], 'VM is not running. Check disk space and VM status.')
+    print('Opening TigerVNC. Closing the viewer will not stop Android.', flush=True)
+    os.execlp('vncviewer', 'vncviewer', '127.0.0.1::5902')
+
+
+if __name__ == '__main__':
+    try:
+        if len(sys.argv) == 3 and sys.argv[1] == '--input' and sys.argv[2].isdecimal():
+            recover_inputs(sys.argv[2])
+        else:
+            main()
+    except BlockingIOError:
+        sys.exit('Startup or shutdown in progress. Try again shortly.')
+    except (OSError, RuntimeError, ValueError, KeyError, sp.SubprocessError) as exc:
+        sys.exit('Radio: ' + str(exc))

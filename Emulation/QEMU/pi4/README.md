@@ -30,3 +30,30 @@ Non pubblicare immagini, configurazioni OEM, credenziali o log grezzi.
   Non cambia la preferenza di auto-hide. Ripristino manuale verificato in VM;
   il controllo automatico ha confermato tablet e barra presenti a caldo.
   Da verificare il recupero completo al prossimo avvio a freddo.
+
+## Pi 4 launcher (existing lab only)
+
+Run `./start-radio` from the prepared `~/caros-pi4-cm` lab on the Pi.
+These scripts do not provision a new system or flash a physical radio.
+Keep the local environment, QEMU build, MCU modules (`model08`, `runner08`,
+`Automotive.qf`), V08 payload and powered-off base images outside Git.
+The profiles use `RoCoUART2` and `C140g2` respectively. The launcher creates
+and reuses separate `Radio-roco` and `Radio-caros` working disks.
+
+```sh
+./start-radio check
+./start-radio status
+./start-radio roco       # or: ./start-radio caros
+./start-radio stop
+```
+
+Start an X server on the client and use a trusted SSH session with X11
+forwarding. TigerVNC runs on the Pi; QEMU listens only on 127.0.0.1:5902.
+Closing the viewer leaves Android running. Repeat the same profile to
+reconnect. Stop the current VM before switching profiles. If Android has
+already shut down and QEMU reports `shutdown`, `stop` closes QEMU without
+sending another guest shutdown command. A paused VM is not a shutdown.
+
+`relay140.py` connects the carOS MCU. `space-caros.py` uses `qmp.py` to pause
+QEMU on low space. The carOS input recovery check may retry once after boot;
+it is not a fix for the underlying virtual USB timing issue.
