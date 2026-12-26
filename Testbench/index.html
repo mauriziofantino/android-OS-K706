@@ -40,7 +40,8 @@ footer{margin-top:19px;padding-top:13px;border-top:1px solid var(--edge)}.critic
 </header>
 <nav aria-label="Execution mode">
   <button data-mode="behavioral">Behavioral simulator</button>
-  <button data-mode="firmware">Original QF05 binary</button>
+  <button data-mode="firmware">RoCo · QF05 V02</button>
+  <button data-mode="caros">carOS · QF05 V08 TEST</button>
   <button data-mode="replay">Trace replay</button>
   <button disabled title="No hardware endpoint is registered">Physical · unavailable</button>
   <button id="reset" data-op="reset">Reset mode</button>
@@ -62,7 +63,7 @@ footer{margin-top:19px;padding-top:13px;border-top:1px solid var(--edge)}.critic
    </div>
    <div id="binary" hidden>
     <div class="row"><button id="bootComplete" class="primary" data-op="boot_complete">Boot complete</button><button data-op="sleep">Sleep</button><button data-op="wake">Wake</button></div>
-    <div class="row"><button data-op="step" data-value="160000">Advance 160k visits</button></div>
+    <div class="row"><button data-op="step" data-value="160000">160k visite</button><button data-op="step" data-value="1000000">1M visite</button></div>
     <h3>Firmware input</h3>
    </div>
    <div id="transportControls">
@@ -81,7 +82,24 @@ footer{margin-top:19px;padding-top:13px;border-top:1px solid var(--edge)}.critic
    <h2><span class="num">02</span>ADC fixture</h2>
    <h3>8-bit samples / 7-bit calibration</h3>
    <div id="adcFields"></div><div class="row"><button id="applyADC">Apply and reset</button></div>
+   <div class="row"><button id="liveADC">Aggiorna 7 canali senza reset</button></div>
    <pre id="scans"></pre>
+   <h3>Ingresso digitale · pin in modalità input</h3>
+   <div class="row"><select id="pinSelect" aria-label="Ingresso"></select>
+    <button id="pinLow">Basso</button><button id="pinHigh">Alto</button></div>
+   <h3>Riaccensione · conserva flash virtuale</h3>
+   <div class="row"><button data-op="power_cycle" data-value="none">Nessun chip</button>
+    <button data-op="power_cycle" data-value="tef">TEF · solo boot</button>
+    <button data-op="power_cycle" data-value="dsp">BU32107 · registri</button>
+    <button data-op="power_cycle" data-value="both">Entrambi</button></div>
+   <small>Reset mode riparte da flash vuota. Nessun pin è identificato come ACC o retromarcia.</small>
+   <pre id="nvmStatus"></pre><h3>DSP · attenuazione richiesta (dB)</h3>
+   <pre id="dspLevels"></pre><small>Nessun segnale audio generato. Valori dedotti dai registri.</small>
+   <button id="traceSave">Esporta traccia del banco</button>
+   <h3>Confronto UART · solo nel browser</h3>
+   <small>Traccia JSON con rx_hex e tx_hex dal punto di vista MCU. Finestre e stimoli devono coincidere. Confronto di byte, non di tempi.</small>
+   <input id="reference" type="file" accept=".json" aria-label="Acquisizione UART" style="width:100%">
+   <button id="compare">Confronta ora</button><pre id="delta"></pre><h3>Ultimi cambi di uscita · ODR</h3><pre id="latches"></pre>
   </section>
   <section id="models">
    <h2><span class="num">02</span>DSP &amp; tuner models</h2>
@@ -113,7 +131,7 @@ const el = id => document.getElementById(id);
 const display = (id, value) => { el(id).textContent = value; };
 const count = n => Number(n).toLocaleString('en-US');
 const octets = hex => (hex.match(/../g) || []).join(' ').toUpperCase();
-const modeLabels = {behavioral:'BEHAVIORAL SIMULATOR', firmware:'ORIGINAL QF05 BINARY', replay:'RECORDED TRACE REPLAY'};
+const modeLabels = {behavioral:'BEHAVIORAL SIMULATOR', firmware:'ORIGINAL QF05 BINARY', caros:'QF05 V08 · UNICORN', replay:'RECORDED TRACE REPLAY'};
 let current, busy = false;
 function element(tag, value) {
   const node = document.createElement(tag);
@@ -130,6 +148,7 @@ function card(heading, detail, bytes) {
   el('packets').append(node);
 }
 function render(s) {
+  display('delta','');
   const sim = s.mode === 'behavioral';
   const replay = s.mode === 'replay';
   const r = s.runtime;
@@ -143,7 +162,7 @@ function render(s) {
   for (const id of ['timerBox','traceBox','wireGroup']) el(id).hidden = sim;
   el('fixture').hidden = sim || replay;
   el('transportControls').hidden = replay;
-  el('binary').hidden = s.mode !== 'firmware';
+  el('binary').hidden = sim || replay;
   el('tape').hidden = !replay;
   display('mode', modeLabels[s.mode]);
   display('fidelity', s.fidelity);
@@ -188,6 +207,28 @@ function render(s) {
     el('next').disabled = r.frame_cursor >= r.total_frames;
     [...r.adc.samples,r.adc.factor].forEach((value,index)=>{el('adc'+index).value = value;});
     display('scans',`${count(r.adc.batches)} DMA scans\n[${r.adc.data.join(', ')}]`);
+    if (r.board) {
+      const board = r.board;
+      const hex = n => n.toString(16).padStart(4,'0');
+      const pins = el('pinSelect');
+      const last = pins.value;
+      pins.replaceChildren();
+      for (const [port,bits] of Object.entries(board.digital)) {
+        for (const bit of bits) {
+          const name = port + bit;
+          const level = (board.inputs[port] >> bit) & 1;
+          pins.add(new Option(`P${name} · ${level}`,name));
+        }
+      }
+      if ([...pins.options].some(p=>p.value === last)) pins.value = last;
+      display('nvmStatus',`NVM · ${board.nvm_writes} byte scritti · SHA256 ${board.nvm_digest.slice(0,12)}…\nUART · byte persi: ${r.lost}`);
+      const dsp = board.dsp;
+      display('dspLevels',!dsp ? 'Non collegato' :
+        `${dsp.writes} scritture · ${JSON.stringify(dsp.levels)}\n` +
+        dsp.transactions.slice(-4).map(([tick,raw])=>`${count(tick)}  ${raw}`).join('\n'));
+      display('latches',board.changes.slice(-7).map(([tick,port,mask,state])=>
+        `${count(tick)} P${port} Δ${hex(mask)} → ${hex(state)}`).join('\n'));
+    }
     display('gpio',`DSP: ${r.dsp}\nTuner: ${r.tuner}`);
     display('bus',r.i2c.map(item=>`PB6/7 · ${item.byte} · ninth bit ${item.ninth}\n${item.type}`).join('\n') || 'No decoded two-wire event.');
     for (const frame of r.frames.slice(-8)) card(frame.meaning, count(frame.tick)+' visits',octets(frame.wire));
@@ -247,6 +288,45 @@ for (const name of ['Low','Mid','High']) {
   input.type = 'number'; input.min = 0; input.max = index === 7 ? 127 : 255; input.id = 'adc'+index;
   field.append(input); el('adcFields').append(field);
 });
+function difference(left, right) {
+  if (typeof left !== 'string' || !/^(?:[0-9a-f]{2})+$/i.test(left)) throw Error('Servono byte esadecimali senza spazi');
+  left = left.toLowerCase();
+  for (let n=0;n<Math.max(left.length,right.length);n+=2) {
+    const a=left.slice(n,n+2), b=right.slice(n,n+2);
+    if (a!==b) return `offset ${n/2}: riferimento ${a||'fine'}, banco ${b||'fine'}`;
+  }
+  return null;
+}
+el('compare').onclick = async ()=>{
+  const snapshot=current;
+  try {
+    const file=el('reference').files[0];
+    if (!file || file.size>2000000) throw Error('Seleziona una traccia fino a 2 MB');
+    const ref=JSON.parse(await file.text());
+    if (current!==snapshot) throw Error('Stato cambiato, riprova');
+    const r=snapshot.runtime;
+    if (ref.sha256 && ref.sha256!==r.firmware_sha256) throw Error('Firmware differente');
+    if (r.lost || r.unsupported.length || r.stop!=='budget') throw Error('Esecuzione incompleta o perdita UART');
+    const rx=difference(ref.rx_hex,r.uart_rx);
+    if (rx) throw Error('Stimoli RX diversi: '+rx);
+    const tx=difference(ref.tx_hex,r.uart_tx);
+    const kind=ref.source==='SIL' ? 'SIL' : 'riferimento non certificato';
+    display('delta',tx ? 'TX: '+tx : `RX e TX coincidono (${kind}). Tempi non verificati.`);
+  } catch (error) { display('delta',error.message); }
+};
+el('traceSave').onclick = ()=>{
+  const a = document.createElement('a');
+  a.href = '/v1/trace';
+  a.download = 'qf05-sil.json';
+  a.click();
+};
+el('liveADC').onclick = ()=>update('samples',Array.from({length:7},(_,i)=>+el('adc'+i).value));
+for (const [id,level] of [['pinHigh',true],['pinLow',false]]) {
+  el(id).onclick = ()=>{
+    const pin = el('pinSelect').value;
+    if (pin) update('pin',[pin[0],Number(pin.slice(1)),level]);
+  };
+}
 el('applyADC').onclick = ()=>update('adc',{samples:Array.from({length:7},(_,i)=>+el('adc'+i).value),factor:+el('adc7').value});
 document.querySelectorAll('[data-mode]').forEach(b=>{b.onclick=()=>update('mode',b.dataset.mode);});
 document.querySelectorAll('[data-op]').forEach(b=>{

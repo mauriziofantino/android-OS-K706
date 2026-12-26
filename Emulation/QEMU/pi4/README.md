@@ -55,5 +55,12 @@ already shut down and QEMU reports `shutdown`, `stop` closes QEMU without
 sending another guest shutdown command. A paused VM is not a shutdown.
 
 `relay140.py` connects the carOS MCU. `space-caros.py` uses `qmp.py` to pause
-QEMU on low space. The carOS input recovery check may retry once after boot;
-it is not a fix for the underlying virtual USB timing issue.
+QEMU on low space. The default `start-radio` path does not launch the input
+recovery helper. `./start-radio caros --recover-input` explicitly permits USB
+rebind and bar restart on a new session. This is assisted diagnostics only.
+The older one-shot UART2 launcher still requests recovery; do not mix results.
+
+`--hdmi` and `--fast` require separately prepared Pi binaries. Neither changes
+what can be inferred about the physical board. Keep `--fast` out of reference
+runs. Reconnecting a viewer does not start a clean run or reset a working disk.
+See [bench limits](../../../Documentation/EMULATION_FIDELITY_MATRIX.md).

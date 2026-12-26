@@ -105,7 +105,8 @@ static uint32_t sprd_uart_raw(SPRDUARTState *s)
 
 static void sprd_uart_update(SPRDUARTState *s)
 {
-    qemu_set_irq(s->irq, (sprd_uart_raw(s) & s->ien) != 0);
+    qemu_set_irq(s->irq, !s->ap_gated && !s->ap_reset &&
+                 (sprd_uart_raw(s) & s->ien) != 0);
 }
 
 static uint32_t sprd_uart_divisor(SPRDUARTState *s)
@@ -403,11 +404,25 @@ static void sprd_uart_write(void *opaque, hwaddr offset, uint64_t value, unsigne
     sprd_uart_update(s);
 }
 
+static bool sprd_uart_accepts(void *opaque, hwaddr addr, unsigned size,
+                              bool write, MemTxAttrs attrs)
+{
+    SPRDUARTState *s = opaque;
+
+    if (s->ap_gated || s->ap_reset) {
+        qemu_log_mask(LOG_GUEST_ERROR, "AP UART blocked: gated=%d reset=%d\n",
+                      s->ap_gated, s->ap_reset);
+        return false;
+    }
+    return true;
+}
+
 static const MemoryRegionOps sprd_uart_ops = {
     .read = sprd_uart_read,
     .write = sprd_uart_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = {
+        .accepts = sprd_uart_accepts,
         .min_access_size = 1,
         .max_access_size = 4,
     },
@@ -421,7 +436,7 @@ static int sprd_uart_can_receive(void *opaque)
 {
     SPRDUARTState *s = SPRD_UART(opaque);
 
-    return fifo8_num_free(&s->rx_fifo);
+    return s->ap_gated || s->ap_reset ? 0 : fifo8_num_free(&s->rx_fifo);
 }
 
 static void sprd_uart_receive(void *opaque, const uint8_t *buf, int size)
@@ -429,6 +444,9 @@ static void sprd_uart_receive(void *opaque, const uint8_t *buf, int size)
     SPRDUARTState *s = SPRD_UART(opaque);
     int i;
 
+    if (s->ap_gated || s->ap_reset) {
+        return;
+    }
     for (i = 0; i < size; i++) {
         if (fifo8_is_full(&s->rx_fifo)) {
             s->lsr |= LSR_OE;
@@ -445,7 +463,7 @@ static void sprd_uart_event(void *opaque, QEMUChrEvent event)
 {
     SPRDUARTState *s = SPRD_UART(opaque);
 
-    if (event == CHR_EVENT_BREAK) {
+    if (!s->ap_gated && !s->ap_reset && event == CHR_EVENT_BREAK) {
         s->latched |= INT_BREAK;
         s->lsr |= LSR_BI;
         sprd_uart_update(s);
@@ -470,6 +488,33 @@ static void sprd_uart_reset(DeviceState *dev)
     sprd_uart_update(s);
 }
 
+/* No evidence for exact timeout phase during gating: retain registers and
+ * FIFO, restart a full RX timeout on resume. Reset clears both, even gated. */
+static void sprd_uart_ap_input(void *opaque, int line, int level)
+{
+    SPRDUARTState *s = SPRD_UART(opaque);
+    bool was_blocked = s->ap_gated || s->ap_reset;
+
+    if (line == 0) {
+        s->ap_gated = !level;
+    } else {
+        bool rising = level && !s->ap_reset;
+        s->ap_reset = level;
+        if (rising) {
+            sprd_uart_reset(DEVICE(s));
+        }
+    }
+    if (s->ap_gated || s->ap_reset) {
+        timer_del(s->rx_timeout);
+    } else if (was_blocked) {
+        if (!fifo8_is_empty(&s->rx_fifo)) {
+            sprd_uart_arm_timeout(s);
+        }
+        qemu_chr_fe_accept_input(&s->chr);
+    }
+    sprd_uart_update(s);
+}
+
 static void sprd_uart_init(Object *obj)
 {
     SPRDUARTState *s = SPRD_UART(obj);
@@ -477,6 +522,7 @@ static void sprd_uart_init(Object *obj)
     memory_region_init_io(&s->iomem, obj, &sprd_uart_ops, s, "sprd-uart", 0x100);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+    qdev_init_gpio_in_named(DEVICE(obj), sprd_uart_ap_input, "ap-control", 2);
     fifo8_create(&s->rx_fifo, SPRD_UART_FIFO_SIZE);
     s->rx_timeout = timer_new_ns(QEMU_CLOCK_VIRTUAL, sprd_uart_timeout, s);
 }

@@ -1,5 +1,33 @@
 # Fidelity and local API
 
+## Pi 4: limits of hardware validation
+
+The Pi is a regression bench, not a release target. Earlier rows below describe
+separate experiments, not a single machine with all capabilities enabled.
+Neither RoCoUART2 nor C140g2 is an unmodified hardware reference.
+
+| Area | Evidence available on the Pi | Still unverified on the K706 |
+|---|---|---|
+| Boot | Direct kernel, DTB and ramdisk loading; KVM with four CPUs, GICv2 and EL3 off | Original boot ROM, SPL, U-Boot, verified boot, secure world, eight-core topology and GICv3 |
+| Storage | Working QCOW2 layer over a prepared base; bulk eMMC transfers | Real controller timing, tuning, sudden power loss, protected state and device-specific restore |
+| Display and input | Emulated scanout at 12 Hz; host V3D or NEON; USB HID or touch bridge | Mali driver, panel timing, actual touch controller and wake path |
+| MCU | carOS UART0 connected to V08 firmware in the lab; RoCo UART0 logged only in the observed profile | Physical pin map, timing, supplies, DSP output and reverse video |
+| Shutdown | Host QMP state and guest shutdown markers | ACC power sequence, regulator rails, watchdog and brownout behavior |
+
+For each test, record the exact guest and host revisions, DT changes, base and
+working disk identities, input stimulus, and expected result from the original
+unit. Repeat from the same starting state. Record missing hardware evidence as
+**unverified**, not a pass. Keep the first fault even if a retry succeeds.
+A controller death, launcher crash, forced restart, manual repair or timeout
+extension invalidates the affected clean run. A host-induced timing failure is
+not proof of a fault on the real radio. Report assisted and accelerated runs
+separately. A slower host is not by itself a more accurate clock model.
+
+**Deployment remains blocked.** No Pi result proves firmware acceptance or
+recoverability. See [recovery and stop conditions](RISK_REGISTER.md).
+
+## Evidence by experiment
+
 |Component|Status|What is actually measured|Not represented|
 |---|---|---|---|
 |ARM64 boot|VERIFIED|GKI, boot serial, private ELF PID1, filesystem mount and Binder ioctl|Framework, CTS, physical clocks or board|

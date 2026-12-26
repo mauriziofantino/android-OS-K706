@@ -23,6 +23,7 @@
 !**/*.csv
 !**/*.json
 !**/*.ps1
+!/Testbench/AvviaBanco.cmd
 !**/*.sh
 !**/*.html
 !**/*.toml

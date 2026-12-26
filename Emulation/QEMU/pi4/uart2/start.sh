@@ -24,18 +24,42 @@ if ss -Hlnt 'sport = :5902' | grep -q 5902; then
     echo 'VNC port busy'
     exit 1
 fi
-python3 -u uart2/setup.py "$run" "$base"
-nohup nice -n 5 python3 -u relay140.py "$run" </dev/null >"$run/relay.log" 2>&1 &
-relay=$!
-for attempt in $(seq 1 120); do
-    if test -s "$run/mcu.json"; then
-        break
+if [ "${K706_VEHICLE:-0}" = 1 ]; then
+    vehicle_root=${K706_VEHICLE_ROOT:-$new/vehicle}
+    : "${K706_QF05_V08:?Indicare il percorso assoluto del firmware V08 sulla Pi}"
+    test -f "$vehicle_root/Testbench/vehicle.py"
+    test -f "$vehicle_root/Testbench/vehicle.html"
+    if ss -Hlnt 'sport = :8707' | grep -q 8707; then
+        echo 'Porta cruscotto occupata'
+        exit 1
     fi
-    kill -0 "$relay"
-    sleep 1
-done
-grep -q 'ready' "$run/mcu.json"
-nohup python3 run-caros.py "$run" </dev/null >"$run/qemu.log" 2>&1 &
+    (cd "$vehicle_root" && python3 -B -c 'from MCU.qf05 import firmware; firmware("caros")')
+fi
+python3 -u uart2/setup.py "$run" "$base"
+if [ "${K706_VEHICLE:-0}" = 1 ]; then
+    # The overlay has its own UART0 endpoint. Never run a second MCU relay.
+    nohup python3 -u "$vehicle_root/Testbench/vehicle.py" "$run" </dev/null >"$run/qemu.log" 2>&1 &
+    vehicle_pid=$!
+    for attempt in $(seq 1 180); do
+        if grep -qs 'connected' "$run/mcu.json"; then
+            break
+        fi
+        kill -0 "$vehicle_pid" || { echo "Avvio non riuscito: $run/qemu.log"; exit 1; }
+        sleep 1
+    done
+else
+    nohup nice -n 5 python3 -u relay140.py "$run" </dev/null >"$run/relay.log" 2>&1 &
+    relay=$!
+    for attempt in $(seq 1 120); do
+        if test -s "$run/mcu.json"; then
+            break
+        fi
+        kill -0 "$relay"
+        sleep 1
+    done
+    grep -q 'ready' "$run/mcu.json"
+    nohup python3 run-caros.py "$run" </dev/null >"$run/qemu.log" 2>&1 &
+fi
 for attempt in $(seq 1 20); do
     if grep -qE 'connected|running' "$run/mcu.json"; then
         break

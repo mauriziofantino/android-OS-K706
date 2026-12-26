@@ -99,6 +99,12 @@ struct K706MachineState {
     MachineState parent_obj;
     DeviceState *gic;
     bool touch_bridge;
+    bool aon_gates;
+    bool apcputs0;
+    bool ap_apb;
+    bool i2c0;
+    bool spl_scratch;
+    DeviceState *ap_controller;
     bool el3;                   /* authored EL3 firmware (-bios); off for HVF/KVM */
     uint32_t gic_version;       /* 3 (default, original) or 2 (experimental) */
     uint64_t kernel_entry;      /* el3=off: PC of CPU 0 at reset */
@@ -273,6 +279,14 @@ static void k706_create_sprd_uart(K706MachineState *kms, hwaddr base, int spi,
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, qdev_get_gpio_in(kms->gic, spi));
+    if (kms->ap_controller) {
+        int port = (base - K706_UART0) >> 20;
+
+        qdev_connect_gpio_out_named(kms->ap_controller, "uart-gate", port,
+                                    qdev_get_gpio_in_named(dev, "ap-control", 0));
+        qdev_connect_gpio_out_named(kms->ap_controller, "uart-reset", port,
+                                    qdev_get_gpio_in_named(dev, "ap-control", 1));
+    }
 }
 
 /*
@@ -457,6 +471,14 @@ static void k706_init(MachineState *machine)
         error_report("k706: el3=off runs no EL3 firmware; remove -bios");
         exit(1);
     }
+    if (kms->apcputs0 && (!kms->aon_gates || !tcg_enabled())) {
+        error_report("k706: apcputs0 needs aon-gates=on and TCG");
+        exit(1);
+    }
+    if (kms->spl_scratch && (kms->el3 || !tcg_enabled())) {
+        error_report("k706: spl-scratch needs el3=off and TCG");
+        exit(1);
+    }
     if (kms->el3 && !tcg_enabled()) {
         error_report("k706: hardware acceleration has no EL3; use el3=off");
         exit(1);
@@ -516,9 +538,51 @@ static void k706_init(MachineState *machine)
     } else {
         qemu_register_reset(k706_el1_reset, kms);
     }
+    if (kms->spl_scratch) {
+        /* SPL experiment only. Do not initialize the DDR descriptor here.
+         * These windows back the two-word capacity mirror and code/BSS;
+         * they are not a model of the BootROM or the complete on-chip RAM.
+         */
+        MemoryRegion *mirror = g_new0(MemoryRegion, 1);
+        MemoryRegion *scratch = g_new0(MemoryRegion, 1);
+
+        memory_region_init_ram(mirror, NULL, "k706.spl-mirror",
+                               8, &error_fatal);
+        memory_region_add_subregion(sysmem, 0x3000, mirror);
+        memory_region_init_ram(scratch, NULL, "k706.spl-scratch",
+                               64 * KiB, &error_fatal);
+        memory_region_add_subregion(sysmem, 0xd000, scratch);
+    }
     k706_create_gic(kms, sysmem);
     k706_create_systimer(K706_AON_SYSFRT, 32768, true);
     k706_create_systimer(K706_AON_SYST, 1000, false);
+    if (kms->i2c0 && !kms->ap_apb) {
+        error_report("k706: i2c0 needs ap-apb=on");
+        exit(1);
+    }
+    if (kms->ap_apb) {
+        kms->ap_controller = sysbus_create_simple("k706-ap-apb", 0x71000000, NULL);
+    }
+    if (kms->i2c0) {
+        DeviceState *i2c = sysbus_create_simple("k706-i2c0", 0x70300000,
+                                               qdev_get_gpio_in(kms->gic, 11));
+        for (int line = 0; line < 2; line++) {
+            qdev_connect_gpio_out_named(kms->ap_controller, "i2c0-control", line,
+                                        qdev_get_gpio_in_named(i2c, "ap-control", line));
+        }
+    }
+    if (kms->aon_gates) {
+        DeviceState *aon = qdev_new("k706-aon-gates");
+        SysBusDevice *bus = SYS_BUS_DEVICE(aon);
+
+        qdev_prop_set_bit(aon, "ts0-present", kms->apcputs0);
+        qdev_prop_set_uint32(aon, "ts0-rate", K706_CNTFRQ_HZ);
+        sysbus_realize_and_unref(bus, &error_fatal);
+        sysbus_mmio_map(bus, 0, 0x327d0000);
+        if (kms->apcputs0) {
+            sysbus_mmio_map(bus, 1, 0x32610000);
+        }
+    }
     k706_create_glb(K706_PMU_APB, K706_PMU_APB_SIZE, "pmu-apb", true);
     k706_create_glb(K706_MM_AHB, K706_MM_AHB_SIZE, "mm-ahb", false);
     k706_create_glb(K706_AP_AHB, K706_AP_AHB_SIZE, "ap-ahb", false);
@@ -526,6 +590,9 @@ static void k706_init(MachineState *machine)
     k706_create_display(kms, sysmem);
     k706_create_sprd_uart(kms, K706_UART0, K706_SPI_UART0, serial_hd(0));
     k706_create_sprd_uart(kms, K706_UART1, K706_SPI_UART1, serial_hd(1));
+    if (kms->ap_apb) {
+        k706_create_sprd_uart(kms, 0x70200000, 4, serial_hd(3));
+    }
     if (kms->touch_bridge) {
         k706_create_touch_bridge(kms);
     }
@@ -576,6 +643,56 @@ static void k706_set_gic_version(Object *obj, Visitor *v, const char *name,
     K706_MACHINE(obj)->gic_version = value;
 }
 
+static bool k706_get_aon_gates(Object *obj, Error **errp)
+{
+    return K706_MACHINE(obj)->aon_gates;
+}
+
+static void k706_set_aon_gates(Object *obj, bool value, Error **errp)
+{
+    K706_MACHINE(obj)->aon_gates = value;
+}
+
+static bool k706_get_apcputs0(Object *obj, Error **errp)
+{
+    return K706_MACHINE(obj)->apcputs0;
+}
+
+static void k706_set_apcputs0(Object *obj, bool value, Error **errp)
+{
+    K706_MACHINE(obj)->apcputs0 = value;
+}
+
+static bool k706_get_ap_apb(Object *obj, Error **errp)
+{
+    return K706_MACHINE(obj)->ap_apb;
+}
+
+static void k706_set_ap_apb(Object *obj, bool value, Error **errp)
+{
+    K706_MACHINE(obj)->ap_apb = value;
+}
+
+static bool k706_get_i2c0(Object *obj, Error **errp)
+{
+    return K706_MACHINE(obj)->i2c0;
+}
+
+static void k706_set_i2c0(Object *obj, bool value, Error **errp)
+{
+    K706_MACHINE(obj)->i2c0 = value;
+}
+
+static bool k706_get_spl_scratch(Object *obj, Error **errp)
+{
+    return K706_MACHINE(obj)->spl_scratch;
+}
+
+static void k706_set_spl_scratch(Object *obj, bool value, Error **errp)
+{
+    K706_MACHINE(obj)->spl_scratch = value;
+}
+
 static void k706_instance_init(Object *obj)
 {
     K706MachineState *kms = K706_MACHINE(obj);
@@ -617,6 +734,24 @@ static void k706_class_init(ObjectClass *oc, const void *data)
     mc->minimum_page_bits = 12;
     mc->block_default_type = IF_SD;
     mc->no_cdrom = 1;
+    object_class_property_add_bool(oc, "spl-scratch", k706_get_spl_scratch,
+                                   k706_set_spl_scratch);
+    object_class_property_set_description(oc, "spl-scratch",
+        "Experimental SPL code and DDR mirror RAM (TCG, el3=off)");
+    object_class_property_add_bool(oc, "i2c0", k706_get_i2c0, k706_set_i2c0);
+    object_class_property_set_description(oc, "i2c0",
+        "SharkL5Pro I2C0 polling master; empty bus, requires ap-apb=on");
+    object_class_property_add_bool(oc, "ap-apb", k706_get_ap_apb, k706_set_ap_apb);
+    object_class_property_set_description(oc, "ap-apb",
+        "AP EB/RST with UART0-2 gates and resets; synthetic all-off baseline");
+    object_class_property_add_bool(oc, "apcputs0", k706_get_apcputs0,
+                                   k706_set_apcputs0);
+    object_class_property_set_description(oc, "apcputs0",
+        "Experimental TS0 output clock; no CPU counter gating (requires aon-gates and TCG)");
+    object_class_property_add_bool(oc, "aon-gates", k706_get_aon_gates,
+                                   k706_set_aon_gates);
+    object_class_property_set_description(oc, "aon-gates",
+        "UMS512 AON APB clock latches only; synthetic all-off reset (off by default)");
     object_class_property_add_bool(oc, "touch-bridge", k706_get_touch_bridge,
                                    k706_set_touch_bridge);
     object_class_property_set_description(oc, "touch-bridge",

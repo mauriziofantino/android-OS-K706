@@ -2,7 +2,7 @@ From: K706 NEXT Engineering <k706-engineering@localhost.invalid>
 Subject: [PATCH 1/3] hw/arm, hw/char, hw/display, hw/misc, hw/timer: build the k706 machine and its SPRD devices
 
 Kconfig and meson integration for files added from Emulation/QEMU/src:
-hw/arm/k706.c, hw/char/sprd_uart.c, hw/misc/sprd_glb.c and hw/display/sprd_dpu.c,
+hw/arm/k706.c, hw/char/sprd_uart.c, hw/misc/sprd_glb.c, hw/misc/sprd_i2c.c and hw/display/sprd_dpu.c,
 hw/display/sprd_dsi.c (built with CONFIG_K706, no new symbol), hw/timer/sprd_systimer.c
 and their headers under include/hw.
 
@@ -11,7 +11,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
 diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
 --- a/hw/arm/Kconfig
 +++ b/hw/arm/Kconfig
-@@ -171,6 +171,19 @@
+@@ -171,6 +171,20 @@
      select DS1338 # I2C RTC+NVRAM
      select USB_OHCI_SYSBUS
  
@@ -23,6 +23,7 @@ diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
 +    select PL011 # VSM log UART (secure)
 +    select PL061 # secure GPIO -> gpio-pwr
 +    select GPIO_PWR
++    select I2C
 +    select SDHCI
 +    select SD
 +    select SPRD_UART
@@ -84,7 +85,7 @@ diff --git a/hw/misc/meson.build b/hw/misc/meson.build
    'bcm2835_powermgt.c',
  ))
  system_ss.add(when: 'CONFIG_SLAVIO', if_true: files('slavio_misc.c'))
-+system_ss.add(when: 'CONFIG_K706', if_true: files('sprd_glb.c'))
++system_ss.add(when: 'CONFIG_K706', if_true: files('sprd_glb.c', 'sprd_i2c.c'))
  system_ss.add(when: 'CONFIG_ZYNQ', if_true: files('zynq_slcr.c'))
  system_ss.add(when: 'CONFIG_XLNX_ZYNQ_DDRC', if_true: files('xlnx-zynq-ddrc.c'))
  system_ss.add(when: 'CONFIG_XLNX_ZYNQMP_ARM', if_true: files('xlnx-zynqmp-crf.c'))

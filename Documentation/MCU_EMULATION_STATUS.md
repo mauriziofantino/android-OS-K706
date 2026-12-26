@@ -64,3 +64,46 @@ Function-entry marks are recorded just before the instruction; memory events inc
 **Fidelity:** selected APB prescaling gives a modeled 12 MHz serial source, divider 104, approximately 115385 baud for the 115200 request. The 48 MHz core and three clocks per visit are hypotheses. TIM3 uses prescaler 23 and reload 999. NVIC priority arbitration, ISER/ICER, pending, PRIMASK, stacking on MSP, actual ISR instructions and exception return are modeled. No nesting, tail chaining or PSP support. Scheduling is polled every 32 visits in the main-loop phase. No claim of precise latency. USART2 is configured only; no CAN traffic claim. ADC fixture order is channels 1, 4, 5, 6, 7, 8, 9; the 8-bit samples and 7-bit calibration are arbitrary lab inputs. DMA supports only the observed circular geometry. Neither idle nor unmodeled GPIO behavior is evidence of real pin levels.
 
 **Remaining limits:** only one candidate two-wire byte `C8` with ninth bit high; no acknowledged device. No supported DSP, tuner or watchdog transaction was required during the observed window. Unmodeled accesses trap rather than fake success. Watchdog, RTC, external interrupts, full I2C/SPI, actual DSP and tuner initialization, heartbeat identity, full CAN and alternate silicon branch remain open. Sleep and wake returned protocol responses but not measured physical standby. The extended profile ended at a deliberate budget, not an ADC or UART fault. Preserve the failure PC for any newly observed trap.
+
+
+## Banco V08 e V02 · comportamento osservato, non equivalenza fisica
+
+Nel worktree Windows del banco, Testbench/AvviaBanco.cmd seleziona V08 TEST, porta
+8706 su loopback. Python 3.11, Unicorn 2.1.4, Capstone 5.0.6. Fuori dal banco,
+impostare K706_QF05_V02_DIR (directory archivio RoCo) e K706_QF05_V08 (payload
+carOS). Eseguire `python -B -m unittest Tests.test_board_io` e
+`python -B Testbench/lab.py --profile caros`. Il profilo firmware è V02;
+behavioral è un modello separato, mai fonte di risposte per il firmware.
+
+Il relay Emulation.mcu_link sceglie K706_MCU_PROFILE=roco|caros e
+K706_MCU_DEVICES=none|dsp|tef|both. Non sostituisce automaticamente il relay
+privato relay140 della Pi. L'esperimento UART2 è separato: h5.py si esegue
+dalla directory di sessione QEMU contenente uart2.sock. Solo negoziazione
+H5 (finestra 1 senza CRC), stop al primo opcode HCI, nessuna identità simulata.
+
+Prova discriminante V08: avvio pulito, boot_complete, portare PA0 basso e
+avanzare quattro volte di un milione di visite. Senza DSP: cinque scritture
+indirizzo 0x80 senza ACK. Con BU32107: selezione 0900 e sei codici 58, quindi
+sei attenuazioni richieste di −12 dB. Dal pannello collegare il modello tramite
+riaccensione prima del boot_complete; la flash preservata cambia le tempistiche.
+L'ulteriore scrittura FEFE 81 è solo registrata. Non ne dedurre l'effetto.
+Con PA0 alto non si osserva la stessa sequenza nella finestra. Non identificare
+PA0 con ACC senza misura. I tentativi prima di configurare GPIOB non ricevono
+ACK. Il tempo è sintetico. Il DSP assume alimentazione e reset già stabilizzati,
+conserva scritture ma non modella tutti gli effetti, default o eccezioni
+all'autoincremento. Il TEF opzionale implementa solo presenza e stato di boot.
+TIM1 e TIM14: sottoinsieme base tempi, non forma d'onda PWM. Il bit 15 a offset
+0x44 su TIM14/TIM3 è un latch sperimentale, non prova di BDTR fisico.
+
+Confronto UART: importare JSON locale con rx_hex e tx_hex (esadecimale continuo,
+rispettivamente byte ricevuti e trasmessi dalla MCU), sha256 facoltativo del
+firmware. Stessa finestra, stessi ingressi e medesimo stato iniziale. Esportazione
+SIL su /v1/trace: RX consumati, TX completati, registri con tick, finestre
+circolari GPIO e I2C; non include flash o un dump della radio. La corrispondenza
+dei byte non convalida tempi, MCU fisica, livelli elettrici o uscita sonora.
+Per il confronto hardware servono acquisizioni passive sincronizzate UART,
+PB6/7, PA0 e alimentazioni con eventi annotati; nessuna connessione fisica qui.
+
+Riferimenti: [ROHM bus p.60](https://www.alldatasheet.net/html-pdf/2138051/ROHM/BU32107EFV-M/7373/60/BU32107EFV-M.html),
+[ROHM DVol p.93](https://www.alldatasheet.net/html-pdf/2138051/ROHM/BU32107EFV-M/11432/93/BU32107EFV-M.html),
+[TEF668X §§5-6](https://raw.githubusercontent.com/makserge/tef6686_radio/master/User_Manual_TEF6686.pdf).

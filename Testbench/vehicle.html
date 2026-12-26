@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="it"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>K706 • Veicolo</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:1050px;padding:28px 22px;background:#0d141c;color:#edf4fb;font:16px system-ui,sans-serif}header,.row{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}h1{font-size:clamp(25px,4vw,38px);margin:5px 0}small,p,footer{color:#a9bbcc;line-height:1.55}small{font:13px monospace}#link{padding:10px 15px;background:#243340;border-radius:20px;color:#ffca91}.ok,#link.ok{color:#6ee6bb}.grid{display:grid;grid-template-columns:repeat(2,1fr);gap:14px;margin:22px 0}section,button{background:#172433;border:1px solid #33485a;border-radius:17px;padding:20px}button{display:grid;gap:14px;text-align:left;font:inherit;color:inherit;cursor:pointer;min-width:0}button:hover:not(:disabled){border-color:#ffd2a3}button:disabled{opacity:.58;cursor:default}button[aria-pressed=true]{background:#243747;border-color:#f4b77b}button b{font-size:20px}button strong{color:#f7c38f}button i{width:38px;height:20px;display:inline-block;border-radius:16px;background:#43566b;padding:3px}button i:before{content:"";display:block;width:14px;height:14px;background:#fff;border-radius:50%}button[aria-pressed=true] i{background:#ffb977}button[aria-pressed=true] i:before{margin-left:auto;background:#142233}h2{font-size:18px;margin:0}#events{font:14px/1.8 monospace;color:#bbd8e8;overflow:auto;max-height:260px;white-space:pre-wrap}#error{color:#ffab8b}footer{margin:20px 0;font-size:14px}#stats{font-variant-numeric:tabular-nums}details{margin-top:18px}summary{cursor:pointer}#dsp{font:14px monospace;color:#7cdbcb}@media(max-width:600px){.grid{grid-template-columns:1fr}body{padding:15px}button{padding:14px;gap:10px}}
+</style>
+<header><div><small>K706 / QF05 V08</small><h1>Simulatore veicolo</h1></div><b id="link" role="status">Connessione…</b></header>
+<div class="row"><span id="target"></span><small id="stats"></small></div>
+<p>Inserisci il contatto e attendi il messaggio ACC. Poi prova gli altri ingressi. La MCU può rispondere con ritardo.</p>
+<div class="grid" id="controls"></div><div role="alert" id="error"></div>
+<section><div class="row"><h2>Riscontro della MCU</h2><small>UART0 → VM</small></div><p id="dsp"></p><div id="events"></div>
+<details><summary>Diagnostica del collegamento</summary><p id="extra"></p><p>La conferma indica un messaggio inviato alla seriale, non che Android lo abbia applicato. Per il freno si mostra il livello elettrico: polarità da verificare. ACC non interrompe l’alimentazione della VM.</p></details></section>
+<footer>Profilo sperimentale · segnali dedotti dal firmware. Nessuna connessione alla radio fisica. La retromarcia non genera immagini video.</footer>
+<script>
+const byId=id=>document.getElementById(id);
+const labels={acc:'Contatto ACC',reverse:'Retromarcia',lights:'Fari',brake:'Freno a mano'};
+const statusText={online:'UART0 collegata',waiting:'In attesa della VM',applying:'Applicazione in corso',closed:'VM scollegata',fault:'MCU arrestata',stale:'MCU non aggiornata',offline:'Server non raggiungibile'};
+let state=null,busy=false,reading=false;
+for(const [key,name] of Object.entries(labels)){
+  const b=document.createElement('button');
+  b.id=key;
+  b.disabled=true;
+  b.innerHTML='<span class="row"><b></b><i></i></span><span class="row"><strong>—</strong><small></small></span><span class="result">In attesa</span>';
+  b.querySelector('b').textContent=name;
+  b.onclick=()=>change(key);
+  byId('controls').append(b);
+}
+function render(s){
+  state=s;
+  const live=s.status==='online';
+  byId('link').textContent=statusText[s.status];
+  byId('link').className=live?'ok':'';
+  byId('target').textContent=s.label||'Nessun collegamento';
+  byId('stats').textContent=s.lines?`RX ${s.rx} B   ·   TX ${s.tx} B   ·   persi ${s.lost}`:'';
+  for(const key of Object.keys(labels)){
+    const b=byId(key), item=s.lines?.[key];
+    b.disabled=busy||!live||s.pending||!item?.available;
+    const result=b.querySelector('.result');
+    const active=!!item?.on;
+    b.setAttribute('aria-pressed',String(active));
+    b.querySelector('strong').textContent=!item?'—':key==='brake'?(active?'Ingresso basso':'Ingresso alto'):(active?'Inserito':'Disinserito');
+    b.querySelector('small').textContent=item?`${item.pin} · CID ${item.cid}`:'';
+    const match=item?.fresh&&item.raw===item.expected;
+    result.className='result'+(match&&live?' ok':'');
+    result.textContent=!live?'Non operativo':!item.available?'Pin non disponibile':!item.fresh?'Nessun nuovo messaggio':`MCU: ${item.raw} · ${match?'valore atteso':'valore differente'}`;
+  }
+  byId('events').textContent=(s.events||[]).slice(0,10).map(([n,k,text])=>`${n.toLocaleString('it')}   ${labels[k]}   ${text}`).join('\n')||'Nessun evento';
+  byId('extra').textContent=s.lines?`${s.visits.toLocaleString('it')} visite firmware · ${s.frames} frame · ${s.errors} errori di decodifica · ADC ${s.adc.join(' / ')}`:'';
+  const levels=Object.entries(s.dsp?.levels||{});
+  byId('dsp').textContent=levels.length?'DSP · '+levels.map(([k,v])=>`${k} ${v}`).join(' / ')+' dB':'Nessuna attenuazione DSP rilevata';
+}
+async function refresh(){
+  if(reading||busy)return;
+  reading=true;
+  try{
+    const r=await fetch('/state',{cache:'no-store',signal:AbortSignal.timeout(3500)});
+    if(!r.ok)throw Error();
+    const data=await r.json();
+    if(!busy)render(data);
+  }catch{render({status:'offline'});}
+  finally{reading=false;}
+}
+async function change(key){
+  if(busy||byId(key).disabled)return;
+  const {session,revision,lines}=state;
+  busy=true;
+  render(state);
+  byId('error').textContent='';
+  try{
+    const r=await fetch('/line',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({session,revision,line:key,on:!lines[key].on}),signal:AbortSignal.timeout(3500)});
+    if(!r.ok)throw Error((await r.json()).error||'Richiesta rifiutata');
+  }catch(e){byId('error').textContent=e.message;}
+  finally{busy=false;await refresh();}
+}
+refresh();
+setInterval(refresh,650);
+</script></html>

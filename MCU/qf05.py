@@ -26,8 +26,22 @@ if not SOURCE.is_dir() and (LOCAL / 'raw-subset' / 'Original_Firmware' / 'MCU').
     SOURCE = LOCAL / 'raw-subset' / 'Original_Firmware' / 'MCU'    # portable bundle (Scripts/k706_bundle.py)
 
 
-def firmware():
-    files = list(SOURCE.glob('*QF05.V02.13.20251124.004121.zip'))
+V08 = '16deac63f4c558c565f9ffae8e6a7cbc9539c35a58b8acbf5fb4d006dc7284b5'
+
+
+def firmware(profile='roco'):
+    if profile == 'caros':
+        path = os.environ.get('K706_QF05_V08')
+        if not path:
+            raise ValueError('Select the local V08 payload via K706_QF05_V08')
+        binary = Path(path).read_bytes()
+        if hashlib.sha256(binary).hexdigest() != V08:
+            raise ValueError('Not the pinned QF05.V08.22 payload')
+        return binary
+    if profile != 'roco':
+        raise ValueError('unknown MCU profile')
+    directory = Path(os.environ.get('K706_QF05_V02_DIR', SOURCE))
+    files = list(directory.glob('*QF05.V02.13.20251124.004121.zip'))
     if len(files) != 1:
         raise ValueError('Expected the single V3 QF05 archive')
     with zipfile.ZipFile(files[0]) as outer:
@@ -51,7 +65,7 @@ def analyze(binary):
         literal = (table[1] & ~1) - base
         if binary[literal:literal + 6] == bytes.fromhex('0e4880f30888'):
             maps.append(hex(base))
-    return dict(bytes=len(binary), sha256=EXPECTED, sp=hex(table[0]), reset=hex(table[1]),
+    return dict(bytes=len(binary), sha256=hashlib.sha256(binary).hexdigest(), sp=hex(table[0]), reset=hex(table[1]),
                 vectors=[hex(x) for x in table], scatter=regions, candidate_maps=maps)
 
 
@@ -108,7 +122,8 @@ class TwoWire:
 
 
 class Board:
-    def __init__(self, mode):
+    def __init__(self, mode, *, profile='roco'):
+        self.profile = profile
         self.wires = TwoWire()
         self.experiment = mode
         self.calibrate = 0
@@ -116,7 +131,7 @@ class Board:
         if mode in ('passive', 'adc'):
             mode = 'nvm'
         self.mode = 'lab' if mode in ('blank', 'nvm') else mode
-        self.data = firmware()
+        self.data = firmware(profile)
         self.index = analyze(self.data)
         self.sp, self.reset = struct.unpack_from('<II', self.data)
         self.uc = uc.Uc(uc.UC_ARCH_ARM, uc.UC_MODE_THUMB | uc.UC_MODE_MCLASS)
@@ -241,7 +256,8 @@ class Board:
             self.target_page = value
         elif addr == 0x40022004 and write:
             # Model this specific initialization sequence only; values never leave the VM.
-            pattern = struct.unpack_from('<II', self.data, 0x5cd8 - 0x3800)
+            location = 0x5cd4 if self.profile == 'caros' else 0x5cd8
+            pattern = struct.unpack_from('<II', self.data, location - 0x3800)
             if not self.init_seen and value == pattern[0]:
                 self.init_seen = True
             elif self.init_seen and value == pattern[1]:

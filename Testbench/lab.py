@@ -159,7 +159,7 @@ class Bench:
         return self.snapshot()
 
     def switch(self, mode):
-        if mode not in ('behavioral', 'firmware', 'replay'):
+        if mode not in ('behavioral', 'firmware', 'caros', 'replay'):
             raise ValueError('no such target; physical transport unavailable')
         # Build replacement providers before dropping current state.
         replacement = None
@@ -167,8 +167,9 @@ class Bench:
         record = None
         if mode != 'behavioral':
             from MCU.runtime import FirmwareLink, replay_trace
-            if mode == 'firmware':
-                replacement = FirmwareLink(self.samples, self.factor)
+            if mode in ('firmware', 'caros'):
+                profile = 'caros' if mode == 'caros' else 'roco'
+                replacement = FirmwareLink(self.samples, self.factor, profile=profile)
             else:
                 record, tape = replay_trace()
         self.mode = mode
@@ -196,7 +197,7 @@ class Bench:
                 raise ValueError('exactly seven samples and one factor required')
             samples = check_samples(value['samples'])
             factor = value['factor']
-            replacement = FirmwareLink(samples, factor)
+            replacement = FirmwareLink(samples, factor, profile=link.profile)
             self.provider = replacement
             self.samples = samples
             self.factor = factor
@@ -204,11 +205,26 @@ class Bench:
             self.fault = 'none'
             self.log('firmware', 'reset with ADC fixture', list(samples))
             return
-        if op == 'step':
-            if type(value) is not int or value not in (32000, 160000, 330000):
+        if op == 'power_cycle':
+            if value not in ('none', 'tef', 'dsp', 'both'):
+                raise ValueError('choose a peripheral profile')
+            link.reset(retain=True, tef=value in ('tef', 'both'), dsp=value in ('dsp', 'both'))
+            self.fault = 'none'
+            self.log('firmware', 'power cycle / retained flash / devices', value)
+            return
+        if op in ('samples', 'pin'):
+            if link.vm.instructions + 160000 > 48000000 or link.vm.reason or link.vm.unknown:
+                raise ValueError('session halted or out of budget')
+            link.vm.set_inputs(**{op: value})
+            self.log('external stimulus', op, value)
+            link.advance(160000)
+        elif op == 'step':
+            if type(value) is not int or value not in (32000, 160000, 330000, 1000000):
                 raise ValueError('unsupported step budget')
             link.advance(value)
         elif op in ('boot_complete', 'sleep', 'wake', 'volume', 'mute'):
+            if link.vm.instructions + 330000 > 48000000:
+                raise ValueError('insufficient session budget; reset required')
             packet = command(op, value).encode()
             link.fault = self.fault
             link.write(packet)
@@ -252,7 +268,7 @@ class Bench:
         if op == 'fault' and value in ('none', 'truncate', 'corrupt'):
             self.fault = value
             self.log('bench', 'next TX', value)
-        elif self.mode == 'firmware':
+        elif self.mode in ('firmware', 'caros'):
             self.run_binary(op, value)
         elif op in self.inputs and type(value) is bool:
             self.inputs[op] = value
@@ -298,7 +314,8 @@ class Bench:
     def snapshot(self):
         labels = {
             'behavioral': 'Simulated controls, no physical effects',
-            'firmware': 'Original QF05 application / modeled hardware / no Android',
+            'firmware': 'RoCo V02 / modeled hardware / no Android',
+            'caros': 'carOS V08 TEST / modeled hardware / no Android',
             'replay': 'Stored guest exchange / no execution / final peripheral state',
         }
         return dict(target='A / SIL component bench', mode=self.mode, fidelity=labels[self.mode],
@@ -334,6 +351,20 @@ class Handler(BaseHTTPRequestHandler):
             return self.answer(403, {'error': 'loopback only'})
         if self.path == '/':
             return self.answer(200, Path(__file__).with_name('index.html').read_bytes(), 'text/html')
+        if self.path == '/v1/trace':
+            bench = self.server.bench
+            if bench.mode not in ('caros', 'firmware'):
+                return self.answer(409, {'error': 'running firmware required'})
+            vm = bench.provider.vm
+            trace = vm.report()
+            uart = trace['uart'][0]
+            return self.answer(200, dict(source='SIL', profile=vm.profile,
+                sha256=trace['firmware_sha256'], visits=vm.instructions, end=vm.end,
+                timebase='synthetic visits, not clock cycles', board=trace['board'],
+                rx_hex=uart['rx_consumed'], tx_hex=uart['tx'],
+                uart_rx=uart['rx_reads'], uart_tx=uart['tx_writes'], frames=uart['frames'],
+                lost=uart['lost'], i2c=trace['i2c'], unsupported=trace['unsupported'],
+                limits='current power cycle; rolling bus and GPIO windows; not physical evidence'))
         if self.path == '/v1/state':
             return self.answer(200, self.server.bench.snapshot())
         self.answer(404, {'error': 'unknown resource'})
@@ -369,6 +400,10 @@ def server(port):
 if __name__ == '__main__':
     p = argparse.ArgumentParser()
     p.add_argument('--port', type=int, default=8706)
-    with server(p.parse_args().port) as service:
+    p.add_argument('--profile', choices=['behavioral', 'firmware', 'caros'], default='behavioral')
+    args = p.parse_args()
+    with server(args.port) as service:
+        if args.profile != 'behavioral':
+            service.bench.switch(args.profile)
         print('http://127.0.0.1:' + str(service.server_port) + ' / Ctrl+C to stop', flush=True)
         service.serve_forever()

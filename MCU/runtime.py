@@ -17,12 +17,14 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from MCU.board_io import Unsupported, WireBus, TefBoot, Bu32107
 from MCU.qf05 import Board, FLASH, SRAM, arm, uc, EXPECTED, LOCAL
 from Automotive.qf import Decoder, command, describe
 
 RCC = 0x40021000
 ADC = 0x40012400
 DMA = 0x40020000
+TIM1 = 0x40012c00
 TIM3 = 0x40000400
 TIM14 = 0x40002000
 SERIAL = (0x40013800, 0x40004400)
@@ -41,6 +43,16 @@ LABELS = {
 }
 
 
+# V08 uses a different scatter layout, ISR vector table and main loop.
+CAROS_LABELS = {
+    0x08003978: 'reset', 0x08003920: 'ram-ready', 0x0800bb68: 'application',
+    0x08003e28: 'adc-setup', 0x08003fc2: 'calibration-read',
+    0x0800573c: 'dma-setup', 0x0800a368: 'tim3-setup', 0x0800b45c: 'usart1-setup',
+    0x0800546c: 'usart2-setup', 0x0800bbfc: 'unmask', 0x0800bbfe: 'main',
+    0x08009f64: 'tim3-isr', 0x0800a660: 'usart1-isr', 0x0800a734: 'usart2-isr',
+}
+
+
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -53,8 +65,7 @@ def check_samples(data):
     return tuple(data)
 
 
-class Unsupported(RuntimeError):
-    """A modeled access failed a peripheral precondition."""
+BOOT_VISITS = {'roco': 3600000, 'caros': 5000000}
 
 
 class VirtualSerial:
@@ -64,6 +75,7 @@ class VirtualSerial:
         self.brr = 0
         self.rx = None
         self.overrun = False
+        self.lost = 0
         self.queued = deque()
         self.next_rx = 0
         self.tx_until = 0
@@ -84,13 +96,16 @@ class VirtualSerial:
             raise Unsupported('unmodeled UART line format')
         return max(1, round(10 * self.brr * CORE_CLOCK / self.pclk / VISIT_CLOCKS))
 
-    def inject(self, packet, tick):
+    def inject(self, packet, tick, *, stream=False):
         if self.cr[0] & 5 != 5:
             raise Unsupported('unready receiver')
-        if self.queued or self.rx is not None:
+        if not stream and (self.queued or self.rx is not None):
             raise Unsupported('previous request still in progress')
+        if len(self.queued) + len(packet) > 65536:
+            raise Unsupported('host UART queue overflow')
+        if not self.queued:
+            self.next_rx = tick + self.spacing()
         self.queued.extend(packet)
-        self.next_rx = tick + self.spacing()
         self.input_packets.append([tick, packet.hex()])
 
     def update(self, tick):
@@ -101,12 +116,13 @@ class VirtualSerial:
                     self.frames.append({'tick': tick, 'wire': frame.encode().hex(),
                                         'body': frame.body.hex(), 'source': 'firmware USART1'})
             self.pending_tx = None
-        if self.queued and tick >= self.next_rx:
+        while self.queued and tick >= self.next_rx:
             incoming = self.queued.popleft()
             if self.rx is None:
                 self.rx = incoming
             else:
                 self.overrun = True
+                self.lost += 1
             self.next_rx += self.spacing()
 
     def status(self):
@@ -165,7 +181,7 @@ class VirtualSerial:
         return {'base': hex(self.base), 'control': list(self.cr), 'divider': self.brr,
                 'pclk': self.pclk, 'baud_estimate': round(self.pclk / self.brr) if self.brr else None,
                 'tx': self.tx.hex(), 'tx_writes': self.tx_writes, 'rx_consumed': self.read_bytes.hex(),
-                'rx_reads': self.read_log, 'overrun': self.overrun, 'frames': self.frames,
+                'rx_reads': self.read_log, 'overrun': self.overrun, 'lost': self.lost, 'frames': self.frames,
                 'rx_fixture': self.input_packets, 'tx_pending': self.pending_tx,
                 'incomplete': self.decoder.buffer.hex() if self.decoder else '',
                 'decode_errors': self.decoder.errors if self.decoder else []}
@@ -173,7 +189,8 @@ class VirtualSerial:
 
 class Converter:
     """Observed F0 ADC/DMA1 channel 1. Supports only the measured transfer format."""
-    def __init__(self, samples, factor):
+    def __init__(self, samples, factor, destination=SRAM + 0x36c):
+        self.destination = destination
         self.samples = check_samples(samples)
         if type(factor) is not int or not 0 <= factor < 128:
             raise ValueError('calibration fixture must be 7-bit')
@@ -209,9 +226,9 @@ class Converter:
         self.state[0] |= 0x0c
         if self.dma[8] & 1 and self.state[12] & 1:
             if (self.dma[8] & 0xfff, self.dma[12], self.dma[16], self.dma[20]) != (
-                    0x5a1, 7, ADC + 0x40, SRAM + 0x36c):
+                    0x5a1, 7, ADC + 0x40, self.destination):
                 raise Unsupported('DMA mapping or width: expected seven ADC halfwords')
-            cpu.mem_write(SRAM + 0x36c, struct.pack('<7H', *self.samples))
+            cpu.mem_write(self.destination, struct.pack('<7H', *self.samples))
             self.state[0] &= ~4
             self.dma[0] |= 7
             self.batches += 1
@@ -281,6 +298,13 @@ class Timer:
         self.irq = irq
         self.reg = {n: 0 for n in (0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 52, 56, 60, 64)}
         self.reg[44] = 65535
+        # V08 uses a generic timer main-output enable sequence on TIM14/TIM3.
+        # BDTR is reserved on some F0s. Retain only the observed bit as a
+        # diagnostic latch; no physical PWM output or part identity implied.
+        if name == 'TIM1':
+            self.reg[0x30] = self.reg[0x44] = 0
+        if name in ('TIM14', 'TIM3'):
+            self.reg[0x44] = 0
         self.start = None
         self.period = None
         self.updates = 0
@@ -298,6 +322,8 @@ class Timer:
     def io(self, offset, value, write, tick, pclk, divided):
         if offset not in self.reg:
             raise Unsupported('unknown timer register')
+        if offset == 0x44 and write and value & ~0x8000:
+            raise Unsupported(self.name + ' unmodeled output control')
         self.update(tick)
         if not write:
             if offset == 36 and self.start is not None:
@@ -335,15 +361,21 @@ class Machine(Board):
     STACK = [arm.UC_ARM_REG_R0, arm.UC_ARM_REG_R1, arm.UC_ARM_REG_R2, arm.UC_ARM_REG_R3,
              arm.UC_ARM_REG_R12, arm.UC_ARM_REG_LR, arm.UC_ARM_REG_PC, arm.UC_ARM_REG_XPSR]
 
-    def __init__(self, samples=FIXTURE, factor=31, ports=None):
-        super().__init__('adc')
-        self.adc = Converter(samples, factor)
+    def __init__(self, samples=FIXTURE, factor=31, ports=None, *, profile='roco'):
+        super().__init__('adc', profile=profile)
+        self.wires = WireBus()
+        self.pin_log = deque(maxlen=256)
+        self.input_log = deque(maxlen=256)
+        self.labels = CAROS_LABELS if profile == 'caros' else LABELS
+        destination = SRAM + (0x304 if profile == 'caros' else 0x36c)
+        self.adc = Converter(samples, factor, destination)
         self.uarts = [VirtualSerial(base) for base in SERIAL]
-        self.timers = {TIM3: Timer('TIM3', 16), TIM14: Timer('TIM14', 19)}
+        self.timers = {TIM1: Timer('TIM1', 13), TIM3: Timer('TIM3', 16), TIM14: Timer('TIM14', 19)}
         self.ports = {name: 0xffff for name in 'ABCDF'} if ports is None else dict(ports)
         if any(k not in 'ABCDF' or type(v) is not int or not 0 <= v <= 65535
                for k, v in self.ports.items()):
             raise ValueError('GPIO input fixture')
+        self.wires.external = self.ports.get('B', 0xffff) & 0xc0
         self.odr = Counter()
         self.enabled = 0
         self.pending_bits = 0
@@ -392,10 +424,43 @@ class Machine(Board):
         if not self.bus_state.get(RCC + reg, 0) & mask:
             raise Unsupported(f'peripheral clock off: reg={reg:#x}, mask={mask:#x}')
 
+    def reset_apb(self, addr, value):
+        # APB peripheral reset is distinct from clock gating. Preserve external
+        # levels, DMA, wire history and host diagnostics, not register contents.
+        rising = value & ~self.bus_state.get(addr, 0)
+        if addr == RCC + 0x0c and rising & 0x200:
+            adc = self.adc
+            new = Converter(adc.samples, adc.factor, adc.destination)
+            new.dma, new.batches, new.events = adc.dma, adc.batches, adc.events
+            if adc.sample_due or adc.cal_valid:
+                new.events.append([self.instructions, 'APB2 ADC reset'])
+            self.adc = new
+        if addr == RCC + 0x0c and rising & 0x800:
+            self.timers[TIM1] = Timer('TIM1', 13)
+        for base, mask in ((TIM3, 2), (TIM14, 0x100)):
+            if addr == RCC + 0x10 and rising & mask:
+                old = self.timers[base]
+                self.timers[base] = Timer(old.name, old.irq)
+        for index, (reg, mask) in enumerate(((0x0c, 0x4000), (0x10, 0x20000))):
+            if addr == RCC + reg and rising & mask:
+                uart = self.uarts[index]
+                uart.cr = [0, 0, 0]
+                uart.brr = 0
+                uart.lost += int(uart.rx is not None) + len(uart.queued)
+                uart.queued.clear()
+                uart.rx = uart.pending_tx = None
+                uart.overrun = False
+                if uart.decoder:
+                    uart.decoder.expire()
+
     def access(self, addr, size, write, value):
         tick = self.instructions
-        if addr % size or size not in (1, 2, 4):
+        if size not in (1, 2, 4) or addr % size:
             raise Unsupported('unaligned or wide peripheral access')
+        if write and (addr & ~3) in (RCC + 0x0c, RCC + 0x10):
+            self.reset_apb(addr & ~3, value << (8 * (addr & 3)))
+        if ADC <= addr < ADC + 0x100 and self.bus_state.get(RCC + 0x0c, 0) & 0x200:
+            raise Unsupported('ADC held in APB reset')
         if ADC <= addr < ADC + 0x100 or DMA <= addr < DMA + 0x400:
             if addr < DMA:
                 self.gate(0x18, 0x200)
@@ -410,7 +475,10 @@ class Machine(Board):
                     if addr - base not in (0, 12) or (write and value):
                         raise Unsupported('initial timer disable only')
                     return 0, 'TIM3 pre-clock quiescence'
-                self.gate(0x1c, 2 if base == TIM3 else 0x100)
+                if base == TIM1:
+                    self.gate(0x18, 0x800)
+                else:
+                    self.gate(0x1c, 2 if base == TIM3 else 0x100)
                 return timer.io(addr - base, value, write, tick, *self.clocks()), timer.name
         for uart in self.uarts:
             if uart.base <= addr < uart.base + 0x400:
@@ -431,12 +499,21 @@ class Machine(Board):
             port = chr(ord('A') + group)
             off = addr % 1024
             if off in (0x18, 0x28, 0x14) and write:
+                before = self.odr[group]
                 if off == 0x18:
-                    self.odr[group] = ((self.odr[group] | value) & 65535) & ~(value >> 16)
+                    self.odr[group] = ((before & ~(value >> 16)) | value) & 65535
                 elif off == 0x28:
                     self.odr[group] &= ~value
                 else:
                     self.odr[group] = value & 65535
+                if group == 1:
+                    self.wires.configured = bool(self.bus_state.get(RCC + 0x14, 0) & (1 << 18)
+                        and self.bus_state.get(0x48000400, 0) & 0xf000 == 0x5000
+                        and self.bus_state.get(0x48000404, 0) & 0xc0 == 0xc0)
+                    self.wires.update(addr, value, tick)
+                if before != self.odr[group]:
+                    self.pin_log.append([tick, port, before ^ self.odr[group], self.odr[group]])
+                return value, 'GPIO output latch'
             elif off == 0x14 and not write:
                 return self.odr[group], 'GPIO output latch'
             elif off == 0x10 and not write:
@@ -518,7 +595,7 @@ class Machine(Board):
 
     def enter(self, line):
         cpu = self.uc
-        if line not in (16, 19, 27, 28):
+        if line not in (13, 16, 19, 27, 28):
             raise Unsupported('unmodeled NVIC line ' + str(line))
         if self.bus_state.get(0x40010000, 0) & 3 != 3:
             raise Unsupported('no SRAM vector remap established by guest')
@@ -575,9 +652,9 @@ class Machine(Board):
         if not FLASH <= addr <= FLASH + len(self.data) - size:
             self.fail('outside payload')
             return
-        if addr in LABELS:
-            self.mark(LABELS[addr])
-            if addr == 0x0800beda:
+        if addr in self.labels:
+            self.mark(self.labels[addr])
+            if self.labels[addr] == 'main':
                 self.main = True
         if self.main and self.instructions % 32 == 0:
             try:
@@ -588,7 +665,7 @@ class Machine(Board):
             if self.next_irq is not None:
                 return
         self.instructions += 1
-        if self.instructions > 3349000 or addr in LABELS:
+        if self.instructions > 3349000 or addr in self.labels:
             self.executed[addr] += 1
             self.breadcrumbs.append(hex(addr))
         self.latest_pc = addr
@@ -637,6 +714,47 @@ class Machine(Board):
                     self.reason = str(error)
                 return
 
+    def set_inputs(self, samples=None, pin=None):
+        """Change external levels between slices. Never modify firmware variables."""
+        if self.end != 'budget' or not self.main:
+            raise ValueError('not at an active slice boundary')
+        if (samples is None) == (pin is None):
+            raise ValueError('one stimulus per event')
+        if samples is not None:
+            self.adc.samples = check_samples(samples)
+            self.input_log.append([self.instructions, 'adc', list(samples)])
+            return
+        if not isinstance(pin, (list, tuple)) or len(pin) != 3:
+            raise ValueError('expected [port, bit, bool]')
+        port, bit, high = pin
+        if (type(port) is not str or port not in self.ports or type(bit) is not int
+                or not 0 <= bit <= 15 or type(high) is not bool):
+            raise ValueError('invalid digital input')
+        base = 0x48000000 + (ord(port) - ord('A')) * 1024
+        mode = (self.bus_state.get(base, 0) >> (bit * 2)) & 3
+        if mode != 0 or bit not in self.board_state()['digital'].get(port, []):
+            raise ValueError('not configured as a digital input')
+        self.ports[port] = (self.ports[port] & ~(1 << bit)) | (int(high) << bit)
+        if port == 'B':
+            self.wires.inputs(self.ports[port], self.instructions)
+        self.input_log.append([self.instructions, 'pin', list(pin)])
+
+    def board_state(self):
+        digital = {}
+        for port in self.ports:
+            group = ord(port) - ord('A')
+            mode = self.bus_state.get(0x48000000 + 1024 * group, 0)
+            if self.bus_state.get(RCC + 0x14, 0) & (1 << (17 + group)):
+                digital[port] = [n for n in range(16) if not mode & (3 << (2 * n))]
+        return dict(digital=digital, odr={p: self.odr[ord(p) - 65] for p in self.ports},
+                    inputs=self.ports.copy(), changes=list(self.pin_log)[-16:],
+                    stimuli=list(self.input_log)[-16:],
+                    wire_events=list(self.wires.events)[-12:],
+                    tef=self.wires.device is not None,
+                    dsp=self.wires.dsp.status() if self.wires.dsp else None,
+                    nvm_writes=self.saved_bytes, nvm_busy=self.finish_at > self.instructions,
+                    nvm_digest=digest(bytes(self.uc.mem_read(0x0800f000, 4096))))
+
     def send_fixture(self, name, value=None, damaged=False):
         # Limited to the reviewed commands; this is not an arbitrary command API.
         if name not in ('boot_complete', 'wake', 'sleep', 'mute', 'volume'):
@@ -654,19 +772,19 @@ class Machine(Board):
 
     def _snapshot(self):
         return {
-            'target': 'A / SIL', 'kernel': None, 'mcu': 'Unicorn M0 F0 compatibility model',
+            'target': 'A / SIL', 'profile': self.profile, 'kernel': None, 'mcu': 'Unicorn M0 F0 compatibility model',
             'version': uc.__version__, 'firmware_sha256': digest(bytes(self.uc.mem_read(FLASH, len(self.data)))),
             'source_sha256': digest(Path(__file__).read_bytes()), 'patches': 0,
-            'limits': 'synthetic ADC, clocks, ID, guest NVM, no IRQ nesting or I2C slave, no physical ports',
+            'limits': 'synthetic ADC, clocks, ID, guest NVM, no IRQ nesting, optional TEF boot subset, no physical ports',
             'stop': self.end, 'reason': self.reason, 'visits': self.instructions,
             'pc': hex(self.pc()), 'checkpoints': dict(self.timeline), 'unsupported': self.unknown,
             'recent': list(self.breadcrumbs), 'hot': [(hex(a), c) for a, c in self.executed.most_common(8)],
             'mmio': self.total_mmio, 'examples': self.io_examples, 'events': list(self.events),
             'mmio_counts': self.mmio_histogram, 'irq': self.irq_counts, 'irq_events': list(self.irq_events),
             'enabled': hex(self.enabled), 'pending': hex(self.pending_bits), 'active': self.irq,
-            'gpio': self.ports, 'gpio_reads': self.gpio_reads, 'i2c': self.wires.transfers,
+            'board': self.board_state(), 'gpio': self.ports, 'gpio_reads': self.gpio_reads, 'i2c': self.wires.transfers,
             'adc': {'factor': self.adc.factor, 'samples': self.adc.samples, 'events': self.adc.events,
-                    'batches': self.adc.batches, 'data': list(struct.unpack('<7H', self.uc.mem_read(SRAM + 0x36c, 14)))},
+                    'batches': self.adc.batches, 'data': list(struct.unpack('<7H', self.uc.mem_read(self.adc.destination, 14)))},
             'timers': {t.name: t.status() for t in self.timers.values()},
             'uart': [uart.report() for uart in self.uarts],
             'registers': {name: hex(self.uc.reg_read(getattr(arm, 'UC_ARM_REG_' + name)))
@@ -680,20 +798,32 @@ class FirmwareLink:
 
     write accepts one command from the reviewed application subset. read returns
     only bytes that completed a firmware TDR transmission. advance supplies ticks.
-    Each reset starts with a fresh CPU, SRAM, blank guest settings and input FIFO.
+    Reset clears CPU, SRAM and FIFO. A power cycle may retain guest settings.
     """
-    def __init__(self, samples=FIXTURE, factor=31):
+    def __init__(self, samples=FIXTURE, factor=31, *, profile='roco'):
+        self.profile = profile
         self.samples = check_samples(samples)
         self.factor = factor
         self.reset()
 
-    def reset(self):
-        self.vm = Machine(self.samples, self.factor)
+    def reset(self, *, retain=False, tef=False, dsp=False):
+        old = self.vm if retain else None
+        if old and old.finish_at > old.instructions:
+            raise Unsupported('cannot determine flash contents during a program/erase')
+        vm = Machine(old.adc.samples if old else self.samples, self.factor,
+                     old.ports if old else None, profile=self.profile)
+        if old:
+            vm.uc.mem_write(0x0800f000, bytes(old.uc.mem_read(0x0800f000, 4096)))
+        if tef:
+            vm.wires.device = TefBoot()
+        if dsp:
+            vm.wires.dsp = Bu32107()
+        vm.advance(BOOT_VISITS[self.profile])
+        if vm.end != 'budget' or not vm.main:
+            raise Unsupported(f'firmware boot stopped at {vm.pc():#x}: {vm.reason or vm.end}')
+        self.vm = vm
         self.cursor = 0
         self.fault = 'none'
-        self.vm.advance(3600000)
-        if self.vm.end != 'budget' or not self.vm.main:
-            raise Unsupported('firmware failed to reach the main loop')
 
     def write(self, packet):
         if not self.vm.main or self.vm.end != 'budget':
@@ -720,7 +850,7 @@ class FirmwareLink:
             raise ValueError('invalid step count')
         if self.vm.end != 'budget':
             raise ValueError('firmware is stopped; reset required')
-        if self.vm.instructions + visits > 16000000:
+        if self.vm.instructions + visits > 48000000:
             raise ValueError('session instruction limit; reset required')
         self.vm.advance(visits)
 
@@ -790,7 +920,9 @@ def display_trace(trace, frame_limit=None):
         'events': trace['events'][-18:], 'irq_events': trace['irq_events'][-12:],
         'i2c': trace['i2c'][-12:], 'errors': uart['decode_errors'][-6:],
         'frame_cursor': count, 'snapshots': 'final register snapshot' if frame_limit is not None else 'current',
-        'dsp': 'no modeled bus slave', 'tuner': 'no modeled bus slave',
+        'board': trace.get('board'), 'lost': uart.get('lost'),
+        'dsp': 'BU32107 registers' if trace.get('board', {}).get('dsp') else 'disconnected',
+        'tuner': 'TEF boot only' if trace.get('board', {}).get('tef') else 'disconnected',
     })
     return public
 

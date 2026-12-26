@@ -28,6 +28,8 @@ struct SPRDUARTState {
     MemoryRegion iomem;
     CharFrontend chr;
     qemu_irq irq;
+    bool ap_gated;             /* driven by optional AP APB; default free-running */
+    bool ap_reset;
     Fifo8 rx_fifo;
     QEMUTimer *rx_timeout;
 
