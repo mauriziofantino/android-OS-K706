@@ -735,10 +735,42 @@ inferred. VMState v8 includes the latches; migration has not been tested.
 | all | 4 / test-a | 0 to 1 | 0x327d00d0 / 0x9f00266c |
 | all | 1 / test-b | 0xaaaa to 0xaaab | 0x327d00d0 / 0x9f00266c |
 
-Both full-bank runs verified 18 ordered read/write pairs. All four runs
-verified the DDR handoff, 342 pin writes, frequency and previous LPC checks,
-with PMIC acknowledgement and no eFuse line-160 warnings. The next read
-is AUTO_GATE_CTRL0. No complete boot.
+### Per-register results in V3 execution order
+
+**PASS: 18/18 registers in each full-bank run.** For each register, the
+probe checked the address, access order and both values. V3 set `LP_EB`
+without changing `LP_NUM`: `0x00000000` to `0x00000001` on 4 vCPUs and
+`0x0000aaaa` to `0x0000aaab` on 1 vCPU. These results apply to the
+emulated register interface, not physical power transitions.
+
+| Order | Register | Address | 4 vCPUs / test-a | 1 vCPU / test-b |
+|---:|---|---|:---:|:---:|
+| 1 | `AON_MTX_M0_LPC_CTRL` | `0x327d0388` | PASS | PASS |
+| 2 | `AON_MTX_M1_LPC_CTRL` | `0x327d038c` | PASS | PASS |
+| 3 | `AON_MTX_M2_LPC_CTRL` | `0x327d0390` | PASS | PASS |
+| 4 | `AON_MTX_M3_LPC_CTRL` | `0x327d0394` | PASS | PASS |
+| 5 | `AON_MTX_M4_LPC_CTRL` | `0x327d0398` | PASS | PASS |
+| 6 | `AON_MTX_M5_LPC_CTRL` | `0x327d039c` | PASS | PASS |
+| 7 | `AON_MTX_M6_LPC_CTRL` | `0x327d03a0` | PASS | PASS |
+| 8 | `AON_MTX_MAIN_LPC_CTRL` | `0x327d0384` | PASS | PASS |
+| 9 | `AON_MTX_S0_LPC_CTRL` | `0x327d03a4` | PASS | PASS |
+| 10 | `AON_MTX_S1_LPC_CTRL` | `0x327d03a8` | PASS | PASS |
+| 11 | `AON_MTX_S2_LPC_CTRL` | `0x327d03ac` | PASS | PASS |
+| 12 | `AON_MTX_S3_LPC_CTRL` | `0x327d03b0` | PASS | PASS |
+| 13 | `AON_MTX_S4_LPC_CTRL` | `0x327d03b4` | PASS | PASS |
+| 14 | `AON_MTX_S5_LPC_CTRL` | `0x327d03b8` | PASS | PASS |
+| 15 | `AON_MTX_S6_LPC_CTRL` | `0x327d03bc` | PASS | PASS |
+| 16 | `AON_MTX_S7_LPC_CTRL` | `0x327d03c0` | PASS | PASS |
+| 17 | `AON_MTX_S8_LPC_CTRL` | `0x327d03c4` | PASS | PASS |
+| 18 | `AON_MTX_S9_LPC_CTRL` | `0x327d03c8` | PASS | PASS |
+
+All four runs verified the DDR handoff, 342 pin writes, frequency and
+previous LPC checks, with PMIC acknowledgement and no eFuse line-160
+warnings. Both full-bank runs stopped at the next unsupported read:
+`AUTO_GATE_CTRL0` (FAR `0x327d00d0`, ELR `0x9f00266c`). Boot remains
+incomplete.
+
+### Reproduction and regression checks
 
 Use a fresh aonmtx directory with topmtx inputs, replace topmtx with aonmtx
 in the copied recipe and stage the updated sprd_glb.c and both scripts.
