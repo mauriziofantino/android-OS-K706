@@ -51,6 +51,8 @@ Both prepared Radio profiles match their respective base profiles for kernel, DT
 SHA-256 identifiers of the firmware inputs are kept in the private evidence
 record, not in this repository. Digests below refer only to test-bench builds
 and model sources. `$BENCH_ROOT` is the prepared bench directory on the Pi.
+`probe_uboot.py` reads the two dump digests it needs from the private file
+`Local/firmware-digests.json` and stops if that file is missing or invalid.
 
 ## Follow-up: original U-Boot direct-entry test | 2026-12-26
 
@@ -734,3 +736,463 @@ from aonmtx with --top-mtx on and add --aon-matrix off, m0 or all. Use
 QTest covered each M0 bit, reserved writes, rejected aliases, independent
 port state, boundaries and reset. The isolation check now runs before
 system reset. Separate pin trace, AP APB and I2C0 regressions passed.
+
+## AUTO_GATE_CTRL0 | 2026-12-27 · B01
+
+**B01 — PASS for the emulated register at `0x327D00D0`.** All three
+enabled runs matched both read-modify-write operations in order. The first
+write applied OR mask `0x80000804`; the second applied AND mask `0xFFFFEFFD`.
+All 27 unrelated bits retained their initial values. The disabled control
+reproduced the original fault. This verifies register behavior, not physical
+clock gating or a complete boot.
+
+Diskless Pi 4 TCG, QEMU 11.1.4, build `autogate0/qemu-autogate0`, SHA-256
+`c26848caa2509b744e54d64b0116c00d911f0f9ae892c817f5d7d6a3fc302e05`.
+The previous aonmtx control reproduced FAR 0x327d00d0 / ELR 0x9f00266c
+before the change. All 32 bits have names in the SharkL5Pro AON APB header.
+The optional model stores direct 32-bit writes; it does not synthesize the
+firmware masks or simulate downstream clocks. Initial words are synthetic.
+SET/CLEAR aliases are not assumed. VMState v9 stores the latch; migration
+was not exercised.
+
+V3 reads at 0x9f00266c and writes at 0x9f002684 after setting bits 31, 11
+and 2 (AP_AXI_APCPU, AP_AXI and APCPU_PMU AUTO_GATE_SEL). It reads back at
+0x9f002690 and writes at 0x9f0026a4 after clearing FORCE_EN bits 12 and 1
+(AP_AXI and APCPU_PMU). Both operations preserve unrelated bits.
+
+| Mode | vCPUs / ID | First read | First write and second read | Final write | First fault FAR / ELR |
+|---|---|---|---|---|---|
+| off | 4 / test-a | rejected | — | — | 0x327d00d0 / 0x9f00266c |
+| on | 4 / test-a | 0x00000000 | 0x80000804 | 0x80000804 | 0x327d00d4 / 0x9f0026b0 |
+| on | 1 / test-b | 0x55aa55aa | 0xd5aa5dae | 0xd5aa4dac | 0x327d00d4 / 0x9f0026b0 |
+| on | 4 / test-a | 0xffffffff | 0xffffffff | 0xffffeffd | 0x327d00d4 / 0x9f0026b0 |
+
+All four runs verified the SPL/DDR handoff, 342 pin writes and 18 AON matrix
+pairs without eFuse warnings. **B02 — next unsupported read:** `AUTO_GATE_CTRL1`
+(FAR `0x327D00D4`, ELR `0x9F0026B0`). QTest passed single-bit writes across all 32 positions,
+reset, isolation, alias rejection and disabled mode. The pin trace, AP APB
+and I2C0 regressions also passed.
+
+Copy the previous aonmtx build inputs and include tree to a fresh autogate0
+directory. Replace aonmtx with autogate0 in the copied build recipe. Stage
+the updated sprd_glb.c and both Python scripts. Build in the previous library
+environment. Repeat the preceding --aon-matrix all commands from autogate0
+with --auto-gate0 off or --auto-gate0 on. For enabled runs add
+--gate0-initial with the first-read value in the table.
+
+## AUTO_GATE_CTRL1 | 2026-12-27 · B02
+
+**PASS for the emulated control word at 0x327d00d4.** Pi 4, diskless TCG,
+QEMU 11.1.4, `autogate1/qemu-autogate1`, SHA-256
+`874daca3bd401d8ff6bcb91522b7767c3c49259ba03c8c93b5f8800155b474f0`.
+Both the previous autogate0 build and the disabled control reproduced
+the first read fault at 0x327d00d4, ELR 0x9f0026b0.
+
+The SharkL5Pro AON APB header names four fields at +0xd4. V3 reads at
+0x9f0026b0, ANDs with 0xfffffff3, ORs with 0x08 and writes once at
+0x9f0026c4. This clears TOP_DVFS_ROOT_FORCE_EN (bit 2) and sets
+TOP_DVFS_ROOT_AUTO_GATE_SEL (bit 3), retaining DMC_REF_AUTO_GATE_SEL
+(bit 4) and PUB_CLK_ANLG_IO_APB_EN (bit 5). Only bits 5:2 are modeled.
+Rejection of writes outside this mask or via aliases is lab policy, not a
+physical observation. Reset inputs are synthetic. No downstream clock or
+voltage behavior is inferred. VMState v10 adds the latch; migration untested.
+
+| Mode | vCPUs / ID | Read | Write | First fault FAR / ELR |
+|---|---|---|---|---|
+| off | 4 / test-a | rejected | — | 0x327d00d4 / 0x9f0026b0 |
+| on | 4 / test-a | 0x00 | 0x08 | 0x327d0118 / 0x9f0026d0 |
+| on | 1 / test-b | 0x34 | 0x38 | 0x327d0118 / 0x9f0026d0 |
+| on | 4 / test-a | 0x3c | 0x38 | 0x327d0118 / 0x9f0026d0 |
+
+QTest covered all 16 supported combinations, the 28 unsupported bit
+positions, reset, alias rejection and isolation from CTRL0. Separate
+pin-trace, AP APB and I2C0 regressions passed. The guest probes preserved
+the DDR handoff, 342 pin writes, 18 AON matrix pairs and CTRL0 sequence
+with no line-160 warning. The next unsupported read is AUTO_GATE_CTRL3,
+not CTRL2. This is not a full boot.
+
+Use a fresh autogate1 directory with the autogate0 inputs and include tree.
+Replace autogate0 with autogate1 in the copied build recipe, stage the updated
+sprd_glb.c and both scripts and build in the previous library environment.
+Repeat the autogate0 commands from autogate1 with --auto-gate0 on, adding
+--auto-gate1 off or --auto-gate1 on. For enabled runs pass --gate1-initial
+with the read value from the table. Retain the preceding V3 stdin contract.
+
+## AUTO_GATE_CTRL3 | 2026-12-27 · B02.2
+
+**PASS for the emulated control word at 0x327d0118.** Diskless Pi 4 TCG,
+QEMU 11.1.4, `autogate3/qemu-autogate3`, SHA-256
+`d7c40b74d4accb2dc6d31bb4dd51dd31e34888b14c1f41b99c32c976fdbc3b0b`.
+The unmodified autogate1 build and the new disabled control both reproduced
+the first fault at FAR 0x327d0118, ELR 0x9f0026d0.
+
+V3 reads at 0x9f0026d0, ORs with 0x3fff at 0x9f0026dc and writes once
+at 0x9f0026e0. The SharkL5Pro AON APB header assigns bits 0..7 to CORE0..7
+and bits 8..13 to SCU, ACE, AXI_PERIPH, ACP, GIC and PERIPH respectively.
+The guest sets the enables regardless of the number of virtual CPUs. The
+model stores direct 32-bit writes rather than forcing the final value.
+Initial values are synthetic. Rejecting unsupported high bits and SET/CLEAR
+aliases is a lab policy. Physical clock effects, power consumption and live
+migration (VMState v11) have not been verified.
+
+| Mode | vCPUs / ID | Read | Write | First fault FAR / ELR |
+|---|---|---|---|---|
+| off | 4 / test-a | rejected | — | 0x327d0118 / 0x9f0026d0 |
+| on | 4 / test-a | 0x0000 | 0x3fff | 0x327d0134 / 0x9f0026ec |
+| on | 1 / test-b | 0x1555 | 0x3fff | 0x327d0134 / 0x9f0026ec |
+| on | 4 / test-a | 0x3fff | 0x3fff | 0x327d0134 / 0x9f0026ec |
+
+QTest passed single-bit and complementary patterns for 14 enables, 18
+unsupported bit positions, alias rejection, reset, isolation from CTRL0/1
+and the disabled control. Pin trace, AP APB and I2C0 regressions passed.
+All guest probes verified the DDR handoff, 342 pin writes, 18 AON matrix
+pairs and CTRL0/1 sequences without eFuse line-160 warnings. The next
+unsupported read is RC100M_CFG. This is not a full boot.
+
+Use a fresh autogate3 directory with autogate1 inputs and include tree.
+Replace autogate1 with autogate3 in the copied recipe. Stage the updated
+sprd_glb.c and both scripts and build with the previous library environment.
+Repeat the preceding autogate1 commands from autogate3 with --auto-gate1 on,
+adding --auto-gate3 off or --auto-gate3 on. For enabled probes specify
+--gate3-initial with the read value in the table. Keep the V3 stdin contract.
+
+## RC100M_CFG | 2026-12-27 · B02.3
+
+**PASS for the V3 configuration sequence at 0x327d0134.** Diskless Pi 4
+TCG, QEMU 11.1.4, `rc100m/qemu-rc100m`, SHA-256
+`87ae39162b83b8a830fd46c31ececeeab18ede8cac47a46ee40a6ba48beec4ba`.
+Both the previous autogate3 build and the disabled control reproduced
+FAR 0x327d0134 / ELR 0x9f0026ec.
+
+V3 reads at 0x9f0026ec, clears FORCE_EN (bit 1), sets AUTO_GATE_EN (bit 0)
+and writes at 0x9f002700. The probe verifies the exact read/write pair.
+The divider, RTC precision, selector and control fields at bits 28:7 are
+retained, not interpreted as measured calibration data. This path neither
+starts calibration nor polls CAL_DONE. Only direct 32-bit accesses to
+configuration fields are modeled. Writes asserting analog reset, CAL_START,
+CAL_DONE or reserved bits are rejected without changing the word. This is
+lab policy, not a claim about physical hardware. No oscillator output,
+calibration timing or completion is simulated. VMState v12 is untested for
+live migration.
+
+| Mode | vCPUs / ID | Read | Write | First fault FAR / ELR |
+|---|---|---|---|---|
+| off | 4 / test-a | rejected | — | 0x327d0134 / 0x9f0026ec |
+| on | 4 / test-a | 0x00000000 | 0x00000001 | 0x322a00a4 / 0x9f00270c |
+| on | 1 / test-b | 0x15aaab02 | 0x15aaab01 | 0x322a00a4 / 0x9f00270c |
+| on | 4 / test-a | 0x1fffff83 | 0x1fffff81 | 0x322a00a4 / 0x9f00270c |
+
+QTest verified the 24 configuration bits, 12 combinations of parameters
+and enables, eight excluded bits, alias rejection, isolation and reset.
+Separate pin, AP APB and I2C0 regressions passed. All guest runs verified
+DDR, 342 pin writes, 18 AON matrix pairs and controls 0/1/3 without eFuse
+line-160 warnings. The next read is in a different block:
+[TOP_DVFS_CLK_CTRL](https://raw.githubusercontent.com/copslock/sprd_bsp_bootloader_u-boot15/5b7db755595e98828727cbac83bc2d5aaa926421/arch/arm/include/asm/arch-sharkl5pro/chip_sharkl5pro/top_dvfs_apb.h), TOP_DVFS_APB base 0x322a0000, offset 0xa4.
+Full boot remains unverified.
+
+Use a fresh rc100m directory with autogate3 inputs and include tree.
+Replace autogate3 with rc100m in the copied recipe, stage the updated
+sprd_glb.c and both scripts and build in the previous library environment.
+Repeat the autogate3 commands from rc100m with --auto-gate3 on and add
+--rc100m off or --rc100m on. For enabled runs specify --rc-initial with
+the read value above. Keep the same V3 stdin and no block devices.
+
+## V3 configuration, I2C4 and digital GPIO · 2026-12-27 · B02.4–B02.9
+
+**Configuration sequences verified, original boot incomplete.** Pi 4, QEMU
+11.1.4 TCG, no disk or network. The control with the new windows disabled
+reproduced 0x322a00a4 / 0x9f00270c. The first three read/modify/write
+pairs at 0x9f002704–0x9f002760 select automatic gating and clear force.
+Synthetic seed 6 produced 6 → 5 at TOP and 2 → 1 at APCPU and AP. The table
+below shows the zero-seed run. R and W indicate observed operations, not
+hardware access permissions. The masks are lab write limits.
+
+| Stage | Register | Address | Mask | V3 sequence |
+|---:|---|---|---|---|
+| 1 | `TOP_DVFS_CLK_CTRL` | 0x322a00a4 | 0x00000007 | R 0 → W 1 |
+| 2 | `CGM_APCPU_DVFS_CLK_GATE_CTRL` | 0x322a802c | 0x00000003 | R 0 → W 1 |
+| 3 | `CGM_AP_DVFS_CLK_GATE_CTRL` | 0x7170003c | 0x00000003 | R 0 → W 1 |
+| 4 | `DIALOG_DCDC_CPU1_VOL_TUNE_DOWN_CFG` | 0x322a0128 | 0x00ffffff | W 0x924924 |
+| 5 | `DIALOG_DCDC_CPU1_VOL_TUNE_UP_CFG` | 0x322a0124 | 0x00ffffff | W 0x924924 |
+| 6 | `MPLL2_SCU_DVFS_INDEX7` | 0x323c00d8 | 0x00007fff | W 0x362 |
+| 7 | `MPLL2_SCU_DVFS_INDEX6` | 0x323c00d4 | 0x00007fff | W 0x331 |
+| 8 | `MPLL2_SCU_DVFS_INDEX5` | 0x323c00d0 | 0x00007fff | W 0x2f1 |
+| 9 | `MPLL2_SCU_DVFS_INDEX4` | 0x323c00cc | 0x00007fff | W 0x2b0 |
+| 10 | `MPLL2_SCU_DVFS_INDEX3` | 0x323c00c8 | 0x00007fff | W 0x270 |
+| 11 | `APCPU_FREQ_UPD_TYPE_CFG` | 0x322a82cc | 0x00ffffff | R 0 → W 0x0 |
+| 12 | `DCDC_MM_DVFS_VOLTAGE_VALUE1` | 0x322a00e8 | 0x0003ffff | R 0 → W 0x110 |
+| 13 | `ANANKE_DVFS_INDEX_CFG` | 0x322a8214 | 0x0000000f | W 0x2 |
+| 14 | `PROMETHEUS_DVFS_INDEX_CFG` | 0x322a8224 | 0x0000000f | W 0x1 |
+| 15 | `OVERHEAT_CTRL` | 0x327d022c | 0x00000777 | R 0 → W 0x70 |
+| 16 | `CGM_EMMC_2X_CFG` | 0x20200090 | 0x00000007 | W 0x3 |
+
+The second group follows V3 at 0x9f001e34–0x9f001f38. The thermal helper
+sets 0x70; the AP clock selector is from the V3 table at 0x9f075dd0.
+Sources: V3 code, original DT and [pinned SharkL5Pro register headers](https://raw.githubusercontent.com/copslock/sprd_bsp_bootloader_u-boot15/5b7db755595e98828727cbac83bc2d5aaa926421/arch/arm/include/asm/arch-sharkl5pro/chip_sharkl5pro/top_dvfs_apb.h)
+for TOP, APCPU, AP, ANLG_PHY_G3, AON APB, AP APB and AP clocks. These
+are separate aligned words, not permissive whole-block mappings. Only
+0x327d022c overlays an existing AON aperture. No voltage transition, PLL
+lock, temperature, physical frequency or eMMC enumeration is inferred.
+No live migration support for this lab. QTest exercised reset, isolation
+and rejected bits. A 4-vCPU staged sweep gave these first data aborts:
+
+| Stage | Verified transactions | FAR | ELR |
+|---:|---:|---|---|
+| 0 | 0 | 0x322a00a4 | 0x9f00270c |
+| 1 | 2 | 0x322a802c | 0x9f00272c |
+| 2 | 4 | 0x7170003c | 0x9f00274c |
+| 3 | 6 | 0x322a0128 | 0x9f001e44 |
+| 5 | 8 | 0x323c00d8 | 0x9f001e6c |
+| 10 | 13 | 0x322a82cc | 0x9f001ee0 |
+| 14 | 19 | 0x327d022c | 0x9f02e2a4 |
+| 15 | 21 | 0x20200090 | 0x9f037748 |
+| 16 | 22 | 0x70700000 | 0x9f035f5c |
+
+Stages 1–2 were tested on the three-word intermediate build. Stages
+14–16 also matched on one vCPU. I2C4 inherits the polling master with
+an independent empty bus, timer and FIFOs, 0x70700000/0x100, SPI 15,
+AP APB EB bit 13 and RST bit 12. Original DT compatible matches I2C0.
+V3 gated, initialized and disabled I2C4 three times. Each cycle wrote
+CTL 0x82002, DVD0 0x33004c, DVD1 0, STA0 104, RST 1 and CTL 0x82006.
+QTest saw a NACK on I2C4 at 0x50 while the RAM-only EEPROM on I2C0
+responded. V3 ran without the test EEPROM. No DMA or external target
+behavior is implied. I2C4 enabled moved the first fault to 0x32070384
+at 0x9f03572c, reproduced with GPIO disabled.
+
+The V3 table at 0x9f075c24 lists 17 banks at 0x32070000 with stride
+0x80 and 16 lines per bank. See [GPIO definitions](https://raw.githubusercontent.com/copslock/sprd_bsp_bootloader_u-boot15/5b7db755595e98828727cbac83bc2d5aaa926421/include/gpio_reg_v0.h).
+Only DATA, DMSK and DIR are accepted, gated and reset by AON EB1/RST1
+bit 1. GPIO levels are not synthesized: reading unmodeled unmasked
+inputs fails. No interrupt or physical pad model. QTest checked all 17
+banks, mask retention, invalid bits, unknown input rejection, soft and
+machine resets. Diagnostics use an anonymous memfd after a timeout
+with a pipe drained only at exit. AP APB and I2C regressions passed.
+
+**New boundary, both 1 and 4 vCPUs:** 342 pin stores, DDR sum, 18 AON
+pairs, 22 configuration operations, three I2C4 sequences, then 12 GPIO
+operations. V3 enables bank 7 masks 0x1000 then 0x3000 and bank 5 mask
+0x0100, keeping both direction words zero. First fault FAR 0x8, ELR
+0x9f029524, byte read `ldrb w3, [x0, #8]` with null base. This is not
+an identified MMIO omission. Keep page zero unmapped. Trace the missing
+handoff/initialization data before adding devices. No cause attributed
+to absent storage yet. No original image, firmware or Android profile changed.
+
+### Reproduction on the prepared bench
+
+SHA-256 by isolated Pi build:
+
+- v3regs: `e9ec944b0f224e53debb52ba3e498d8ffea64edfd2861919517e59e2e42bdfbe`
+- i2c4lab: `8986a70847758f128ebf2a1906b98ead5d3d42835c3c17c71c159296397be554`
+- gpiolab: `bad4711bf5236c8ef7834ae9881ef36d6cc7212fb561a1b09b5a40c4ccb85d11`
+
+For the final build use a fresh gpiolab directory with the rc100m include
+tree and unchanged ADI/UART inputs. Substitute gpiolab for rc100m in the
+copied recipe. Stage the revised global and I2C models, both test scripts
+and the matching board changes on the Pi-specific board variant (retain
+its existing integration differences). Build in the same library environment.
+Pi board source SHA-256: `05f6079d99f0ef913fb4f30390aab935fa642a945dde9be8c6ba70d3fd0cedf1`.
+Run from the bench root with the same lock and idle checks as above:
+
+```sh
+python3 -B gpiolab/check_aon_gates.py --aon-id on --pwr-prot on --aon-freq pair --cluster-lpc all --debug-lpc group --top-mtx on --aon-matrix all --auto-gate0 on --auto-gate1 on --auto-gate3 on --rc100m on --v3-stage 16 --i2c4 on --v3gpio on --pin-trace --dvfs-initial 6
+python3 -B gpiolab/check_aon_gates.py --aon-id on --pwr-prot on --aon-freq pair --cluster-lpc all --debug-lpc group --top-mtx on --aon-matrix all --auto-gate0 on --auto-gate1 on --auto-gate3 on --rc100m on --v3-stage 16 --i2c4 on --v3gpio on --ap-apb
+python3 -B gpiolab/check_aon_gates.py --aon-id on --pwr-prot on --aon-freq pair --cluster-lpc all --debug-lpc group --top-mtx on --aon-matrix all --auto-gate0 on --auto-gate1 on --auto-gate3 on --rc100m on --v3-stage 16 --i2c4 on --v3gpio on --i2c0
+python3 -B gpiolab/probe_uboot.py --chipram 2+4 --ts0 on --cpus 4 --efuse synthetic --aon-id test-a --pin-trace --pwr-prot on --aon-freq pair --cluster-lpc all --debug-lpc group --top-mtx on --aon-matrix all --auto-gate0 on --auto-gate1 on --auto-gate3 on --rc100m on --v3-stage 16 --i2c4 on --v3gpio on --dvfs-initial 6 < "$V3_STDIN"
+```
+
+Repeat with `--v3gpio off` for the GPIO negative control. For one vCPU
+select `--cpus 1 --aon-id test-b --dvfs-initial 0` instead. For earlier
+builds omit the GPIO option, use `--i2c4 off` or `--i2c4 on` on i2c4lab,
+or omit both controller options for v3regs. A zero stage requires seed 0.
+
+## Null descriptor and eMMC access in U-Boot | 2026-12-27 · B02.10
+
+**Result: the B02.9 stop at FAR 0x8 / ELR 0x9f029524 was caused by the empty
+eMMC slot of the test bench.** It was not a missing register or SPL parameter.
+The bench now gets past it with a synthetic card. The original boot remains
+incomplete.
+
+### Cause
+
+V3 finishes board initialization and enters `cboot`. There it reads the
+`sysdumpdb` partition: 0x9f023e44 -> `common_raw_read` (0x9f0155e0) ->
+`get_dev_hwpart("mmc")` (0x9f029110). Without a card that call returns NULL,
+and V3 passes it unchecked to the partition lookup, which reads offset 8
+(`part_type`). The published [BSP source](https://raw.githubusercontent.com/copslock/sprd_bsp_bootloader_u-boot15/5b7db755595e98828727cbac83bc2d5aaa926421/common/sprd_common_rw.c)
+has the same unchecked call. The V3 console shows the origin:
+
+```text
+sprd_sdhci_init: host version: 4
+Error!mmc_start_init(): Card did not respond to voltage select!
+mmc_init: -17
+```
+
+The earlier probe printed only 320 console bytes and hid these lines.
+`boot_device` is not an SPL input here: V3 stores 0x205 (eMMC) at 0x9f002e80.
+
+### Model defect found with a card
+
+With a card present, CMD1 and the CSD passed but `mmc_init` returned -20. V3
+uses SDMA with the v4 layout: block count at 0x00, address at 0x58-0x5f. The
+model also used the block count as the DMA address, so a one-block read went to
+address 1. Patch 0007 corrects this for the UNISOC variant. The original Linux
+driver uses ADMA2, which is why Android never showed the defect.
+
+### Results
+
+| Synthetic card | V3 result, 1 and 4 vCPUs | First fault FAR / ELR |
+|---|---|---|
+| absent (control) | `mmc_init: -17` | 0x8 / 0x9f029524 |
+| blank | `mmc_init: 0`, partition error handled | 0x32070380 / 0x9f0356b8 |
+| GPT with `sysdumpdb` | `mmc_init: 0`, partition found and read | 0x32070380 / 0x9f0356b8 |
+
+`check_sdhc.py` passed single-block SDMA, two boundary pauses with new
+addresses, a block split across a boundary, writes with unchanged neighbours, a
+transfer ending on the boundary, and ADMA2. The previous build fails its first
+test. Existing GPIO, AP APB, I2C and GPIO-off QTests passed on the new build.
+
+**V3 writes to storage during this phase.** When the `sysdumpdb` header is
+empty it stores the value 4 at offset 8 (mini dump enabled). GPT copies and all
+other sectors were unchanged. Never attach a base image to this test.
+
+### Next boundary: key inputs
+
+V3 scans three keys and stops on GPIO 125, an input without a source. From the
+V3 code at 0x9f003860, all three are active low:
+
+| GPIO | V3 key code | Boot mode returned |
+|---|---|---|
+| 125 | 115 (volume up) | 17, factory test |
+| 124 | 114 (volume down) | 3, recovery |
+| 88 | 114 (volume down) | 3, recovery |
+
+Which physical K706 control drives each line is not established. A released
+key must be declared as an external test input, not as a hardware default.
+
+### Limits and reproduction
+
+RAM-backed 4 GiB test card with fixed test identifiers; no radio data. No bus
+timing, electrical behaviour, real eMMC identity, original GPT, AVB or kernel
+handoff tested. Android was not started with patch 0007.
+
+- sdhclab binary SHA-256: `3f9eb59b674adae591f090525fc971141d62ae2c885f7453e4834cff01251a95`
+- Build: the gpiolab recipe in a new `sdhclab` directory, plus `sdhci.c` and
+  `include/hw/sd/sdhci.h` with patch 0007, replacing the `sdhci.c` object.
+
+```sh
+python3 -B sdhclab/check_sdhc.py sdhclab/qemu-sdhclab
+python3 -B sdhclab/probe_uboot.py --chipram 2+4 --ts0 on --cpus 4 --efuse synthetic --aon-id test-a --pin-trace --pwr-prot on --aon-freq pair --cluster-lpc all --debug-lpc group --top-mtx on --aon-matrix all --auto-gate0 on --auto-gate1 on --auto-gate3 on --rc100m on --v3-stage 16 --i2c4 on --v3gpio on --dvfs-initial 6 --emmc gpt < "$V3_STDIN"
+```
+
+Repeat with `--emmc blank`, `--emmc absent` and `--cpus 1`.
+
+## Boot keys as declared inputs | 2026-12-27 · B02.11
+
+`k706-aon-gates.gpio-inputs` takes external levels chosen by the operator, for
+example `88=1:124=1:125=1`. They are test stimuli, not observed radio levels.
+Any input not listed still fails; invalid, repeated and out-of-range entries
+stop QEMU at startup. Resets keep external levels.
+
+| Lines held low | V3 console, 1 and 4 vCPUs |
+|---|---|
+| none | `enter boot mode 2` (normal), after ten key scans |
+| 124 | `enter boot mode 3` (recovery) |
+| 88 | `enter boot mode 3` (recovery) |
+| 125 | `enter boot mode 17` (factory test) |
+| 124 and 125 | `enter boot mode 3`: the later key wins |
+
+QTest covers levels, masks, direction and reset. AP APB and I2C suites passed.
+The normal-mode result was also checked with a blank card on four vCPUs.
+
+**Next boundary in every mode:** FAR 0x3208023c / ELR 0x9f0040ac, at the start
+of the image loader. The BSP places this word in the AON clock core
+(0x32080200 + 0x3c). V3 then sets bit 26 of AON EB2 and programs a block at
+0x32260000. Entering a mode is not a completed boot: no kernel, recovery image
+or AVB check was reached. The physical controls behind the three lines remain
+unknown.
+
+- keylab binary SHA-256: `ecba13e960af9c7914331d224a7985f846cdf7439580c28f9dfbff30756a9cbd`
+- Build: the sdhclab recipe in a new `keylab` directory with this GPIO model.
+
+Use the B02.10 commands with `keylab` and append
+`--gpio-inputs 88=1:124=1:125=1`. For QTest append `--gpio-inputs` alone.
+
+## PWM1 VCOM preset and storage-only windows | 2026-12-27 · B02.12
+
+**PWM1 drives the panel VCOM reference, not the backlight.** V3 prints
+`preset vcom-pwm power on. pwm_index=1  level=170`. The original runtime device
+tree agrees: `/vcom-pwm` uses channel 1 (level 180, also set in the panel node)
+and `/backlight` uses channel 2. The V3 value is therefore a preset.
+
+`v3pwm=on` adds the four clock selectors at 0x32080238 and four PWM channels at
+0x32260000. Sources: Linux [pwm-sprd.c](https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/pwm/pwm-sprd.c)
+and [ums512-clk.c](https://raw.githubusercontent.com/torvalds/linux/v6.12/drivers/clk/sprd/ums512-clk.c),
+and the BSP backlight code. MOD and DUTY reach the output only when DUTY is
+written. DIV, VERSION and undocumented readback are rejected.
+
+| Step | Observed V3 access |
+|---|---|
+| Clock | selector 1 read 0, written 1 (26 MHz) |
+| Setup | PRESCALE 3, MOD 255, DUTY 170, pattern 0xffff twice |
+| Start | ENABLE 1: 170/255, with the EB2 bit 26 gate already set |
+
+QTest covers all channels, gates, field limits, apply on DUTY, isolation and
+reset; AP APB and I2C suites passed. V3 passed 12 runs: boot modes 2, 3 and 17,
+one and four vCPUs, model on and off. With the model off the stop stays at
+0x3208023c.
+
+### Correction: some windows do not reject unknown registers
+
+The board also contains windows made for the Android profiles that store any
+value without checking it. One of them hid the first PWM test, whose result was
+discarded. V3 had already used 100 such registers before this point, and
+127 including the display code. Those accesses are **not verified
+behaviour**, and earlier results that depend on them are weaker than stated.
+The probe now lists them on every run:
+
+```text
+pmu-apb 0x327e0000 (66)
+0x0000 0x0004 0x0008 0x000c 0x0014 0x0018 0x001c 0x0030 0x0034 0x0038
+0x003c 0x0040 0x0044 0x0048 0x004c 0x0050 0x0054 0x0058 0x005c 0x0060
+0x0068 0x006c 0x0074 0x0078 0x007c 0x0080 0x00e8 0x017c 0x0180 0x018c
+0x0288 0x028c 0x0290 0x0294 0x0298 0x029c 0x033c 0x0340 0x0344 0x035c
+0x0370 0x0374 0x03b0 0x03b4 0x03e0 0x03e4 0x03e8 0x03ec 0x03f0 0x03f8
+0x03fc 0x0400 0x0404 0x0408 0x040c 0x0410 0x042c 0x0430 0x07d8 0x07dc
+0x07e0 0x07e4 0x0814 0x0818 0x081c 0x08a0
+
+ap-ahb 0x20100000 (36)
+0x0000 0x0004 0x0040 0x004c 0x0050 0x0054 0x0058 0x005c 0x0060 0x0064
+0x0068 0x006c 0x0070 0x0074 0x0078 0x007c 0x0088 0x008c 0x0090 0x0094
+0x0098 0x009c 0x00a0 0x00a4 0x00a8 0x00ac 0x0100 0x0104 0x0108 0x010c
+0x0110 0x0114 0x0118 0x011c 0x0120 0x0124
+
+mm-ahb 0x62200000 (1)
+0x0000
+
+sprd-dsi 0x20400000 (24)
+0x000 0x004 0x00c 0x014 0x020 0x024 0x028 0x02c 0x030 0x034 0x038 0x040
+0x044 0x048 0x078 0x09c 0x0a0 0x0a4 0x0a8 0x0ac 0x0c0 0x0d0 0x0f0 0x0f4
+```
+
+### Next boundary
+
+V3 starts the `hx8279` panel. Its messages `dsi version check failed` and `dphy
+pll can not be locked` come from the storage-only DSI window, not from a radio
+fault. It then selects GPIO lines 46, 28, 86, 51 and 50 and stops at FAR
+0x32070180 / ELR 0x9f035538: a read-modify-write of bank 3 while line 50 is an
+input without a declared level.
+
+GPIO 124 and 125 are the pads KEYIN0 and KEYIN1 in the original device tree.
+Its `gpio-keys` node defines only the power key, on another controller, so
+Android gives no further hint about the physical boot controls.
+
+### Limits and reproduction
+
+No waveform, pad level, panel voltage or image was produced. Only the Pi variant
+was built and run. The repository variant, including patch 0007, passes a
+compiler type check with the Windows build flags; it was not linked or started.
+
+- pwmlab binary SHA-256: `08496126b94471eaafcfcb75d93b36093e7861f098dacd82f1066ff62ae6c356`
+- Build: the keylab recipe in a new `pwmlab` directory with this model.
+- Commands: those of B02.11 with `pwmlab`, plus `--v3pwm on` for the probe and
+  `--v3pwm` for QTest.
