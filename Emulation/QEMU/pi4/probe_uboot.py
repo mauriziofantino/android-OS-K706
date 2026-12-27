@@ -31,7 +31,64 @@ parser.add_argument('--adi-trace', action='store_true',
                     help='Monitor SC2730 read-handshake traffic in the timer lab')
 parser.add_argument('--efuse', choices=['synthetic', 'off', 'no-standby', 'no-data'],
                     help='Use isolated SC2730 build with ADI tracing; off is a control')
+parser.add_argument('--aon-id', choices=['off', 'test-a', 'test-b'],
+                    help='Diskless ID experiment; requires --efuse synthetic')
+parser.add_argument('--pin-trace', action='store_true',
+                    help='Observe V3 pin writes only, no electrical behavior or readback')
+parser.add_argument('--pwr-prot', choices=['on', 'off'],
+                    help='Select SC2730 power write handshake build (off: storage control)')
+parser.add_argument('--aon-freq', choices=['off', 'ctrl', 'pair'],
+                    help='AON frequency control: disabled, control only or with LP selector')
+parser.add_argument('--master-busy', type=int, choices=range(64), default=0, metavar='0..63',
+                    help='Fixed six-bit MASTER_BUSY lab input, not a hardware observation')
+parser.add_argument('--cluster-lpc', choices=['off', 'atb', 'all'],
+                    help='Use cluster LPC build with no registers, ATB only or all four')
+parser.add_argument('--lp-num', type=int, default=0, metavar='0..65535',
+                    help='Synthetic 16-bit cluster LP_NUM reset field')
+parser.add_argument('--debug-lpc', choices=['off', 'power', 'group'],
+                    help='Disable, enable DEBUG_PWR alone or include the next three controls')
+parser.add_argument('--top-mtx', choices=['off', 'on'],
+                    help='APCPU TOP matrix register or disabled control')
+parser.add_argument('--mtx-num', type=int, default=0, metavar='0..65535',
+                    help='Independent synthetic reset value for matrix LP_NUM')
+parser.add_argument('--aon-matrix', choices=['off', 'm0', 'all'],
+                    help='AON matrix: disabled control, M0 alone or all 18 ports')
+parser.add_argument('--aon-num', type=int, default=0, metavar='0..65535',
+                    help='Independent synthetic AON matrix LP_NUM reset input')
 options = parser.parse_args()
+if options.aon_matrix and options.top_mtx != 'on':
+    parser.error('--aon-matrix requires --top-mtx on')
+if not 0 <= options.aon_num <= 65535:
+    parser.error('--aon-num must fit in 16 bits')
+if options.aon_num and options.aon_matrix not in ('m0', 'all'):
+    parser.error('--aon-num requires an enabled AON matrix')
+if options.top_mtx and options.debug_lpc != 'group':
+    parser.error('--top-mtx requires --debug-lpc group')
+if not 0 <= options.mtx_num <= 65535:
+    parser.error('--mtx-num must fit in 16 bits')
+if options.mtx_num and options.top_mtx != 'on':
+    parser.error('--mtx-num requires --top-mtx on')
+if options.debug_lpc and options.cluster_lpc != 'all':
+    parser.error('--debug-lpc requires --cluster-lpc all')
+lpc_targets = [0x28c, 0x290, 0x294, 0x320, 0x284, 0x288, 0x298, 0x324]
+lpc_count = {None: 0, 'off': 0, 'atb': 1, 'all': 4}[options.cluster_lpc]
+lpc_count += {None: 0, 'off': 0, 'power': 1, 'group': 4}[options.debug_lpc]
+if options.cluster_lpc and options.aon_freq != 'pair':
+    parser.error('--cluster-lpc requires --aon-freq pair')
+if not 0 <= options.lp_num <= 65535:
+    parser.error('--lp-num must be a 16-bit unsigned integer')
+if options.lp_num and options.cluster_lpc not in ('atb', 'all'):
+    parser.error('--lp-num requires active cluster LPC registers')
+if options.aon_freq and options.pwr_prot != 'on':
+    parser.error('--aon-freq requires --pwr-prot on')
+if options.master_busy and options.aon_freq not in ('ctrl', 'pair'):
+    parser.error('--master-busy requires an active frequency model')
+if options.pwr_prot and not options.pin_trace:
+    parser.error('--pwr-prot requires --pin-trace')
+if options.pin_trace and options.aon_id not in ('test-a', 'test-b'):
+    parser.error('--pin-trace requires an enabled AON ID fixture')
+if options.aon_id and options.efuse != 'synthetic':
+    parser.error('--aon-id requires --efuse synthetic')
 if options.efuse:
     options.tmr2 = True
     options.adi_trace = True
@@ -66,7 +123,17 @@ if options.i2c0:
 if options.chipram:
     program = 'tmr2/qemu-tmr2' if options.tmr2 else 'chipram/qemu-chipram'
     if options.efuse:
-        program = 'efuse/qemu-efuse'
+        program = 'pinlab/qemu-pinlab' if options.aon_id else 'efuse/qemu-efuse'
+        if options.pwr_prot:
+            program = 'aonfreq/qemu-aonfreq' if options.aon_freq else 'wrprot/qemu-wrprot'
+            if options.cluster_lpc:
+                program = 'clusterlpc/qemu-clusterlpc'
+            if options.debug_lpc:
+                program = 'debuglpc/qemu-debuglpc'
+            if options.top_mtx:
+                program = 'topmtx/qemu-topmtx'
+            if options.aon_matrix:
+                program = 'aonmtx/qemu-aonmtx'
 if run_spl:
     boot0 = sys.stdin.buffer.read(4194305)
     digest = hashlib.sha256(boot0).hexdigest()
@@ -145,6 +212,44 @@ if run_spl:
             target.write(data)
         os.lseek(fd, 0, 0)
         args.extend(['-device', f'loader,file=/proc/self/fd/{fd},addr={addr:#x},force-raw=on'])
+if options.aon_matrix in ('m0', 'all'):
+    args.extend(['-global', 'k706-aon-gates.aon-m0-lab=on',
+                 '-global', f'k706-aon-gates.aon-matrix-num={options.aon_num}'])
+    if options.aon_matrix == 'all':
+        args.extend(['-global', 'k706-aon-gates.aon-matrix-lab=on'])
+if options.top_mtx == 'on':
+    args.extend(['-global', 'k706-aon-gates.top-mtx-lab=on',
+                 '-global', f'k706-aon-gates.top-mtx-num={options.mtx_num}'])
+if options.debug_lpc in ('power', 'group'):
+    args.extend(['-global', 'k706-aon-gates.debug-pwr-lab=on'])
+    if options.debug_lpc == 'group':
+        args.extend(['-global', 'k706-aon-gates.debug-group-lab=on'])
+if options.cluster_lpc in ('atb', 'all'):
+    args.extend(['-global', 'k706-aon-gates.atb-lab=on',
+                 '-global', f'k706-aon-gates.lpc-initial-num={options.lp_num}'])
+    if options.cluster_lpc == 'all':
+        args.extend(['-global', 'k706-aon-gates.cluster-lab=on'])
+if options.aon_freq in ('ctrl', 'pair'):
+    args.extend(['-global', 'k706-aon-gates.freq-lab=on',
+                 '-global', f'k706-aon-gates.master-busy-lab={options.master_busy}'])
+    if options.aon_freq == 'pair':
+        args.extend(['-global', 'k706-aon-gates.lp-sel-lab=on'])
+if options.aon_id and options.aon_id != 'off':
+    # Contrasting test vectors, NOT inferred physical device values.
+    low, high, version = {
+        'test-a': (0x6b4c0000, 0x53686172, 1),
+        'test-b': (0x54455354, 0x4c414221, 2),
+    }[options.aon_id]
+    if options.pin_trace:
+        if not run_spl or options.ts0 != 'on':
+            parser.error('--pin-trace requires a populated handoff and --ts0 on')
+        args[2] += ',pin-trace=on'
+        if options.pwr_prot == 'on':
+            args.extend(['-global', 'sprd-adi.pwr-prot-lab=on'])
+    print('Synthetic AON identity:', options.aon_id)
+    for field, setting in [('lab', 'on'), ('low', hex(low)),
+                           ('high', hex(high)), ('version', hex(version))]:
+        args.extend(['-global', f'k706-aon-gates.id-{field}={setting}'])
 if options.adi_trace:
     args.extend(['-trace', 'enable=memory_region_ops_*'])
 
@@ -163,6 +268,10 @@ class AdiMonitor:
         self.data_reads = 0
         self.data_replies = 0
         self.data_echo_errors = 0
+        self.power_polls = 0
+        self.power_ready = 0
+        self.power_echo_errors = 0
+        self.power_events = []
 
     def observe(self, line):
         if b"name 'sprd-adi'" not in line:
@@ -178,10 +287,20 @@ class AdiMonitor:
                 self.pending = value
                 if value == 0x32120304:
                     self.data_reads += 1
+            elif addr in (0x32121bd0, 0x3212181c) and len(self.power_events) < 20:
+                self.power_events.append(('write', addr & 0xffff, value & 0xffff))
             elif addr == 0x3212030c:
                 self.index_writes += 1
             elif addr in (0x32121808, 0x32120310) and len(self.events) < 16:
                 self.events.append((self.polls, hex(addr), hex(value)))
+        elif addr == 0x3210002c and self.pending == 0x32121bd0:
+            self.power_polls += 1
+            self.power_ready += bool(value & 0x8000)
+            self.power_echo_errors += (value >> 16) != (0x1bd0 >> 2)
+            event = ('read', 0x1bd0, value & 0xffff)
+            if len(self.power_events) < 20 and self.power_events[-1:] != [event]:
+                self.power_events.append(event)
+            self.pending = None
         elif addr == 0x3210002c and self.pending == 0x32120304:
             self.data_replies += 1
             self.data_echo_errors += (value >> 16) != 0xc1
@@ -198,6 +317,11 @@ class AdiMonitor:
         print('ADI status polls, standby, done, echo errors:',
               self.polls, self.ready, self.done, self.unexpected)
         print('ADI block selections and data requests:', self.index_writes, self.data_reads)
+        print('ADI PMIC +0x1bd0 responses, bit 15 set:', self.power_polls, self.power_ready)
+        if options.pwr_prot:
+            print('Power echo errors:', self.power_echo_errors)
+            print('Power transitions:', [(op, hex(reg), hex(word))
+                                         for op, reg, word in self.power_events])
         print('ADI data responses and echo errors:', self.data_replies, self.data_echo_errors)
 
 
@@ -205,11 +329,31 @@ adi = AdiMonitor()
 trace = bytearray()
 fault = []
 timer_loads = 0
+id_reads = []
+freq_events = []
+lpc_events = []
+matrix_events = []
+aon_matrix_events = []
+pin_records = bytearray()
 
 def collect():
     if options.tmr2:
         global timer_loads
         for line in proc.stderr:
+            if line.startswith(b'PIN trace +') and len(pin_records) < 0xab8:
+                offset, data = line.split()[2:4]
+                pin_records.extend(int(offset, 16).to_bytes(4, 'little'))
+                pin_records.extend(int(data, 16).to_bytes(4, 'little'))
+            if line.startswith(b'AON MTX ') and len(aon_matrix_events) < 37:
+                aon_matrix_events.append(line.strip().decode())
+            if line.startswith(b'Top MTX ') and len(matrix_events) < 3:
+                matrix_events.append(line.strip().decode())
+            if line.startswith(b'Cluster LPC ') and len(lpc_events) < 17:
+                lpc_events.append(line.strip().decode())
+            if line.startswith(b'AON freq ') and len(freq_events) < 12:
+                freq_events.append(line.strip().decode())
+            if line.startswith(b'AON ID lab ') and len(id_reads) < 12:
+                id_reads.append(line.strip().decode())
             if options.adi_trace and line.startswith(b'memory_region_ops_'):
                 adi.observe(line)
                 continue
@@ -337,6 +481,10 @@ finally:
         print('UART bytes:',os.fstat(fd).st_size,os.pread(fd,320,0))
     if options.tmr2:
         print('TMR2 loads:', timer_loads)
+        if options.aon_id:
+            print('AON ID reads:', id_reads)
+        if options.aon_freq:
+            print('Frequency events:', freq_events)
         if options.adi_trace:
             adi.report()
             print('PMIC line-160 warnings:', os.pread(fds[2], 4096, 0).count(b'pmic_efuse.c line 160'))
@@ -359,3 +507,52 @@ finally:
         print('No fault captured in this window. Boot NOT established.')
 if proc.returncode:
     sys.exit('QEMU did not exit cleanly')
+if options.pin_trace:
+    if pin_records != payload[0x74300:0x74db0]:
+        raise RuntimeError('Pin trace differs from V3 table')
+    print('Verified all 342 V3 pin writes, offsets, values and order')
+if options.aon_freq:
+    expected = []
+    if options.aon_freq != 'off':
+        before = options.master_busy << 2
+        after = before | 1
+        expected = [f'AON freq read +0x0400 {before:08x}',
+                    f'AON freq write +0x0400 {after:08x} now {after:08x}']
+    if options.aon_freq == 'pair':
+        expected.append('AON freq write +0x0080 00000000 now 00000000')
+    if freq_events[:len(expected)] != expected or (not expected and freq_events):
+        raise RuntimeError('Unexpected AON frequency transaction sequence')
+    print('Verified V3 frequency control sequence:', options.aon_freq)
+if options.cluster_lpc:
+    count = lpc_count
+    before = options.lp_num << 1
+    expected = []
+    for offset in lpc_targets[:count]:
+        expected.extend([f'Cluster LPC read +0x{offset:04x} {before:08x}',
+                         f'Cluster LPC write +0x{offset:04x} {before | 1:08x}'])
+    print('Cluster LPC events:', lpc_events)
+    if lpc_events != expected:
+        raise RuntimeError('Unexpected V3 cluster LP_NUM or LP_EB sequence')
+    print('Verified V3 cluster LPC sequence:', options.cluster_lpc)
+if options.top_mtx:
+    expected = []
+    if options.top_mtx == 'on':
+        before = options.mtx_num << 9
+        expected = [f'Top MTX read {before:08x}', f'Top MTX write {before | 0x1ff:08x}']
+    print('TOP matrix events:', matrix_events)
+    if matrix_events != expected:
+        raise RuntimeError('Unexpected V3 TOP matrix sequence')
+    print('Verified V3 TOP matrix mode:', options.top_mtx)
+if options.aon_matrix:
+    # V3 accesses M0..6, then MAIN, then S0..9, not sorted address order.
+    ports = [*range(0x388, 0x3a4, 4), 0x384, *range(0x3a4, 0x3cc, 4)]
+    count = {'off': 0, 'm0': 1, 'all': 18}[options.aon_matrix]
+    before = options.aon_num << 1
+    expected = []
+    for offset in ports[:count]:
+        expected.extend([f'AON MTX read +0x{offset:04x} {before:08x}',
+                         f'AON MTX write +0x{offset:04x} {before | 1:08x}'])
+    print('AON matrix first pair:', aon_matrix_events[:2])
+    if aon_matrix_events != expected:
+        raise RuntimeError('Unexpected AON matrix order or register value')
+    print('Verified V3 AON matrix register pairs:', count)

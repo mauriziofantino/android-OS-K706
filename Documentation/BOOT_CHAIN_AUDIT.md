@@ -490,3 +490,261 @@ For the guest probe use the same V3 stdin as the timer experiment with
 `python3 -B efuse/probe_uboot.py --efuse synthetic --chipram 2+4 --ts0 on --cpus 4`.
 Replace synthetic with off, no-standby or no-data for controls. The option
 includes the timer and ADI monitor; the monitor reports counts, not fuse words.
+
+## AON IDs and V3 pin write trace | 2026-12-27
+
+Isolated Pi build `pinlab/qemu-pinlab` (11.1.4), SHA-256
+`c0904f6a3c67649ce55f133d0b2707d58b279e3119b84aa4c34d6d94e462d9b3`.
+Starting with the previous efuse lab, copy its build inputs to a new pinlab
+directory and replace `efuse` with `pinlab` in the copied build recipe.
+Use the updated sprd_glb.c and both Pi probe scripts; port only the pin-trace
+machine option and mapping from k706.c to the Pi-specific board source.
+Do not replace the Pi board with the generic source. Run the recipe with the
+same library environment as the eFuse build. No VM disks or network attached.
+
+The V3 call at 0x9f00288c passes two null output pointers. The callee still
+reads CHIP_ID0, CHIP_ID1 and VER_ID at AON +0xe0, +0xe4 and +0xf8. It does
+not store the classification at this call site. The register offsets agree
+with the SharkL5Pro header cited above. The separate +0xfc is not supported.
+Two synthetic vectors (one recognized by the comparison, one arbitrary)
+are for control-flow testing only. Neither establishes the actual silicon ID.
+On 1 and 4 vCPUs both reach the same unmapped pin write at 0x3245001c,
+ELR 0x9f003bc4. With the ID model disabled the +0xe0 abort returns.
+
+The runtime DT identifies `sprd,sharkl5Pro-pinctrl` at 0x32450000. The V3
+loop starting at 0x9f003bb0 copies 342 pairs from payload +0x74300. Only
+aligned writes in offsets 0x004..0x2c4 and 0x434..0x6c4 are observed.
+No pin effects, readback, persistent state or physical I/O are implemented.
+The probe verifies the exact values and order against the supplied payload
+in RAM, without exporting the table. With trace enabled both test-a (4 CPUs)
+and test-b (1 CPU) matched all 342 writes and produced four ADI data replies
+with no line-160 warning. The UART reached regulator setup. The next observed
+wait at 0x9f003ca4 tests bit 15 of PMIC +0x1bd0 via ADI. Over the bounded
+windows there were 152249 and 163586 replies respectively, none with bit 15
+set. Do not force the bit; establish PMIC behavior next. No complete boot.
+
+From the Pi lab root, run `python3 -B pinlab/check_aon_gates.py --aon-id on
+--pin-trace`. Repeat without pin trace with `--aon-id off`, `--aon-id on
+--ap-apb` and `--aon-id on --i2c0`. All passed including rejection of reads
+and out-of-window pin writes. With the previous V3 stdin, use `python3 -B
+pinlab/probe_uboot.py --chipram 2+4 --ts0 on --cpus 4 --efuse synthetic
+--aon-id test-a --pin-trace`. Omit pin trace, then select --aon-id off
+for the two independent controls.
+
+## SC2730 PWR_WR_PROT_VALUE | 2026-12-27
+
+The SC2730 [register base](https://github.com/copslock/sprd_bsp_bootloader_u-boot15/blob/5b7db755595e98828727cbac83bc2d5aaa926421/include/power/sprd_pmic/sc2730_reg_base.h),
+[register definitions](https://github.com/copslock/sprd_bsp_bootloader_u-boot15/blob/5b7db755595e98828727cbac83bc2d5aaa926421/include/power/sprd_pmic/__regs_ana_sc2730_glb.h#L1952-L1955)
+and [regulator driver](https://github.com/copslock/sprd_bsp_bootloader_u-boot15/blob/5b7db755595e98828727cbac83bc2d5aaa926421/drivers/power/regulator_2730.c#L425) identify
+PMIC +0x1bd0 as ANA_GLB PWR_WR_PROT_VALUE (global offset 0x03d0),
+not a voltage-ready status. V3 polls bit 15 at 0x9f003ca4. The experiment
+implements the observed digital handshake only. A matching 15-bit request
+produces an immediate read-only acknowledgement; any other request, including
+zero, revokes it. Only POWER_PD_SW (+0x181c) is gated. Readback of the low
+bits, immediacy and exact protection scope are assumptions, not measurements.
+No analogue rail, storage or hardware power effects. Disabled by default.
+
+Pi build `wrprot/qemu-wrprot` SHA-256
+`b2d8cd2e1b2ddb3b26fe266be867d6d6888503c1d1f731c08a622e12d41e5d91`.
+From the idle Pi lab root with the preceding pinlab inputs and PI4 set to
+the staged scripts/patch directory, use a fresh directory:
+
+```bash
+set -eu
+umask 077
+mkdir wrprot
+cp -r pinlab/include wrprot/
+cp pinlab/{k706.c,sprd_glb.c,sprd_uart.c,sprd_i2c.c,sprd_adi.c,build.py} wrprot/
+patch --fuzz=0 -d wrprot -p1 < "$PI4/sc2730-pwr-prot.patch"
+cp "$PI4"/{probe_uboot.py,check_aon_gates.py} wrprot/
+export LD_LIBRARY_PATH="$PWD/gl140/deps/usr/lib/aarch64-linux-gnu:$PWD/K13-gpu/runtime/usr/lib/aarch64-linux-gnu"
+nice -n 10 python3 -B wrprot/build.py
+python3 -B wrprot/check_aon_gates.py --aon-id on --pin-trace --pwr-prot on
+python3 -B wrprot/check_aon_gates.py --aon-id on --pin-trace --pwr-prot off
+```
+
+QTest passed wrong requests, non-writable bit 15, direct and ADI reads,
+address echo, adjacent registers, protected writes, relock, reset and the
+storage control. AON, timer, eFuse and pin checks passed. Additional runs
+with `--aon-id on --pwr-prot on` plus `--ap-apb` or `--i2c0` passed.
+
+Repeat the previous guest probe from `wrprot` with `--pwr-prot on` or
+`--pwr-prot off` and the same V3 stdin. Both enabled trials (4 CPUs/test-a,
+1 CPU/test-b) wrote 0x6e7f twice, read 0xee7f once, wrote zero to POWER_PD_SW
+and cleared PWR_WR_PROT_VALUE. The disabled 4 CPU/test-a control read 0x6e7f
+156962 times without bit 15 or the subsequent POWER_PD_SW access in the
+sample window. No ADI echo errors or line-160 warnings; all 342 pin writes
+matched in all three runs. No guest disks. Both enabled runs stopped on the
+next unimplemented read: AON_APB_FREQ_CTRL at FAR 0x327d0400, ELR 0x9f001fa8.
+This is not a full boot or evidence of physical power sequencing.
+
+## AON_APB_FREQ_CTRL and AON_APB_CLK_SEL | 2026-12-27
+
+Diskless Pi 4 TCG lab, QEMU 11.1.4 `aonfreq/qemu-aonfreq`, SHA-256
+`1a3acc88da16ff191160436aecf22c71e85c0deb1fad37df3f2528ca86a90d67`.
+The SharkL5Pro AON APB header cited above defines IDLE_EN at bit 0,
+FREQ_CTRL_EN at bit 1 and MASTER_BUSY at bits 7:2 of +0x400. The V3
+instructions at 0x9f001fa8..0x9f001fb8 read, OR with 1 and write back.
+At 0x9f001fc4 the guest writes zero to +0x080 (LP_SEL bits 2:0).
+This is evidence of an idle request, not an observed change in Hz.
+
+Both registers are opt-in and direct 32-bit only. The two enable bits and
+selector are separate zero-reset latches. A fixed read-only MASTER_BUSY
+input and zero reset values are lab assumptions. No dynamic bus contention,
+clock rate changes, SET/CLR aliases or physical power effects are modeled.
+Other bits reject writes. AON VMState v4 adds the latches, with zero initial
+values for older streams. Live migration has not been tested.
+
+| Mode | CPUs / ID | Observed transactions | First rejected address / ELR |
+|---|---|---|---|
+| off | 4 / test-a | none | 0x327d0400 / 0x9f001fa8 |
+| ctrl | 4 / test-a | +0x400: 0 to 1 | 0x327d0080 / 0x9f001fc4 |
+| pair | 4 / test-a | +0x400: 0 to 1; +0x080: 0 | 0x327d028c / 0x9f001fd4 |
+| pair | 1 / test-b | +0x400: 0x54 to 0x55; +0x080: 0 | 0x327d028c / 0x9f001fd4 |
+
+All four runs verified the SPL descriptor, DDR sum and 342 pin writes,
+with PMIC acknowledgement and no eFuse line-160 warning. Next unsupported
+read: APCPU_CLUSTER_ATB_LPC_CTRL. Full boot remains unverified.
+
+Rebuild in a fresh `aonfreq` directory with the preceding `wrprot` sources
+and include tree. Replace `wrprot` with `aonfreq` in its copied build recipe,
+use the updated sprd_glb.c and both probe scripts, and build from the lab
+root with the previous library environment. Run `python3 -B
+aonfreq/check_aon_gates.py --aon-id on --pwr-prot on --aon-freq pair
+--pin-trace`. The off, ctrl and pair QTests covered all enable and selector
+values, busy inputs 0, 21 and 63, reserved bits, aliases, isolation and
+reset. Separate pair regressions with --ap-apb and --i2c0 passed.
+Use the preceding V3 stdin and `python3 -B aonfreq/probe_uboot.py --chipram
+2+4 --ts0 on --cpus 4 --efuse synthetic --aon-id test-a --pin-trace
+--pwr-prot on --aon-freq pair`. For the nonzero control use --cpus 1,
+--aon-id test-b and --master-busy 21.
+
+## APCPU cluster low-power control | 2026-12-27
+
+Diskless Pi 4 TCG build `clusterlpc/qemu-clusterlpc` (QEMU 11.1.4), SHA-256
+`50b8adb5e9774fce284ae90eab079c161da4e37c4d4e762c0ffd9489f00e6a8f`.
+The SharkL5Pro AON APB definitions give ATB, APB, GIC and SCU the same
+LP_EB bit 0 and LP_NUM field at bits 16:1. V3 reads ATB at 0x9f001fd4,
+ORs with 1 and writes at 0x9f001fe4. The next three pairs follow the same
+pattern through 0x9f002038. Offsets in access order: 0x28c, 0x290, 0x294,
+0x320. Four independent direct word registers are opt-in. SET/CLR aliases
+and reserved writes are rejected. LP_NUM at reset is a test input, not a
+measured handoff. No electrical power, idle latency or GIC effects modeled.
+AON VMState v5 includes the latches; migration has not been exercised.
+
+| Mode | CPUs / ID | Observed read to write | Next fault FAR / ELR |
+|---|---|---|---|
+| off | 4 / test-a | none | 0x327d028c / 0x9f001fd4 |
+| atb | 4 / test-a | 0x1fffe to 0x1ffff | 0x327d0290 / 0x9f001ff0 |
+| all | 4 / test-a | 0 to 1 on all four | 0x327d0284 / 0x9f002044 |
+| all | 1 / test-b | 0xaaaa to 0xaaab on all four | 0x327d0284 / 0x9f002044 |
+
+The probe checked each read and write in order. DDR, 342 pin writes and
+frequency controls passed; PMIC acknowledged, no line-160 warnings. Next
+unsupported read: APCPU_DEBUG_PWR_LP_CTRL, not a complete boot.
+
+Rebuild using a fresh clusterlpc directory with aonfreq inputs and include
+tree. Replace aonfreq with clusterlpc in the copied recipe, stage the new
+sprd_glb.c and both scripts, and use the previous library environment. Run
+`python3 -B clusterlpc/check_aon_gates.py --aon-id on --pwr-prot on --aon-freq pair --cluster-lpc all --pin-trace`.
+QTests passed for off, atb and all, including LP_NUM extremes, independent
+readback, invalid accesses and reset. AP APB and I2C0 were tested separately
+in place of --pin-trace. Repeat the preceding guest command from clusterlpc
+with `--cluster-lpc all --lp-num 0`. For the one-CPU test-b use 21845;
+for the ATB-only control use `--cluster-lpc atb --lp-num 65535`.
+
+## APCPU_DEBUG_PWR_LP_CTRL | 2026-12-27
+
+Isolated Pi 4 TCG build `debuglpc/qemu-debuglpc` (11.1.4), SHA-256
+`b7ef41a22b05115167741f980f0463361d96ca2eae5604a2eede9f9155e829c2`.
+V3 reads AON +0x284 at 0x9f002044, ORs with 1 and writes at 0x9f002054.
+The SharkL5Pro header gives DEBUG_PWR, GIC_COL, GIC600_GIC and DDR_AB the
+same LP_EB bit 0 and LP_NUM bits 16:1. The independent controls at +0x284,
++0x288, +0x298 and +0x324 follow the four earlier cluster controls. They
+are off by default. Initial LP_NUM is a synthetic input. No electrical,
+clock, interrupt or debug interface behavior is inferred. AON VMState v6
+adds four words; migration has not been tested.
+
+| Mode | CPUs / ID | Observed DEBUG_PWR | Next fault FAR / ELR |
+|---|---|---|---|
+| off | 4 / test-a | rejected | 0x327d0284 / 0x9f002044 |
+| power | 4 / test-a | 0x1fffe to 0x1ffff | 0x327d0288 / 0x9f002060 |
+| group | 4 / test-a | 0 to 1 | 0x327d0300 / 0x9f0020b4 |
+| group | 1 / test-b | 0xaaaa to 0xaaab | 0x327d0300 / 0x9f0020b4 |
+
+All diskless probes verified ordered reads and writes, DDR, all 342 pin
+writes and the AON frequency sequence, with PMIC acknowledgement and no
+line-160 warnings. Next read: APCPU_TOP_MTX_M0_LPC_CTRL; boot incomplete.
+
+Use a fresh debuglpc directory with clusterlpc inputs and include tree,
+replace clusterlpc with debuglpc in the build recipe and stage the updated
+sprd_glb.c and both scripts. Build with the previous library environment.
+Repeat the preceding clusterlpc commands from debuglpc with --cluster-lpc all
+and add --debug-lpc off, power or group. Use --lp-num 65535 for power,
+0 for the first group trial and 21845 for the one-CPU test-b trial. QTest
+passed reset, bit boundaries, rejected aliases and reserved writes, bank
+isolation, pin checks and separate AP APB and I2C0 regressions.
+
+## APCPU_TOP_MTX_M0_LPC_CTRL | 2026-12-27
+
+Diskless Pi 4 TCG build `topmtx/qemu-topmtx` (QEMU 11.1.4), SHA-256
+`bcec5ac366c79ccd047bc0146497e59a176f9a8c2090e5e4c85e830c7f53bd56`.
+Unlike the earlier LPCs, AON +0x300 has nine enables (M0..M3, S0..S3,
+main) in bits 8:0 and a 16-bit LP_NUM in bits 24:9. V3 at 0x9f0020b4
+reads the word, ORs with 0x1ff and writes it at 0x9f0020c4. The model is
+opt-in and supports direct word accesses only. The initial LP_NUM is a
+synthetic input. No interconnect timing or power effects are modeled.
+VMState v7 adds the latch. Live migration has not been tested.
+
+| Mode | CPUs / ID | Observed read to write | First fault FAR / ELR |
+|---|---|---|---|
+| off | 4 / test-a | rejected | 0x327d0300 / 0x9f0020b4 |
+| on | 4 / test-a | 0x00000000 to 0x000001ff | 0x327d0388 / 0x9f0020d0 |
+| on | 1 / test-b | 0x00aaaa00 to 0x00aaabff | 0x327d0388 / 0x9f0020d0 |
+| on | 4 / test-a | 0x01fffe00 to 0x01ffffff | 0x327d0388 / 0x9f0020d0 |
+
+All four probes verified the DDR handoff, 342 pin writes, frequency and
+cluster control sequences with PMIC acknowledgement and no eFuse line-160
+warnings. Next unsupported read: AON_MTX_M0_LPC_CTRL, not a full boot.
+
+Use a fresh topmtx directory with the preceding debuglpc inputs, replace
+debuglpc with topmtx in the copied recipe, stage the updated sprd_glb.c and
+both scripts and build with the previous library environment. Repeat the
+preceding --debug-lpc group commands from topmtx with --top-mtx off or on.
+For enabled probes use --mtx-num 0, 21845 or 65535 as above. QTest checked
+all 25 defined bits, all seven reserved bits, resets, rejected aliases and
+isolation from the other LPC registers. Pin trace, AP APB and I2C0 regression
+runs passed separately.
+
+## AON_MTX_M0_LPC_CTRL and related ports | 2026-12-27
+
+Diskless Pi 4 TCG build `aonmtx/qemu-aonmtx` (QEMU 11.1.4), SHA-256
+`57015be4883033e58097721762854712345e2954e3ba748c7b2975c66fbabf4f`.
+V3 reads AON +0x388 at 0x9f0020d0 and writes back at 0x9f0020e0 after
+setting LP_EB (bit 0). The independent 16-bit LP_NUM field at bits 16:1
+is preserved. The same operation follows for M1..M6, MAIN and S0..S9.
+The 18 offsets span +0x384..+0x3c8, with MAIN first in address order but
+eighth in the guest sequence. The model implements direct word accesses
+only. The initial LP_NUM is synthetic. No bus timing or power changes are
+inferred. VMState v8 includes the latches; migration has not been tested.
+
+| Mode | CPUs / ID | M0 read to write | First rejected address / ELR |
+|---|---|---|---|
+| off | 4 / test-a | rejected | 0x327d0388 / 0x9f0020d0 |
+| m0 | 4 / test-a | 0x1fffe to 0x1ffff | 0x327d038c / 0x9f0020ec |
+| all | 4 / test-a | 0 to 1 | 0x327d00d0 / 0x9f00266c |
+| all | 1 / test-b | 0xaaaa to 0xaaab | 0x327d00d0 / 0x9f00266c |
+
+Both full-bank runs verified 18 ordered read/write pairs. All four runs
+verified the DDR handoff, 342 pin writes, frequency and previous LPC checks,
+with PMIC acknowledgement and no eFuse line-160 warnings. The next read
+is AUTO_GATE_CTRL0. No complete boot.
+
+Use a fresh aonmtx directory with topmtx inputs, replace topmtx with aonmtx
+in the copied recipe and stage the updated sprd_glb.c and both scripts.
+Build with the preceding library environment. Repeat the previous commands
+from aonmtx with --top-mtx on and add --aon-matrix off, m0 or all. Use
+--aon-num 65535 for m0, 0 for all on four CPUs, 21845 for all on one CPU.
+QTest covered each M0 bit, reserved writes, rejected aliases, independent
+port state, boundaries and reset. The isolation check now runs before
+system reset. Separate pin trace, AP APB and I2C0 regressions passed.

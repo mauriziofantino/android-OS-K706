@@ -18,7 +18,66 @@ parser.add_argument('--i2c0', action='store_true', help='I2C0 virtual-clock suit
 parser.add_argument('--tmr2', action='store_true', help='Use the R4P0 build; alone for timer QTest')
 parser.add_argument('--efuse', action='store_true',
                     help='Use SC2730 build; run alone for virtual-clock eFuse and timer tests')
+parser.add_argument('--aon-id', choices=['on', 'off'],
+                    help='Exercise read-only AON ID registers and disabled control')
+parser.add_argument('--pin-trace', action='store_true',
+                    help='Observe V3 pin writes only, no electrical behavior or readback')
+parser.add_argument('--pwr-prot', choices=['on', 'off'],
+                    help='Select SC2730 power write handshake build (off: storage control)')
+parser.add_argument('--aon-freq', choices=['off', 'ctrl', 'pair'],
+                    help='AON frequency control: disabled, control only or with LP selector')
+parser.add_argument('--master-busy', type=int, choices=range(64), default=0, metavar='0..63',
+                    help='Fixed six-bit MASTER_BUSY lab input, not a hardware observation')
+parser.add_argument('--cluster-lpc', choices=['off', 'atb', 'all'],
+                    help='Use cluster LPC build with no registers, ATB only or all four')
+parser.add_argument('--lp-num', type=int, default=0, metavar='0..65535',
+                    help='Synthetic 16-bit cluster LP_NUM reset field')
+parser.add_argument('--debug-lpc', choices=['off', 'power', 'group'],
+                    help='Disable, enable DEBUG_PWR alone or include the next three controls')
+parser.add_argument('--top-mtx', choices=['off', 'on'],
+                    help='APCPU TOP matrix register or disabled control')
+parser.add_argument('--mtx-num', type=int, default=0, metavar='0..65535',
+                    help='Independent synthetic reset value for matrix LP_NUM')
+parser.add_argument('--aon-matrix', choices=['off', 'm0', 'all'],
+                    help='AON matrix: disabled control, M0 alone or all 18 ports')
+parser.add_argument('--aon-num', type=int, default=0, metavar='0..65535',
+                    help='Independent synthetic AON matrix LP_NUM reset input')
 options = parser.parse_args()
+if options.aon_matrix and options.top_mtx != 'on':
+    parser.error('--aon-matrix requires --top-mtx on')
+if not 0 <= options.aon_num <= 65535:
+    parser.error('--aon-num must fit in 16 bits')
+if options.aon_num and options.aon_matrix not in ('m0', 'all'):
+    parser.error('--aon-num requires an enabled AON matrix')
+if options.top_mtx and options.debug_lpc != 'group':
+    parser.error('--top-mtx requires --debug-lpc group')
+if not 0 <= options.mtx_num <= 65535:
+    parser.error('--mtx-num must fit in 16 bits')
+if options.mtx_num and options.top_mtx != 'on':
+    parser.error('--mtx-num requires --top-mtx on')
+if options.debug_lpc and options.cluster_lpc != 'all':
+    parser.error('--debug-lpc requires --cluster-lpc all')
+lpc_targets = [0x28c, 0x290, 0x294, 0x320, 0x284, 0x288, 0x298, 0x324]
+lpc_count = {None: 0, 'off': 0, 'atb': 1, 'all': 4}[options.cluster_lpc]
+lpc_count += {None: 0, 'off': 0, 'power': 1, 'group': 4}[options.debug_lpc]
+if options.cluster_lpc and options.aon_freq != 'pair':
+    parser.error('--cluster-lpc requires --aon-freq pair')
+if not 0 <= options.lp_num <= 65535:
+    parser.error('--lp-num must be a 16-bit unsigned integer')
+if options.lp_num and options.cluster_lpc not in ('atb', 'all'):
+    parser.error('--lp-num requires active cluster LPC registers')
+if options.aon_freq and options.pwr_prot != 'on':
+    parser.error('--aon-freq requires --pwr-prot on')
+if options.master_busy and options.aon_freq not in ('ctrl', 'pair'):
+    parser.error('--master-busy requires an active frequency model')
+if options.pwr_prot and not options.aon_id:
+    parser.error('--pwr-prot requires --aon-id on or off')
+if options.pin_trace and options.aon_id != 'on':
+    parser.error('--pin-trace requires an enabled AON ID fixture')
+if options.pin_trace and (options.ts0 or options.ap_apb or options.i2c0):
+    parser.error('Run pin trace tests separately')
+if options.aon_id:
+    options.efuse = True
 if options.efuse:
     options.tmr2 = True
 if options.ap_apb:
@@ -59,6 +118,52 @@ if options.efuse:
     args[4] = 'efuse/qemu-efuse'
     args[args.index('-machine') + 1] += ',pmic-reset=on'
     args.extend(['-global', 'sprd-adi.efs-lab=on'])
+if options.aon_id:
+    args[4] = 'pinlab/qemu-pinlab'
+    id_values = {0xe0: 0x11223344, 0xe4: 0x55667788, 0xf8: 0xaabbccdd}
+    if options.aon_id == 'on':
+        args.extend(['-global', 'k706-aon-gates.id-lab=on'])
+    for field, number in zip(('low', 'high', 'version'), id_values.values()):
+        args.extend(['-global', f'k706-aon-gates.id-{field}={number:#x}'])
+if options.pin_trace:
+    args[args.index('-machine') + 1] += ',pin-trace=on'
+    args[args.index('guest_errors')] = 'guest_errors,unimp'
+if options.pwr_prot:
+    args[4] = 'wrprot/qemu-wrprot'
+    if options.pwr_prot == 'on':
+        args.extend(['-global', 'sprd-adi.pwr-prot-lab=on'])
+if options.aon_freq:
+    args[4] = 'aonfreq/qemu-aonfreq'
+if options.cluster_lpc:
+    args[4] = 'clusterlpc/qemu-clusterlpc'
+if options.debug_lpc:
+    args[4] = 'debuglpc/qemu-debuglpc'
+if options.top_mtx:
+    args[4] = 'topmtx/qemu-topmtx'
+if options.aon_matrix:
+    args[4] = 'aonmtx/qemu-aonmtx'
+if options.aon_matrix in ('m0', 'all'):
+    args.extend(['-global', 'k706-aon-gates.aon-m0-lab=on',
+                 '-global', f'k706-aon-gates.aon-matrix-num={options.aon_num}'])
+    if options.aon_matrix == 'all':
+        args.extend(['-global', 'k706-aon-gates.aon-matrix-lab=on'])
+if options.top_mtx == 'on':
+    args.extend(['-global', 'k706-aon-gates.top-mtx-lab=on',
+                 '-global', f'k706-aon-gates.top-mtx-num={options.mtx_num}'])
+if options.debug_lpc in ('power', 'group'):
+    args.extend(['-global', 'k706-aon-gates.debug-pwr-lab=on'])
+    if options.debug_lpc == 'group':
+        args.extend(['-global', 'k706-aon-gates.debug-group-lab=on'])
+if options.cluster_lpc in ('atb', 'all'):
+    args.extend(['-global', 'k706-aon-gates.atb-lab=on',
+                 '-global', f'k706-aon-gates.lpc-initial-num={options.lp_num}'])
+    if options.cluster_lpc == 'all':
+        args.extend(['-global', 'k706-aon-gates.cluster-lab=on'])
+if options.aon_freq in ('ctrl', 'pair'):
+    args.extend(['-global', 'k706-aon-gates.freq-lab=on',
+                 '-global', f'k706-aon-gates.master-busy-lab={options.master_busy}'])
+    if options.aon_freq == 'pair':
+        args.extend(['-global', 'k706-aon-gates.lp-sel-lab=on'])
 proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE)
 try:
@@ -90,6 +195,206 @@ def access(offset, value=None):
     assert reply and reply[0]==b'OK', (line, reply)
     if value is None:
         return int(reply[1], 0)
+
+
+def test_aon_matrix():
+    target = 0x388
+    initial = options.aon_num << 1
+    if options.aon_matrix == 'off':
+        access(target, 1)
+        assert access(target) == 0
+        return
+    offsets = list(range(0x384, 0x3cc, 4))
+    active = offsets if options.aon_matrix == 'all' else [target]
+    assert access(target) == initial
+    access(target, access(target) | 1)
+    assert access(target) == (initial | 1)
+    for bit in range(17):
+        access(target, 1 << bit)
+        assert access(target) == (1 << bit)
+    access(target, 0x1ffff)
+    for bit in range(17, 32):
+        access(target, (1 << bit) | 1)
+        assert access(target) == 0x1ffff
+    for alias in [0x1388, 0x2388]:
+        access(alias, 1)
+        assert access(alias) == 0
+    assert access(target) == 0x1ffff
+    for offset in offsets:
+        if offset not in active:
+            assert access(offset) == 0
+            continue
+        if offset != target:
+            assert access(offset) == initial
+        access(offset, (offset << 1) | 1)
+    for offset in active:
+        assert access(offset) == ((offset << 1) | 1)
+    assert access(0x300) == 0x1ffffff
+    assert access(0x380) == access(0x3cc) == 0
+
+
+def test_top_mtx():
+    reg = 0x300
+    initial = options.mtx_num << 9
+    assert access(reg) == initial
+    if options.top_mtx == 'off':
+        access(reg, 1)
+        assert access(reg) == 0
+        return
+    previous = [access(addr) for addr in lpc_targets]
+    access(reg, access(reg) | 0x1ff)
+    assert access(reg) == (initial | 0x1ff)
+    for bit in range(25):
+        access(reg, 1 << bit)
+        assert access(reg) == (1 << bit)
+    for value in [0, 0x1ff, 0x200, 0x1fffe00, 0x1ffffff]:
+        access(reg, value)
+        assert access(reg) == value
+    for bit in range(25, 32):
+        access(reg, (1 << bit) | 1)
+        assert access(reg) == 0x1ffffff
+    for alias in [0x1300, 0x2300]:
+        access(alias, 1)
+        assert access(alias) == 0
+    assert access(reg) == 0x1ffffff
+    if options.aon_matrix:
+        test_aon_matrix()
+    else:
+        assert access(0x388) == 0
+    assert previous == [access(addr) for addr in lpc_targets]
+    qmp('system_reset')
+    assert access(reg) == initial
+    if options.aon_matrix in ('m0', 'all'):
+        reset_ports = [0x388] if options.aon_matrix == 'm0' else range(0x384, 0x3cc, 4)
+        for offset in reset_ports:
+            assert access(offset) == options.aon_num << 1
+
+
+def test_cluster_lpc():
+    offsets = lpc_targets
+    count = lpc_count
+    active = offsets[:count]
+    initial = options.lp_num << 1
+    for target in offsets[count:]:
+        access(target, 1)
+        assert access(target) == 0
+    for target in active:
+        assert access(target) == initial
+        access(target, access(target) | 1)
+        assert access(target) == initial | 1
+        access(target, initial)
+        assert access(target) == initial
+        for value in [0, 1, 2, 0x10000, 0x1fffe, 0x1ffff]:
+            access(target, value)
+            assert access(target) == value
+        access(target, 0x20000)
+        access(target, 0x80000001)
+        access(target + 0x1000, 1)
+        access(target + 0x2000, 1)
+        assert access(target + 0x1000) == 0
+        assert access(target) == 0x1ffff
+        access(target, target << 1)
+    for target in active:
+        assert access(target) == target << 1
+    if options.top_mtx:
+        test_top_mtx()
+    else:
+        assert access(0x300) == 0
+    assert access(0x400) == options.master_busy << 2
+    qmp('system_reset')
+    for target in active:
+        assert access(target) == initial
+
+
+def test_aon_frequency():
+    ctrl, selector = 0x400, 0x080
+    busy = options.master_busy << 2
+    assert access(ctrl) == busy
+    assert access(selector) == 0
+    if options.aon_freq == 'off':
+        access(ctrl, 1)
+        access(selector, 7)
+        assert access(ctrl) == access(selector) == 0
+        return
+    access(ctrl, access(ctrl) | 1)
+    assert access(ctrl) == (busy | 1)
+    for state in [0, 1, 2, 3]:
+        access(ctrl, state | (busy ^ 0xfc))
+        assert access(ctrl) == (busy | state)
+    access(ctrl, 0x100)
+    access(ctrl, 0x80000000)
+    assert access(ctrl) == (busy | 3)
+    for offset in [ctrl, selector]:
+        access(0x1000 + offset, 7)
+        access(0x2000 + offset, 1)
+        assert access(0x1000 + offset) == 0
+    assert access(ctrl) == (busy | 3)
+    assert access(selector) == 0
+    for selection in range(8):
+        access(selector, selection)
+        expected = selection if options.aon_freq == 'pair' else 0
+        assert access(selector) == expected
+        assert access(ctrl) == (busy | 3)
+    if options.aon_freq == 'pair':
+        access(selector, 8)
+        assert access(selector) == 7
+    assert access(0x404) == 0
+    qmp('system_reset')
+    assert access(ctrl) == busy and access(selector) == 0
+
+
+def test_power_protection():
+    def write(offset, value):
+        access(0x32120000 - BASE + offset, value)
+
+    def read(offset):
+        access(0x32100028 - BASE, 0x32120000 + offset)
+        reply = access(0x3210002c - BASE)
+        assert reply >> 16 == offset >> 2, (offset, reply)
+        return reply & 0xffff
+
+    control, power = 0x1bd0, 0x181c
+    assert read(control) == read(power) == 0
+    write(power, 1)
+    if options.pwr_prot == 'off':
+        assert read(power) == 1
+        write(control, 0x6e7f)
+        assert read(control) == 0x6e7f
+        qmp('system_reset')
+        return
+    assert read(power) == 0
+    write(control, 0x8000)
+    assert read(control) == 0
+    write(control, 0x6e7e)
+    assert read(control) == 0x6e7e
+    write(power, 2)
+    assert read(power) == 0
+    write(0x1bcc, 0x6e7f)
+    write(0x1bd4, 0x6e7f)
+    assert read(control) == 0x6e7e
+    write(control, 0x6e7f)
+    assert read(control) == 0xee7f
+    assert access(0x32121bd0 - BASE) == 0xee7f
+    assert read(0x1bcc) == read(0x1bd4) == 0x6e7f
+    write(power, 0x24)
+    assert read(power) == 0x24
+    write(control, 0)
+    write(power, 0x10)
+    assert read(control) == 0 and read(power) == 0x24
+    write(control, 0x6e7f)
+    write(power, 0)
+    assert read(power) == 0
+    write(control, 0xffff)
+    assert read(control) == 0x7fff
+    write(power, 0x12)
+    assert read(power) == 0
+    write(control, 0x6e7f)
+    write(power, 0x14)
+    assert read(power) == 0x14
+    qmp('system_reset')
+    assert read(control) == read(power) == 0
+    write(power, 0x18)
+    assert read(power) == 0
 
 
 def test_efuse():
@@ -420,11 +725,34 @@ def test_ts0():
 try:
     qmp('qmp_capabilities')
     assert not qmp('query-block')
+    if options.aon_id and timer_clock:
+        if options.pin_trace:
+            pins = 0x32450000 - BASE
+            for register in [4, 0x2c4, 0x434, 0x6c4, 0, 0x2c8, 0x430, 0x6c8]:
+                access(pins + register, 0x1234)
+            access(pins + 4)
+        for offset, number in id_values.items():
+            expected = number if options.aon_id == 'on' else 0
+            assert access(offset) == expected
+            for alias in [0, 0x1000, 0x2000]:
+                access(offset + alias, 0xffffffff)
+                assert access(offset) == expected
+            assert access(offset + 0x1000) == 0
+        assert access(0xfc) == 0
+        qmp('system_reset')
+        for offset, number in id_values.items():
+            assert access(offset) == (number if options.aon_id == 'on' else 0)
     if timer_clock:
         qmp('cont')
         test_tmr2()
         if options.efuse:
             test_efuse()
+        if options.pwr_prot:
+            test_power_protection()
+        if options.aon_freq:
+            test_aon_frequency()
+        if options.cluster_lpc:
+            test_cluster_lpc()
     if options.i2c0:
         qmp('cont')  # qtest accelerator: virtual clock only, no guest CPU
         test_i2c0()
@@ -499,3 +827,80 @@ if options.efuse and timer_clock:
     assert errors.count('SC2730 eFuse: disabled') == 2
     assert errors.count('SC2730 eFuse: rejected write') == 7
     print('PASS: SC2730 32 blocks, ADI echo, deadlines, rejected writes, abort and reset')
+
+if options.aon_id and timer_clock:
+    for offset in id_values:
+        for alias in [0, 0x1000, 0x2000]:
+            assert f'unsupported write +0x{offset + alias:04x}' in errors
+        assert f'unsupported read +0x{offset + 0x1000:04x}' in errors
+        assert (f'unsupported read +0x{offset:04x}' in errors) == (options.aon_id == 'off')
+    assert 'unsupported read +0x00fc' in errors
+    print('PASS: AON ID addressing, aliases, read-only, reset, opt-in:', options.aon_id)
+
+if options.pin_trace:
+    for register in [4, 0x2c4, 0x434, 0x6c4]:
+        assert f'PIN trace +0x{register:04x} 00001234' in errors
+    for register in [0, 0x2c8, 0x430, 0x6c8]:
+        assert f'PIN trace: rejected write +0x{register:04x}' in errors
+    assert 'PIN trace: rejected read +0x0004' in errors
+    print('PASS: pin trace write windows, gap, limits and rejected read')
+
+if options.pwr_prot and timer_clock:
+    expected_locked = 5 if options.pwr_prot == 'on' else 0
+    assert errors.count('SC2730: POWER_PD_SW locked') == expected_locked
+    print('PASS: SC2730 power write handshake, mode:', options.pwr_prot)
+
+if options.aon_freq and timer_clock:
+    if options.aon_freq == 'off':
+        assert 'unsupported read +0x0400' in errors
+        assert 'unsupported write +0x0400' in errors
+    else:
+        assert errors.count('AON freq: reserved bits +0x0400') == 2
+        assert 'unsupported read +0x0404' in errors
+        for offset in [0x1400, 0x2400, 0x1080, 0x2080]:
+            assert f'unsupported write +0x{offset:04x}' in errors
+    if options.aon_freq == 'pair':
+        assert 'AON freq: reserved bits +0x0080' in errors
+    else:
+        assert 'unsupported write +0x0080' in errors
+    print('PASS: AON frequency mode, busy:', options.aon_freq, options.master_busy)
+
+if options.cluster_lpc and timer_clock:
+    registers = lpc_targets
+    count = lpc_count
+    for target in registers[:count]:
+        assert errors.count(f'Cluster LPC: reserved bits +0x{target:04x}') == 2
+        for alias in [0x1000, 0x2000]:
+            assert f'unsupported write +0x{target + alias:04x}' in errors
+    for target in registers[count:]:
+        assert f'unsupported read +0x{target:04x}' in errors
+        assert f'unsupported write +0x{target:04x}' in errors
+    if options.top_mtx == 'on':
+        assert errors.count('Top MTX: reserved bits') == 7
+        if options.aon_matrix in ('m0', 'all'):
+            assert errors.count('AON MTX: reserved bits +0x0388') == 15
+            for alias in [0x1388, 0x2388]:
+                assert f'unsupported write +0x{alias:04x}' in errors
+                assert f'unsupported read +0x{alias:04x}' in errors
+            for adjacent in [0x380, 0x3cc]:
+                assert f'unsupported read +0x{adjacent:04x}' in errors
+            if options.aon_matrix == 'm0':
+                assert 'unsupported read +0x038c' in errors
+        else:
+            assert 'unsupported read +0x0388' in errors
+            if options.aon_matrix == 'off':
+                assert 'unsupported write +0x0388' in errors
+        if options.aon_matrix:
+            print('PASS: AON matrix', options.aon_matrix, options.aon_num)
+        for alias in [0x1300, 0x2300]:
+            assert f'unsupported write +0x{alias:04x}' in errors
+            assert f'unsupported read +0x{alias:04x}' in errors
+        print('PASS: TOP MTX fields, masks, isolation, reset:', options.mtx_num)
+    else:
+        assert 'unsupported read +0x0300' in errors
+        if options.top_mtx == 'off':
+            assert 'unsupported write +0x0300' in errors
+            print('PASS: TOP MTX disabled')
+    if options.debug_lpc:
+        print('PASS: debug low-power controls:', options.debug_lpc)
+    print('PASS: cluster LPC mode, LP_NUM:', options.cluster_lpc, options.lp_num)

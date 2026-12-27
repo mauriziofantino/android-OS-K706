@@ -238,7 +238,30 @@ struct K706AonGates {
     uint32_t ts0_output_hz;
     uint32_t rst1;
     MemoryRegion tmr2_regs;
+    MemoryRegion pin_trace;
     bool tmr2_present;
+    bool atb_lab;
+    bool cluster_lab;
+    uint16_t lpc_initial_num;
+    bool aon_m0_lab;
+    bool aon_matrix_lab;
+    uint16_t aon_matrix_initial_num;
+    uint32_t aon_matrix[18];
+    bool top_mtx_lab;
+    uint16_t top_mtx_initial_num;
+    uint32_t top_mtx_ctrl;
+    bool debug_pwr_lab;
+    bool debug_group_lab;
+    uint32_t cluster_lpc[8];
+    bool freq_lab;
+    bool lp_sel_lab;
+    uint32_t freq_ctrl;
+    uint32_t lp_sel;
+    uint32_t master_busy;
+    bool id_lab;
+    uint32_t id_low;
+    uint32_t id_high;
+    uint32_t id_version;
     bool tmr2_run;
     uint32_t tmr2_load;
     int64_t tmr2_stamp;
@@ -424,6 +447,135 @@ static const MemoryRegionOps ts0_ops = {
     .impl = { .min_access_size = 4, .max_access_size = 4 },
 };
 
+/* Explicit lab inputs, not a claim about physical silicon. Only the three
+ * read-only offsets used at V3 0x9f0027c8 are exposed, never SET/CLR.
+ */
+static bool aon_id_offset(hwaddr addr)
+{
+    return addr == 0xe0 || addr == 0xe4 || addr == 0xf8;
+}
+
+/* V3 0x9f001fa0: direct word accesses only. Keep these outside the
+ * gate arrays: neither SET/CLR aliases nor clock rates are established.
+ * MASTER_BUSY is a fixed lab input; never derive it from host load.
+ */
+#define AON_FREQ_CTRL       0x400
+#define AON_LP_CLK_SEL      0x080
+#define AON_FREQ_ENABLES    0x03u
+#define AON_BUSY_BITS       0xfcu
+#define AON_LP_MASK         0x07u
+
+static bool aon_freq_reg(K706AonGates *s, hwaddr addr)
+{
+    return (addr == AON_FREQ_CTRL && s->freq_lab) ||
+           (addr == AON_LP_CLK_SEL && s->lp_sel_lab);
+}
+
+static uint32_t aon_freq_value(K706AonGates *s, hwaddr addr)
+{
+    return addr == AON_FREQ_CTRL ?
+        s->freq_ctrl | ((s->master_busy << 2) & AON_BUSY_BITS) : s->lp_sel;
+}
+
+static MemTxResult aon_freq_write(K706AonGates *s, hwaddr addr, uint32_t bits)
+{
+    bool ctrl = addr == AON_FREQ_CTRL;
+    uint32_t mask = ctrl ? (AON_FREQ_ENABLES | AON_BUSY_BITS) : AON_LP_MASK;
+
+    if (bits & ~mask) {
+        qemu_log_mask(LOG_GUEST_ERROR, "AON freq: reserved bits +0x%04x\n",
+                      (unsigned)addr);
+        return MEMTX_ERROR;
+    }
+    if (ctrl) {
+        s->freq_ctrl = bits & AON_FREQ_ENABLES;
+    } else {
+        s->lp_sel = bits;
+    }
+    qemu_log_mask(LOG_UNIMP, "AON freq write +0x%04x %08x now %08x\n",
+                  (unsigned)addr, bits, aon_freq_value(s, addr));
+    return MEMTX_OK;
+}
+
+/* V3 0x9f001fcc: cluster ATB, APB, GIC and SCU. Configuration only;
+ * no physical clock transitions, counter timing or interrupt side effects.
+ */
+#define LPC_ENABLE  1u
+#define LPC_NUM     (0xffffu << 1)
+/* Preserve the first four v5 slots. V3 then sets LP_EB on DEBUG_PWR,
+ * GIC_COL, GIC600_GIC and DDR_AB, with the same LP_NUM field. */
+static const uint16_t cluster_offsets[] = {
+    0x28c, 0x290, 0x294, 0x320, 0x284, 0x288, 0x298, 0x324,
+};
+
+static bool cluster_present(const K706AonGates *s, unsigned index)
+{
+    if (index >= 4) {
+        return s->debug_pwr_lab && (index == 4 || s->debug_group_lab);
+    }
+    return s->atb_lab && (index == 0 || s->cluster_lab);
+}
+
+static int cluster_index(const K706AonGates *s, hwaddr addr)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(cluster_offsets); i++) {
+        if (addr == cluster_offsets[i] && cluster_present(s, i)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void cluster_reset(K706AonGates *s)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(cluster_offsets); i++) {
+        s->cluster_lpc[i] = cluster_present(s, i) ? s->lpc_initial_num << 1 : 0;
+    }
+}
+
+/* APCPU_TOP_MTX_M0_LPC_CTRL: V3 sets nine enables in one RMW.
+ * Unlike the single-port LPCs, LP_NUM occupies [24:9]. Configuration
+ * readback only; no interconnect throttling or low-power timing. */
+#define TOP_MTX_CTRL     0x300
+#define TOP_MTX_ENABLES  0x1ffu  /* M0..3, S0..3 and main */
+#define TOP_MTX_NUM      (0xffffu << 9)
+#define TOP_MTX_VALID    (TOP_MTX_NUM | TOP_MTX_ENABLES)
+
+static void top_mtx_reset(K706AonGates *s)
+{
+    s->top_mtx_ctrl = s->top_mtx_lab ? (uint32_t)s->top_mtx_initial_num << 9 : 0;
+}
+
+/* SHARKL5PRO AON matrix: MAIN, M0..M6, S0..S9 in address order.
+ * Direct word accesses only. V3 sets LP_EB, preserving LP_NUM[16:1].
+ * These are independent configuration latches, not timed power states.
+ */
+#define AON_MATRIX_BASE 0x384
+#define AON_MATRIX_M0   1
+
+static bool aon_matrix_present(const K706AonGates *s, unsigned i)
+{
+    return s->aon_m0_lab && (i == AON_MATRIX_M0 || s->aon_matrix_lab);
+}
+
+static int aon_matrix_index(const K706AonGates *s, hwaddr addr)
+{
+    if (addr < AON_MATRIX_BASE || (addr & 3) ||
+        addr >= AON_MATRIX_BASE + sizeof(s->aon_matrix)) {
+        return -1;
+    }
+    int i = (addr - AON_MATRIX_BASE) / 4;
+    return aon_matrix_present(s, i) ? i : -1;
+}
+
+static void aon_matrix_reset(K706AonGates *s)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(s->aon_matrix); i++) {
+        s->aon_matrix[i] = aon_matrix_present(s, i) ?
+                           (uint32_t)s->aon_matrix_initial_num << 1 : 0;
+    }
+}
+
 static bool aon_gate_accepts(void *opaque, hwaddr addr, unsigned size,
                              bool write, MemTxAttrs attrs)
 {
@@ -432,7 +584,11 @@ static bool aon_gate_accepts(void *opaque, hwaddr addr, unsigned size,
 
     /* Do not invent readback semantics for write aliases. */
     bool valid = size == 4 && addr < (write ? 0x3000 : 0x1000) &&
-                 (rst1 || aon_gate_index(addr) >= 0);
+                 (rst1 || aon_gate_index(addr) >= 0 || aon_freq_reg(s, addr) ||
+                  cluster_index(s, addr) >= 0 ||
+                  aon_matrix_index(s, addr) >= 0 ||
+                  (s->top_mtx_lab && addr == TOP_MTX_CTRL) ||
+                  (s->id_lab && !write && aon_id_offset(addr)));
     if (!valid) {
         qemu_log_mask(LOG_GUEST_ERROR, "AON APB: unsupported %s +0x%04x/%u\n",
                       write ? "write" : "read", (unsigned)addr, size);
@@ -443,6 +599,36 @@ static bool aon_gate_accepts(void *opaque, hwaddr addr, unsigned size,
 static uint64_t aon_gate_read(void *opaque, hwaddr addr, unsigned size)
 {
     K706AonGates *s = opaque;
+    int index = cluster_index(s, addr);
+    int port = aon_matrix_index(s, addr);
+
+    if (port >= 0) {
+        qemu_log_mask(LOG_UNIMP, "AON MTX read +0x%04x %08x\n",
+                      (unsigned)addr, s->aon_matrix[port]);
+        return s->aon_matrix[port];
+    }
+    if (s->top_mtx_lab && addr == TOP_MTX_CTRL) {
+        qemu_log_mask(LOG_UNIMP, "Top MTX read %08x\n", s->top_mtx_ctrl);
+        return s->top_mtx_ctrl;
+    }
+    if (index >= 0) {
+        qemu_log_mask(LOG_UNIMP, "Cluster LPC read +0x%04x %08x\n",
+                      (unsigned)addr, s->cluster_lpc[index]);
+        return s->cluster_lpc[index];
+    }
+    if (aon_freq_reg(s, addr)) {
+        uint32_t value = aon_freq_value(s, addr);
+        qemu_log_mask(LOG_UNIMP, "AON freq read +0x%04x %08x\n",
+                      (unsigned)addr, value);
+        return value;
+    }
+    if (s->id_lab && aon_id_offset(addr)) {
+        uint32_t value = addr == 0xe0 ? s->id_low :
+                         addr == 0xe4 ? s->id_high : s->id_version;
+        qemu_log_mask(LOG_UNIMP, "AON ID lab +0x%04x = %08x\n",
+                      (unsigned)addr, value);
+        return value;
+    }
     if (addr == TS0_RST1) {
         return s->rst1;
     }
@@ -453,6 +639,43 @@ static MemTxResult aon_gate_write(void *opaque, hwaddr addr, uint64_t data,
                                   unsigned size, MemTxAttrs attrs)
 {
     K706AonGates *s = opaque;
+    int index = cluster_index(s, addr);
+    int port = aon_matrix_index(s, addr);
+
+    if (port >= 0) {
+        if (data & ~(uint64_t)(LPC_ENABLE | LPC_NUM)) {
+            qemu_log_mask(LOG_GUEST_ERROR, "AON MTX: reserved bits +0x%04x\n",
+                          (unsigned)addr);
+            return MEMTX_ERROR;
+        }
+        s->aon_matrix[port] = data;
+        qemu_log_mask(LOG_UNIMP, "AON MTX write +0x%04x %08x\n",
+                      (unsigned)addr, s->aon_matrix[port]);
+        return MEMTX_OK;
+    }
+    if (s->top_mtx_lab && addr == TOP_MTX_CTRL) {
+        if (data & ~(uint64_t)TOP_MTX_VALID) {
+            qemu_log_mask(LOG_GUEST_ERROR, "Top MTX: reserved bits\n");
+            return MEMTX_ERROR;
+        }
+        s->top_mtx_ctrl = data;
+        qemu_log_mask(LOG_UNIMP, "Top MTX write %08x\n", s->top_mtx_ctrl);
+        return MEMTX_OK;
+    }
+    if (index >= 0) {
+        if (data & ~(uint64_t)(LPC_ENABLE | LPC_NUM)) {
+            qemu_log_mask(LOG_GUEST_ERROR, "Cluster LPC: reserved bits +0x%04x\n",
+                          (unsigned)addr);
+            return MEMTX_ERROR;
+        }
+        s->cluster_lpc[index] = data;
+        qemu_log_mask(LOG_UNIMP, "Cluster LPC write +0x%04x %08x\n",
+                      (unsigned)addr, s->cluster_lpc[index]);
+        return MEMTX_OK;
+    }
+    if (aon_freq_reg(s, addr)) {
+        return aon_freq_write(s, addr, data);
+    }
     int i = aon_gate_index(addr);
     bool rst1 = (addr & 0xfff) == TS0_RST1;
     uint32_t *reg = rst1 ? &s->rst1 : &s->latch[i];
@@ -500,6 +723,35 @@ static const MemoryRegionOps aon_gate_ops = {
     .impl = { .min_access_size = 4, .max_access_size = 4 },
 };
 
+/* V3 table observation only: do not synthesize latch or electrical state. */
+static bool pin_trace_accepts(void *opaque, hwaddr addr, unsigned size,
+                              bool write, MemTxAttrs attrs)
+{
+    bool ok = write && size == 4 && !(addr & 3) &&
+              ((addr >= 4 && addr <= 0x2c4) ||
+               (addr >= 0x434 && addr <= 0x6c4));
+    if (!ok) {
+        qemu_log_mask(LOG_GUEST_ERROR, "PIN trace: rejected %s +0x%04x\n",
+                      write ? "write" : "read", (unsigned)addr);
+    }
+    return ok;
+}
+
+static void pin_trace_write(void *opaque, hwaddr addr, uint64_t data,
+                            unsigned size)
+{
+    qemu_log_mask(LOG_UNIMP, "PIN trace +0x%04x %08x\n",
+                  (unsigned)addr, (uint32_t)data);
+}
+
+static const MemoryRegionOps pin_trace_ops = {
+    .write = pin_trace_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4,
+               .accepts = pin_trace_accepts },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
 static void aon_gate_init(Object *obj)
 {
     K706AonGates *s = K706_AON_GATES(obj);
@@ -510,6 +762,9 @@ static void aon_gate_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->ts0_regs);
     memory_region_init_io(&s->tmr2_regs, obj, &tmr2_ops, s, "aon-tmr2", 0x20);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->tmr2_regs);
+    memory_region_init_io(&s->pin_trace, obj, &pin_trace_ops, s,
+                          "k706-pin-trace", 0x10000);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->pin_trace);
     s->ts0_out = qdev_init_clock_out(DEVICE(obj), "ts0-out");
     object_property_add_uint32_ptr(obj, "ts0-output-hz", &s->ts0_output_hz,
                                    OBJ_PROP_FLAG_READ);
@@ -520,6 +775,11 @@ static void aon_gate_reset(DeviceState *dev)
     K706AonGates *s = K706_AON_GATES(dev);
     /* Explicit lab baseline. The SPL handoff values are not captured. */
     memset(s->latch, 0, sizeof(s->latch));
+    aon_matrix_reset(s);
+    top_mtx_reset(s);
+    cluster_reset(s);
+    s->freq_ctrl = 0;
+    s->lp_sel = 0;
     tmr2_reset(s);
     s->ts0_request = false;
     s->rst1 = 0;
@@ -542,6 +802,43 @@ static int ts0_post_load(void *opaque, int version)
     if (version < 3) {
         tmr2_reset(s);
     }
+    if (version < 8) {
+        aon_matrix_reset(s);
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(s->aon_matrix); i++) {
+        if ((s->aon_matrix[i] & ~(LPC_ENABLE | LPC_NUM)) ||
+            (!aon_matrix_present(s, i) && s->aon_matrix[i])) {
+            return -EINVAL;
+        }
+    }
+    if (version < 7) {
+        top_mtx_reset(s);
+    }
+    if ((s->top_mtx_ctrl & ~TOP_MTX_VALID) ||
+        (!s->top_mtx_lab && s->top_mtx_ctrl)) {
+        return -EINVAL;
+    }
+    if (version < 5) {
+        cluster_reset(s);
+    } else if (version < 6) {
+        for (unsigned i = 4; i < ARRAY_SIZE(cluster_offsets); i++) {
+            s->cluster_lpc[i] = cluster_present(s, i) ? s->lpc_initial_num << 1 : 0;
+        }
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(cluster_offsets); i++) {
+        if ((s->cluster_lpc[i] & ~(LPC_ENABLE | LPC_NUM)) ||
+            (!cluster_present(s, i) && s->cluster_lpc[i])) {
+            return -EINVAL;
+        }
+    }
+    if (version < 4) {
+        s->freq_ctrl = 0;
+        s->lp_sel = 0;
+    }
+    if ((s->freq_ctrl & ~AON_FREQ_ENABLES) || (s->lp_sel & ~AON_LP_MASK) ||
+        (!s->freq_lab && s->freq_ctrl) || (!s->lp_sel_lab && s->lp_sel)) {
+        return -EINVAL;
+    }
     if ((s->rst1 & ~(TS0_BIT | TMR2_RST)) ||
         (s->ts0_request && (s->rst1 & TS0_BIT)) ||
         (!s->ts0_present && ((s->rst1 & TS0_BIT) || s->ts0_request)) ||
@@ -559,7 +856,7 @@ static int ts0_post_load(void *opaque, int version)
 static const VMStateDescription vmstate_aon_gates = {
     .name = TYPE_K706_AON_GATES,
     .post_load = ts0_post_load,
-    .version_id = 3,
+    .version_id = 8,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(latch, K706AonGates, ARRAY_SIZE(aon_gates)),
@@ -569,11 +866,40 @@ static const VMStateDescription vmstate_aon_gates = {
         VMSTATE_UINT32_V(tmr2_load, K706AonGates, 3),
         VMSTATE_INT64_V(tmr2_stamp, K706AonGates, 3),
         VMSTATE_INT64_V(tmr2_units, K706AonGates, 3),
+        VMSTATE_UINT32_V(freq_ctrl, K706AonGates, 4),
+        VMSTATE_UINT32_V(lp_sel, K706AonGates, 4),
+        VMSTATE_UINT32_V(cluster_lpc[0], K706AonGates, 5),
+        VMSTATE_UINT32_V(cluster_lpc[1], K706AonGates, 5),
+        VMSTATE_UINT32_V(cluster_lpc[2], K706AonGates, 5),
+        VMSTATE_UINT32_V(cluster_lpc[3], K706AonGates, 5),
+        VMSTATE_UINT32_V(cluster_lpc[4], K706AonGates, 6),
+        VMSTATE_UINT32_V(cluster_lpc[5], K706AonGates, 6),
+        VMSTATE_UINT32_V(cluster_lpc[6], K706AonGates, 6),
+        VMSTATE_UINT32_V(cluster_lpc[7], K706AonGates, 6),
+        VMSTATE_UINT32_V(top_mtx_ctrl, K706AonGates, 7),
+        VMSTATE_UINT32_ARRAY_V(aon_matrix, K706AonGates, 18, 8),
         VMSTATE_END_OF_LIST()
     },
 };
 
 static const Property ts0_properties[] = {
+    DEFINE_PROP_BOOL("aon-m0-lab", K706AonGates, aon_m0_lab, false),
+    DEFINE_PROP_BOOL("aon-matrix-lab", K706AonGates, aon_matrix_lab, false),
+    DEFINE_PROP_UINT16("aon-matrix-num", K706AonGates, aon_matrix_initial_num, 0),
+    DEFINE_PROP_BOOL("top-mtx-lab", K706AonGates, top_mtx_lab, false),
+    DEFINE_PROP_UINT16("top-mtx-num", K706AonGates, top_mtx_initial_num, 0),
+    DEFINE_PROP_BOOL("atb-lab", K706AonGates, atb_lab, false),
+    DEFINE_PROP_BOOL("cluster-lab", K706AonGates, cluster_lab, false),
+    DEFINE_PROP_BOOL("debug-pwr-lab", K706AonGates, debug_pwr_lab, false),
+    DEFINE_PROP_BOOL("debug-group-lab", K706AonGates, debug_group_lab, false),
+    DEFINE_PROP_UINT16("lpc-initial-num", K706AonGates, lpc_initial_num, 0),
+    DEFINE_PROP_BOOL("freq-lab", K706AonGates, freq_lab, false),
+    DEFINE_PROP_BOOL("lp-sel-lab", K706AonGates, lp_sel_lab, false),
+    DEFINE_PROP_UINT32("master-busy-lab", K706AonGates, master_busy, 0),
+    DEFINE_PROP_BOOL("id-lab", K706AonGates, id_lab, false),
+    DEFINE_PROP_UINT32("id-low", K706AonGates, id_low, 0),
+    DEFINE_PROP_UINT32("id-high", K706AonGates, id_high, 0),
+    DEFINE_PROP_UINT32("id-version", K706AonGates, id_version, 0),
     DEFINE_PROP_BOOL("tmr2-present", K706AonGates, tmr2_present, false),
     DEFINE_PROP_BOOL("ts0-present", K706AonGates, ts0_present, false),
     DEFINE_PROP_BOOL("ts0-handoff", K706AonGates, ts0_handoff, false),

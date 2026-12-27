@@ -1,0 +1,120 @@
+--- a/include/hw/misc/sprd_adi.h
++++ b/include/hw/misc/sprd_adi.h
+@@ -31,6 +31,7 @@
+     uint32_t rd_data;                       /* REG_ADI_RD_DATA after the last RD_CMD */
+     /* Optional SC2730 read-only fixture. No physical OTP backing. */
+     bool efs_present;
++    bool pwr_prot_lab; /* Optional SC2730 digital handshake only. */
+     bool efs_no_standby;
+     bool efs_no_data;
+     int64_t efs_deadline;
+--- a/sprd_adi.c
++++ b/sprd_adi.c
+@@ -131,8 +131,28 @@
+     qemu_log_mask(LOG_GUEST_ERROR, "SC2730 eFuse: rejected write at 0x%x\n", reg);
+ }
+
++/* SC2730 ANA_GLB. Only POWER_PD_SW is gated in this experiment.
++ * Store the 15-bit field in the existing migrated/reset PMIC array.
++ * Bit 15 is a derived acknowledgement, not a writable latch. No rails,
++ * analogue delays or side effects on physical hardware are represented.
++ */
++#define PMIC_POWER_PD_SW   0x181c
++#define PMIC_PWR_WR_PROT   0x1bd0
++#define PWR_VALUE_MASK     0x7fffu
++#define PWR_ACK            0x8000u
++#define PWR_REQUEST        0x6e7fu
++
++static bool pwr_write_enabled(const SPRDADIState *s)
++{
++    return (s->pmic[PMIC_PWR_WR_PROT / 4] & PWR_VALUE_MASK) == PWR_REQUEST;
++}
++
+ static uint16_t sprd_adi_pmic(SPRDADIState *s, uint32_t reg)
+ {
++    if (s->pwr_prot_lab && reg == PMIC_PWR_WR_PROT) {
++        uint16_t field = s->pmic[reg / 4] & PWR_VALUE_MASK;
++        return field | (pwr_write_enabled(s) ? PWR_ACK : 0);
++    }
+     if (s->efs_present && reg >= EFS_BASE && reg < EFS_BASE + 0x40) {
+         efs_sync(s);
+     }
+@@ -171,6 +191,16 @@
+
+ static void sprd_adi_pmic_write(SPRDADIState *s, uint32_t reg, uint16_t value)
+ {
++    if (s->pwr_prot_lab) {
++        if (reg == PMIC_PWR_WR_PROT) {
++            s->pmic[reg / 4] = value & PWR_VALUE_MASK;
++            return;
++        }
++        if (reg == PMIC_POWER_PD_SW && !pwr_write_enabled(s)) {
++            qemu_log_mask(LOG_GUEST_ERROR, "SC2730: POWER_PD_SW locked\n");
++            return;
++        }
++    }
+     if (s->efs_present) {
+         if (reg >= EFS_BASE && reg < EFS_BASE + 0x40) {
+             efs_write(s, reg, value);
+@@ -301,6 +331,7 @@
+ };
+
+ static const Property adi_properties[] = {
++    DEFINE_PROP_BOOL("pwr-prot-lab", SPRDADIState, pwr_prot_lab, false),
+     DEFINE_PROP_BOOL("efs-lab", SPRDADIState, efs_present, false),
+     DEFINE_PROP_BOOL("efs-no-standby", SPRDADIState, efs_no_standby, false),
+     DEFINE_PROP_BOOL("efs-no-data", SPRDADIState, efs_no_data, false),
+--- a/build.py
++++ b/build.py
+@@ -48,18 +48,18 @@
+ extra = []
+ def build_one(row, source):
+     cmd = shlex.split(row['command'])
+-    if source.parent == home/'pinlab':
++    if source.parent == home/'wrprot':
+         obj = source.with_suffix('.o')
+     else:
+         obj = work / (source.name+'.o')
+-    if source.parent != home/'pinlab' and obj.exists() and obj.stat().st_mtime > max(source.stat().st_mtime,(work/'config-host.h').stat().st_mtime):
++    if source.parent != home/'wrprot' and obj.exists() and obj.stat().st_mtime > max(source.stat().st_mtime,(work/'config-host.h').stat().st_mtime):
+         return str(obj)
+-    if obj.parent != home/'pinlab':
++    if obj.parent != home/'wrprot':
+         raise RuntimeError(f'Unexpected stale object: {obj}')
+     for flag in ['-o','-MQ','-MF']:
+         cmd[cmd.index(flag)+1] = str(obj) + ('.d' if flag=='-MF' else '')
+     cmd[cmd.index('-c')+1] = str(source)
+-    cmd[1:1] = ['-iquote',str(home/'pinlab/include'),'-iquote',str(work),'-iquote',str(objects/'include'),'-I'+str(objects/'include'),'-I'+str(headers),'-I'+str(headers/'virgl'),'-I'+str(headers/'libdrm'),'-I'+str(build/'ui')]
++    cmd[1:1] = ['-iquote',str(home/'wrprot/include'),'-iquote',str(work),'-iquote',str(objects/'include'),'-I'+str(objects/'include'),'-I'+str(headers),'-I'+str(headers/'virgl'),'-I'+str(headers/'libdrm'),'-I'+str(build/'ui')]
+     cmd.extend(['-iquote',str((build/row['file']).resolve().parent),'-g0','-O1'])
+     print(source.name,flush=True)
+     subprocess.run(cmd,cwd=build,check=True)
+@@ -83,14 +83,14 @@
+ for name in ['qapi-types-ui.c','qapi-visit-ui.c','qapi-introspect.c']:
+     row, = [r for r in rows if r['file'].endswith('qapi/'+name) and r['output'].startswith('libqemuutil')]
+     extra.append(build_one(row,build/'qapi'/name))
+-extra.append(build_one(lookup('sprd_glb.c'), home/'pinlab/sprd_i2c.c'))
++extra.append(build_one(lookup('sprd_glb.c'), home/'wrprot/sprd_i2c.c'))
+ for obj in objects.glob('*.o'):
+     if obj.stem=='sprd_adi':
+-        extra.append(build_one(lookup('sprd_glb.c'), home/'pinlab/sprd_adi.c'))
++        extra.append(build_one(lookup('sprd_glb.c'), home/'wrprot/sprd_adi.c'))
+         continue
+     row = lookup(obj.stem+'.c')
+     if obj.stem in ('k706', 'sprd_glb', 'sprd_uart'):
+-        obj = build_one(row,home/'pinlab'/(obj.stem+'.c'))
++        obj = build_one(row,home/'wrprot'/(obj.stem+'.c'))
+     if row['file'].endswith('/sprd_dpu.c'):
+         obj = build_one(row,home/'v3d140/dpu.c')
+     argv[argv.index(row['output'])] = str(obj)
+@@ -100,8 +100,8 @@
+     source = (build/row['file']).resolve()
+     if source.is_file() and (re.search(r'CONFIG_OPENGL|CONFIG_GBM|VIRGL_VERSION|HAVE_DRM_H',source.read_text(errors='ignore')) or str(source).endswith('/ui/console.c') or source.name in ('display-surface.c','virtio-gpu.c','virtio-gpu-base.c')):
+         argv[argv.index(row['output'])] = build_one(row,source)
+-argv[argv.index('-o')+1] = str(home/'pinlab/qemu-pinlab')
++argv[argv.index('-o')+1] = str(home/'wrprot/qemu-wrprot')
+ argv[1:1] = extra
+ argv.extend([str(home/'v3d140/gpu.o'),'-L'+str(libs),'-L'+str(home/'K13-gpu/runtime/usr/lib/aarch64-linux-gnu'),'-Wl,-rpath,'+os.environ['LD_LIBRARY_PATH'],'-lvirglrenderer','-lepoxy','-lGLESv2','-l:libEGL.so.1','-l:libgbm.so.1','-l:libdrm.so.2'])
+ subprocess.run(argv,cwd=build,check=True)
+-subprocess.run([home/'pinlab/qemu-pinlab','--version'],check=True)
++subprocess.run([home/'wrprot/qemu-wrprot','--version'],check=True)

@@ -102,6 +102,7 @@ struct K706MachineState {
     bool aon_gates;
     bool apcputs0;
     bool aon_tmr2;
+    bool pin_trace;
     bool ap_apb;
     bool i2c0;
     bool spl_scratch;
@@ -472,6 +473,10 @@ static void k706_init(MachineState *machine)
         error_report("k706: el3=off runs no EL3 firmware; remove -bios");
         exit(1);
     }
+    if (kms->pin_trace && !kms->aon_tmr2) {
+        error_report("k706: pin-trace requires the TCG timer lab");
+        exit(1);
+    }
     if (kms->aon_tmr2 && (!kms->aon_gates || kvm_enabled())) {
         error_report("k706: aon-tmr2 needs aon-gates=on; no KVM");
         exit(1);
@@ -587,6 +592,9 @@ static void k706_init(MachineState *machine)
         sysbus_mmio_map(bus, 0, 0x327d0000);
         if (kms->aon_tmr2) {
             sysbus_mmio_map(bus, 2, 0x32050040);
+            if (kms->pin_trace) {
+                sysbus_mmio_map(bus, 3, 0x32450000);
+            }
         }
         if (kms->apcputs0) {
             sysbus_mmio_map(bus, 1, 0x32610000);
@@ -660,6 +668,16 @@ static bool k706_get_aon_gates(Object *obj, Error **errp)
 static void k706_set_aon_gates(Object *obj, bool value, Error **errp)
 {
     K706_MACHINE(obj)->aon_gates = value;
+}
+
+static bool k706_get_pin_trace(Object *obj, Error **errp)
+{
+    return K706_MACHINE(obj)->pin_trace;
+}
+
+static void k706_set_pin_trace(Object *obj, bool value, Error **errp)
+{
+    K706_MACHINE(obj)->pin_trace = value;
 }
 
 static bool k706_get_aon_tmr2(Object *obj, Error **errp)
@@ -763,6 +781,10 @@ static void k706_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_bool(oc, "ap-apb", k706_get_ap_apb, k706_set_ap_apb);
     object_class_property_set_description(oc, "ap-apb",
         "AP EB/RST with UART0-2 gates and resets; synthetic all-off baseline");
+    object_class_property_add_bool(oc, "pin-trace", k706_get_pin_trace,
+                                   k706_set_pin_trace);
+    object_class_property_set_description(oc, "pin-trace",
+        "V3 pin setup write trace only; no electrical or readback model");
     object_class_property_add_bool(oc, "aon-tmr2", k706_get_aon_tmr2,
                                    k706_set_aon_tmr2);
     object_class_property_set_description(oc, "aon-tmr2",
