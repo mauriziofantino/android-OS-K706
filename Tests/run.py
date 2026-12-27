@@ -951,7 +951,8 @@ class StockToolTests(unittest.TestCase):
     def test_k706_qemu_models_contract(self):
         qemu = DEV / 'Emulation/QEMU'
         uart = (qemu / 'src/hw/char/sprd_uart.c').read_text(encoding='utf-8')
-        self.assertRegex(uart, r'\.valid = \{\s*\.min_access_size = 1,')   # sprd_putc stores TXD with strb
+        # sprd_putc stores TXD with strb; the AP APB gate check comes first.
+        self.assertRegex(uart, r'\.valid = \{\s*\.accepts = sprd_uart_accepts,\s*\.min_access_size = 1,')
         self.assertRegex(uart, r'value = s->lsr \| LSR_TX_OVER;')          # earlycon polls LSR bit 15
         machine = (qemu / 'src/hw/arm/k706.c').read_text(encoding='utf-8')
         for address in ('0x12000000', '0x32040000', '0x322e0000', '0x70000000', '0x70100000', '0x71400000'):
@@ -973,7 +974,7 @@ class StockToolTests(unittest.TestCase):
             self.assertIn(token, sdhc)
         build = (qemu / 'patches/0001-hw-arm-k706-machine-and-sprd-uart-build.patch').read_text(encoding='utf-8')
         self.assertIn("files('sprd_systimer.c')", build)
-        self.assertIn("system_ss.add(when: 'CONFIG_K706', if_true: files('sprd_glb.c'))", build)
+        self.assertIn("system_ss.add(when: 'CONFIG_K706', if_true: files('sprd_glb.c', 'sprd_i2c.c'))", build)
         self.assertIn("system_ss.add(when: 'CONFIG_K706', if_true: files('sprd_dpu.c', 'sprd_dsi.c'))", build)
         dpu = (qemu / 'src/hw/display/sprd_dpu.c').read_text(encoding='utf-8')
         dpu_header = (qemu / 'src/include/hw/display/sprd_dpu.h').read_text(encoding='utf-8')
