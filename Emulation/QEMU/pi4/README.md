@@ -64,3 +64,19 @@ The older one-shot UART2 launcher still requests recovery; do not mix results.
 what can be inferred about the physical board. Keep `--fast` out of reference
 runs. Reconnecting a viewer does not start a clean run or reset a working disk.
 See [bench limits](../../../Documentation/EMULATION_FIDELITY_MATRIX.md).
+
+## Display troubleshooting
+
+Use the standard engine first. For a reported black screen, try `./start-radio
+caros --safe-view` over working SSH X11. This selects a windowed TigerVNC
+client with raw full-color pixels over local loopback; not an HDMI mode or
+a speed guarantee. It can reconnect to a standard VM only. To change engines
+save guest work, stop the VM cleanly, and restart. Closing the viewer alone
+does not change engines. An engine mismatch is now reported in both directions.
+
+Synthetic opaque, rotated and blended test images matched byte for byte for
+both engines, including initial and repeat raw VNC connections via a private
+socket. This does not test the Android compositor, X11 or the physical HDMI
+viewer. The reported black screen has not been reproduced. The deployed Pi
+launcher retains its previous automatic carOS input recovery behavior, unlike
+the repository launcher's explicit recovery option. Do not mix these results.

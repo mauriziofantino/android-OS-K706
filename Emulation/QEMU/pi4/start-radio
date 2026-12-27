@@ -269,12 +269,16 @@ def main():
     parser.add_argument('action', help='Start or reconnect to a profile, show status, stop the VM or check both profiles', type=str.lower, choices=['roco', 'caros', 'status', 'stop', 'check'])
     parser.add_argument('--hdmi', action='store_true',
                         help='Show the VM on the Pi HDMI output without X11. F12 closes the viewer.')
+    parser.add_argument('--safe-view', action='store_true',
+                        help='Standard engine, windowed TigerVNC and raw local pixels for diagnosis.')
     parser.add_argument('--fast', action='store_true',
                         help='Use experimental NEON scanout for opaque frames (cold start only).')
     parser.add_argument('--recover-input', action='store_true',
                         help='Assisted carOS boot only: allow USB rebind and bar restart. Not a validation run.')
     args = parser.parse_args()
     action = args.action
+    if args.safe_view and (args.hdmi or args.fast or action not in profiles):
+        parser.error('--safe-view requires roco or caros without --hdmi or --fast')
     if args.recover_input and action != 'caros':
         parser.error('--recover-input requires a new carOS session')
     if args.fast and action not in (*profiles, 'check'):
@@ -320,8 +324,13 @@ def main():
         check(not active or active == action, f'{active} is active. Run ./start-radio stop first.')
         if active and args.recover_input:
             sys.exit('Recovery is a boot option, not a change to a running VM.')
-        if active and args.fast and running_binary(active) != candidate:
-            sys.exit('Standard VM is active. Stop it before switching to --fast.')
+        if active and (running_binary(active) == candidate) != args.fast:
+            current = 'standard' if args.fast else 'fast'
+            sys.exit(f'Engine mismatch: {current} VM still active. Save your work, '
+                     'run ./start-radio stop, then retry. Closing a viewer is not a shutdown.')
+        if args.fast:
+            print('Experimental scanout: black screen reported. Prefer standard for normal use.',
+                  file=sys.stderr, flush=True)
         if args.hdmi:
             viewer, hdmi_env = hdmi_environment()
             display_lock = (root / '.radio-hdmi.lock').open('a')
@@ -343,7 +352,11 @@ def main():
         print('Opening Pi HDMI. F12 closes the viewer without stopping Android.', flush=True)
         os.execve(viewer, [str(viewer)], hdmi_env)
     print('Opening TigerVNC. Closing the viewer will not stop Android.', flush=True)
-    os.execlp('vncviewer', 'vncviewer', '127.0.0.1::5902')
+    viewer_options = []
+    if args.safe_view:
+        viewer_options = ['-FullScreen=0', '-AutoSelect=0', '-FullColor=1',
+                          '-PreferredEncoding=Raw']
+    os.execlp('vncviewer', 'vncviewer', *viewer_options, '127.0.0.1::5902')
 
 
 if __name__ == '__main__':
