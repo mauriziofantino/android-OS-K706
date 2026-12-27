@@ -33,21 +33,7 @@ Full v4 block OTA processing only: Brotli-decompress in transfer order; reject p
 
 **2026: 1,059,205 defined blocks match; 5,688 erased blocks are not part of this claim.** 2023 was compared by logical offsets only. No assumed identity of the devices over time.
 
-|Private member|SHA-256|
-|---|---|
-|`raw/product.img`|`116cd600146a3c2aa7899c2cf5a12eaf196ee5e8ccdfdd772fa82e577ae3225b`|
-|`raw/vendor.img`|`af96d05f970f128886a833d05dfe7baaf541ae301a519c9373c915bfe6cbb15b`|
-|`raw/system.img`|`3afb64602b138885989e223e67fb89c43dd7f58e28df4960e85595f7b5cedb8d`|
-|`raw/socko.img`|`d88fb35c4717a6a472a2135374ca75895e04e4612d24499ccc8ffe0781fcb994`|
-|`raw/odmko.img`|`4ba3761dd4bf6136470edf88bc98c09d9b6ddb07a56a37dbeed947369ec51ee6`|
-|`2026/product.img`|`116cd600146a3c2aa7899c2cf5a12eaf196ee5e8ccdfdd772fa82e577ae3225b`|
-|`2026/vendor.img`|`af96d05f970f128886a833d05dfe7baaf541ae301a519c9373c915bfe6cbb15b`|
-|`2026/system.img`|`3afb64602b138885989e223e67fb89c43dd7f58e28df4960e85595f7b5cedb8d`|
-|`2026/socko.img`|`d88fb35c4717a6a472a2135374ca75895e04e4612d24499ccc8ffe0781fcb994`|
-|`2023/product.img`|`648ae51d4903490369ccd01efe5ea0d9cbc594256bcd4c8cc4aed7cce7e03d71`|
-|`2023/vendor.img`|`8110ea3d1f8af243122a3b51faa88bbb1580b35a492bb5137f4b4981f21421ee`|
-|`2023/system.img`|`da0a73a25b83409c200eb38f43892da98770d331cc07520471ca88d25eeb4d24`|
-|`2023/socko.img`|`e30f931f67cb7464ae6eca06aecb55cd6aa927a4209eb7931ba78cf51545e3ea`|
+SHA-256 values of the 13 private members (raw, 2026 and 2023) are kept in the private evidence record, not in this repository. The 2026 `product`, `vendor`, `system` and `socko` images have the same digests as the raw ones; the four 2023 images differ. `odmko` exists only as a raw image.
 
 ## Private software catalog
 

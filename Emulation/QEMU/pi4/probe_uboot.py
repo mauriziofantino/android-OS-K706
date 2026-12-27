@@ -1,5 +1,6 @@
 """Read a known K706 V3 U-Boot dump on stdin. Run on the Pi in the lab directory.
 With --chipram (except empty), append the known 4 MiB V3 boot0 dump to stdin.
+Both dumps are checked against a private digest file; without it nothing starts.
 Only two SPL helpers and the final three call-site instructions run before U-Boot.
 No guest disk, network, persistent log, or connection to hardware. English output.
 """
@@ -15,8 +16,9 @@ import sys
 import threading
 import time
 
-EXPECTED = '594b97bc28cbbbd511dc0ac6036ca1eb3a42724d7f6e020d8df949d43604ab04'
 parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--digests', type=Path, default=Path('Local/firmware-digests.json'),
+                    help='Private JSON file: {"uboot": SHA-256, "boot0": SHA-256} of the V3 dumps')
 parser.add_argument('--cpus', type=int, choices=[1, 4], default=4)
 parser.add_argument('--aon-gates', action='store_true',
                     help='Use the isolated AON clock-gate build with synthetic initial state')
@@ -106,9 +108,23 @@ if options.ts0 and options.aon_gates:
     parser.error('--ts0 already includes AON gates')
 if list(Path('.').glob('*/vm.pid')):
     sys.exit('Another VM or stale PID file in the bench directory')
+
+
+def known_digest(name):
+    """Return the recorded SHA-256 of a private dump. Never continue without it."""
+    try:
+        digest = json.loads(options.digests.read_text(encoding='utf-8'))[name]
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        sys.exit(f'Cannot check the {name} dump: no usable digest in {options.digests} ({error!r})')
+    if not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest):
+        sys.exit(f'Cannot check the {name} dump: invalid digest in {options.digests}')
+    return digest
+
+
 run_spl = options.chipram and options.chipram != 'empty'
+expected_uboot = known_digest('uboot')
 image = sys.stdin.buffer.read(1048576 if run_spl else 1048577)
-if hashlib.sha256(image).hexdigest() != EXPECTED:
+if hashlib.sha256(image).hexdigest() != expected_uboot:
     sys.exit('Not the known V3 U-Boot dump')
 length = struct.unpack_from('<I', image, 48)[0]
 entry = struct.unpack_from('<Q', image, 520)[0]
@@ -137,7 +153,7 @@ if options.chipram:
 if run_spl:
     boot0 = sys.stdin.buffer.read(4194305)
     digest = hashlib.sha256(boot0).hexdigest()
-    if digest != '1936c90c9ef2e3eda6a43aa1698556807dad1424891ce1c6c483852e30da286e':
+    if digest != known_digest('boot0'):
         sys.exit('Not the known V3 boot0 dump')
     print('V3 boot0 SHA256:', digest)
     if struct.unpack_from('<I', boot0, 48)[0] != 0xf0b0:
