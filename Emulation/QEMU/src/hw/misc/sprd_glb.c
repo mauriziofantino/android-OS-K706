@@ -36,6 +36,7 @@
 #include "hw/core/qdev-clock.h"
 #include "migration/vmstate.h"
 #include "qemu/bitmap.h"
+#include "qemu/cutils.h"
 #include "qemu/host-utils.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
@@ -239,10 +240,33 @@ struct K706AonGates {
     uint32_t rst1;
     MemoryRegion tmr2_regs;
     MemoryRegion pin_trace;
+    MemoryRegion v3gpio_regs;
+    bool v3gpio_present;
+    uint32_t v3gpio[17][3]; /* DATA, DMSK, DIR; V3 lab prevents migration */
+    char *gpio_inputs;
+    uint16_t gpio_driven[17];
+    uint16_t gpio_level[17];
+    MemoryRegion pwm_clk_regs;
+    MemoryRegion pwm_regs;
+    uint32_t pwm_sel[4];
+    uint32_t pwm_reg[4][8]; /* V3 lab prevents migration */
+    uint32_t pwm_out[4][2]; /* applied MOD, DUTY */
     bool tmr2_present;
     bool atb_lab;
     bool cluster_lab;
     uint16_t lpc_initial_num;
+    bool rc100m_lab;
+    uint32_t rc100m_initial;
+    uint32_t rc100m_cfg;
+    bool auto_gate3_lab;
+    uint32_t auto_gate3_initial;
+    uint32_t auto_gate3;
+    bool auto_gate1_lab;
+    uint32_t auto_gate1_initial;
+    uint32_t auto_gate1;
+    bool auto_gate0_lab;
+    uint32_t auto_gate0_initial;
+    uint32_t auto_gate0;
     bool aon_m0_lab;
     bool aon_matrix_lab;
     uint16_t aon_matrix_initial_num;
@@ -284,6 +308,7 @@ static int aon_gate_index(hwaddr addr)
  * testbench hypotheses, not measured behavior of the shipping hardware.
  */
 #define TS0_BIT       (1U << 17)
+#define GPIO_EB       BIT(1)
 #define TS0_EB1       0x004
 #define TS0_RST1      0x010
 
@@ -576,6 +601,54 @@ static void aon_matrix_reset(K706AonGates *s)
     }
 }
 
+/* AUTO_GATE_CTRL0: all 32 bits named in the SharkL5Pro header.
+ * Only direct word access and storage are established for this lab.
+ * The guest, not the model, chooses the select and force-enable bits.
+ */
+#define AON_AUTO_GATE_CTRL0 0x00d0
+
+static void auto_gate0_reset(K706AonGates *s)
+{
+    s->auto_gate0 = s->auto_gate0_lab ? s->auto_gate0_initial : 0;
+}
+
+/* AUTO_GATE_CTRL1: DVFS root force/select, DMC reference select and
+ * PUB analog IO APB enable. Unsupported bits reject the whole write.
+ * This is a digital readback model, not a clock or voltage source. */
+#define AON_AUTO_GATE_CTRL1 0x00d4
+#define AUTO_GATE1_VALID    0x3cu
+
+static void auto_gate1_reset(K706AonGates *s)
+{
+    s->auto_gate1 = s->auto_gate1_lab ?
+                    s->auto_gate1_initial & AUTO_GATE1_VALID : 0;
+}
+
+/* AUTO_GATE_CTRL3: CORE0..7 [7:0], SCU, ACE, AXI_PERIPH, ACP,
+ * GIC and PERIPH [13:8]. Configuration only, independent of vCPU count.
+ * Do not turn this register into an always-enabled status response. */
+#define AON_AUTO_GATE_CTRL3 0x0118
+#define AUTO_GATE3_VALID    0x3fffu
+
+static void auto_gate3_reset(K706AonGates *s)
+{
+    s->auto_gate3 = s->auto_gate3_lab ?
+                    s->auto_gate3_initial & AUTO_GATE3_VALID : 0;
+}
+
+/* RC100M_CFG: V3 changes AUTO_GATE_EN and FORCE_EN only. Retain the
+ * divider and RTC calibration parameters, without inventing a measured
+ * oscillator, analog reset sequence or calibration completion event. */
+#define AON_RC100M_CFG    0x0134
+#define RC100M_ENABLES    0x00000003u
+#define RC100M_PARAMS     0x1fffff80u /* DIV and RTC fields [28:7] */
+#define RC100M_CONFIG     (RC100M_ENABLES | RC100M_PARAMS)
+
+static void rc100m_reset(K706AonGates *s)
+{
+    s->rc100m_cfg = s->rc100m_lab ? s->rc100m_initial & RC100M_CONFIG : 0;
+}
+
 static bool aon_gate_accepts(void *opaque, hwaddr addr, unsigned size,
                              bool write, MemTxAttrs attrs)
 {
@@ -587,6 +660,10 @@ static bool aon_gate_accepts(void *opaque, hwaddr addr, unsigned size,
                  (rst1 || aon_gate_index(addr) >= 0 || aon_freq_reg(s, addr) ||
                   cluster_index(s, addr) >= 0 ||
                   aon_matrix_index(s, addr) >= 0 ||
+                  (s->auto_gate0_lab && addr == AON_AUTO_GATE_CTRL0) ||
+                  (s->auto_gate1_lab && addr == AON_AUTO_GATE_CTRL1) ||
+                  (s->auto_gate3_lab && addr == AON_AUTO_GATE_CTRL3) ||
+                  (s->rc100m_lab && addr == AON_RC100M_CFG) ||
                   (s->top_mtx_lab && addr == TOP_MTX_CTRL) ||
                   (s->id_lab && !write && aon_id_offset(addr)));
     if (!valid) {
@@ -602,6 +679,22 @@ static uint64_t aon_gate_read(void *opaque, hwaddr addr, unsigned size)
     int index = cluster_index(s, addr);
     int port = aon_matrix_index(s, addr);
 
+    if (s->rc100m_lab && addr == AON_RC100M_CFG) {
+        qemu_log_mask(LOG_UNIMP, "RC100M read %08x\n", s->rc100m_cfg);
+        return s->rc100m_cfg;
+    }
+    if (s->auto_gate3_lab && addr == AON_AUTO_GATE_CTRL3) {
+        qemu_log_mask(LOG_UNIMP, "AUTO_GATE3 read %08x\n", s->auto_gate3);
+        return s->auto_gate3;
+    }
+    if (s->auto_gate1_lab && addr == AON_AUTO_GATE_CTRL1) {
+        qemu_log_mask(LOG_UNIMP, "AUTO_GATE1 read %08x\n", s->auto_gate1);
+        return s->auto_gate1;
+    }
+    if (s->auto_gate0_lab && addr == AON_AUTO_GATE_CTRL0) {
+        qemu_log_mask(LOG_UNIMP, "AUTO_GATE0 read %08x\n", s->auto_gate0);
+        return s->auto_gate0;
+    }
     if (port >= 0) {
         qemu_log_mask(LOG_UNIMP, "AON MTX read +0x%04x %08x\n",
                       (unsigned)addr, s->aon_matrix[port]);
@@ -642,6 +735,39 @@ static MemTxResult aon_gate_write(void *opaque, hwaddr addr, uint64_t data,
     int index = cluster_index(s, addr);
     int port = aon_matrix_index(s, addr);
 
+    if (s->rc100m_lab && addr == AON_RC100M_CFG) {
+        /* Reject unsupported calibration/reset and reserved bits atomically. */
+        if (data & ~(uint64_t)RC100M_CONFIG) {
+            qemu_log_mask(LOG_GUEST_ERROR, "RC100M: unsupported bits\n");
+            return MEMTX_ERROR;
+        }
+        s->rc100m_cfg = (uint32_t)data;
+        qemu_log_mask(LOG_UNIMP, "RC100M write %08x\n", s->rc100m_cfg);
+        return MEMTX_OK;
+    }
+    if (s->auto_gate3_lab && addr == AON_AUTO_GATE_CTRL3) {
+        if (data & ~(uint64_t)AUTO_GATE3_VALID) {
+            qemu_log_mask(LOG_GUEST_ERROR, "AUTO_GATE3: unsupported bits\n");
+            return MEMTX_ERROR;
+        }
+        s->auto_gate3 = (uint32_t)data;
+        qemu_log_mask(LOG_UNIMP, "AUTO_GATE3 write %08x\n", s->auto_gate3);
+        return MEMTX_OK;
+    }
+    if (s->auto_gate1_lab && addr == AON_AUTO_GATE_CTRL1) {
+        if (data & ~(uint64_t)AUTO_GATE1_VALID) {
+            qemu_log_mask(LOG_GUEST_ERROR, "AUTO_GATE1: unsupported bits\n");
+            return MEMTX_ERROR;
+        }
+        s->auto_gate1 = (uint32_t)data;
+        qemu_log_mask(LOG_UNIMP, "AUTO_GATE1 write %08x\n", s->auto_gate1);
+        return MEMTX_OK;
+    }
+    if (s->auto_gate0_lab && addr == AON_AUTO_GATE_CTRL0) {
+        s->auto_gate0 = (uint32_t)data;
+        qemu_log_mask(LOG_UNIMP, "AUTO_GATE0 write %08x\n", s->auto_gate0);
+        return MEMTX_OK;
+    }
     if (port >= 0) {
         if (data & ~(uint64_t)(LPC_ENABLE | LPC_NUM)) {
             qemu_log_mask(LOG_GUEST_ERROR, "AON MTX: reserved bits +0x%04x\n",
@@ -680,7 +806,8 @@ static MemTxResult aon_gate_write(void *opaque, hwaddr addr, uint64_t data,
     bool rst1 = (addr & 0xfff) == TS0_RST1;
     uint32_t *reg = rst1 ? &s->rst1 : &s->latch[i];
     uint32_t rst_mask = (s->ts0_present ? TS0_BIT : 0) |
-                        (s->tmr2_present ? TMR2_RST : 0);
+                        (s->tmr2_present ? TMR2_RST : 0) |
+                        (s->v3gpio_present ? GPIO_EB : 0);
     uint32_t mask = rst1 ? rst_mask : aon_gates[i].mask;
     uint32_t old = *reg;
     uint32_t bits = data;
@@ -699,6 +826,9 @@ static MemTxResult aon_gate_write(void *opaque, hwaddr addr, uint64_t data,
         *reg |= bits;
     } else {
         *reg = bits;
+    }
+    if (s->v3gpio_present && (s->rst1 & GPIO_EB)) {
+        memset(s->v3gpio, 0, sizeof(s->v3gpio));
     }
     if (s->tmr2_present && (s->rst1 & TMR2_RST)) {
         tmr2_reset(s);
@@ -752,6 +882,197 @@ static const MemoryRegionOps pin_trace_ops = {
     .impl = { .min_access_size = 4, .max_access_size = 4 },
 };
 
+/* 17 digital banks from the V3 table at 0x9f075c24. Do not invent levels for external inputs. */
+static bool v3gpio_accepts(void *opaque, hwaddr addr, unsigned size,
+                          bool write, MemTxAttrs attrs)
+{
+    K706AonGates *s = opaque;
+    bool enabled = (s->latch[aon_gate_index(TS0_EB1)] & GPIO_EB) &&
+                   !(s->rst1 & GPIO_EB);
+    bool valid = enabled && size == 4 && !(addr & 3) && (addr % 0x80) <= 8 && addr < 0x880;
+    if (!valid) {
+        qemu_log_mask(LOG_GUEST_ERROR, "V3GPIO blocked +%x\n", (unsigned)addr);
+    }
+    return valid;
+}
+
+static MemTxResult v3gpio_read(void *opaque, hwaddr addr, uint64_t *value,
+                              unsigned size, MemTxAttrs attrs)
+{
+    K706AonGates *s = opaque;
+    uint32_t *bank = s->v3gpio[addr / 0x80];
+    *value = bank[(addr % 0x80) / 4];
+    if (!(addr % 0x80)) {
+        unsigned index = addr / 0x80;
+        uint32_t inputs = bank[1] & ~bank[2] & ~s->gpio_driven[index];
+        if (inputs) {
+            qemu_log_mask(LOG_GUEST_ERROR, "V3GPIO unknown inputs +%x %04x\n",
+                          (unsigned)addr, inputs);
+            *value = 0;
+            return MEMTX_ERROR;
+        }
+        *value = ((bank[0] & bank[2]) | (s->gpio_level[index] & ~bank[2])) & bank[1];
+    }
+    qemu_log_mask(LOG_UNIMP, "V3GPIO R %x %04x\n", (unsigned)addr, (unsigned)*value);
+    return MEMTX_OK;
+}
+
+static MemTxResult v3gpio_write(void *opaque, hwaddr addr, uint64_t value,
+                               unsigned size, MemTxAttrs attrs)
+{
+    K706AonGates *s = opaque;
+    uint32_t *bank = s->v3gpio[addr / 0x80];
+    uint32_t mask = (addr % 0x80) ? 0xffff : bank[1] & bank[2];
+    uint32_t *reg = &bank[(addr % 0x80) / 4];
+    if (value & ~mask) {
+        qemu_log_mask(LOG_GUEST_ERROR, "V3GPIO invalid bits +%x\n", (unsigned)addr);
+        return MEMTX_ERROR;
+    }
+    *reg = (*reg & ~mask) | value;
+    qemu_log_mask(LOG_UNIMP, "V3GPIO W %x %04x\n", (unsigned)addr, (unsigned)value);
+    return MEMTX_OK;
+}
+
+static const MemoryRegionOps v3gpio_ops = {
+    .read_with_attrs = v3gpio_read,
+    .write_with_attrs = v3gpio_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4, .accepts = v3gpio_accepts },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+/*
+ * PWM0-3: clock selectors 0x32080238-0x32080244 (SEL[2:0], five documented
+ * sources) and four channels at 0x32260000, stride 0x20. MOD and DUTY reach the
+ * output together when DUTY is written; clearing ENABLE stops it at once.
+ * Sources: Linux drivers/pwm/pwm-sprd.c, drivers/clk/sprd/ums512-clk.c, BSP
+ * sprd_bl.c. Only words read by those drivers are readable. No waveform, pad
+ * level or panel voltage. Zero after reset, and errors while the EB2 gate is
+ * off, are lab policy.
+ */
+#define PWM_EB2       0x008
+#define PWM_EB(n)     BIT(25 + (n))
+#define PWM_PRESCALE  0x00
+#define PWM_MOD       0x04
+#define PWM_DUTY      0x08
+#define PWM_PAT_LOW   0x10
+#define PWM_PAT_HIGH  0x14
+#define PWM_ENABLE    0x18
+
+static const uint32_t pwm_clk_hz[] = { 32768, 26000000, 4000000, 25000000, 48000000 };
+
+static MemTxResult pwm_clk_read(void *opaque, hwaddr addr, uint64_t *value,
+                                unsigned size, MemTxAttrs attrs)
+{
+    K706AonGates *s = opaque;
+
+    *value = s->pwm_sel[addr / 4];
+    qemu_log_mask(LOG_UNIMP, "V3PWMCLK R %u %x\n", (unsigned)addr / 4, (unsigned)*value);
+    return MEMTX_OK;
+}
+
+static MemTxResult pwm_clk_write(void *opaque, hwaddr addr, uint64_t value,
+                                 unsigned size, MemTxAttrs attrs)
+{
+    K706AonGates *s = opaque;
+
+    if (value >= ARRAY_SIZE(pwm_clk_hz)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "V3PWMCLK rejected %u %x\n",
+                      (unsigned)addr / 4, (unsigned)value);
+        return MEMTX_ERROR;
+    }
+    s->pwm_sel[addr / 4] = value;
+    qemu_log_mask(LOG_UNIMP, "V3PWMCLK W %u %x\n", (unsigned)addr / 4, (unsigned)value);
+    return MEMTX_OK;
+}
+
+static const MemoryRegionOps pwm_clk_ops = {
+    .read_with_attrs = pwm_clk_read,
+    .write_with_attrs = pwm_clk_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static uint32_t pwm_reg_mask(hwaddr reg, bool write)
+{
+    switch (reg) {
+    case PWM_PRESCALE:
+        return 0xff;
+    case PWM_DUTY:
+        return 0xffff;
+    case PWM_ENABLE:
+        return 1;
+    case PWM_MOD:
+        return write ? 0xff : 0;
+    case PWM_PAT_LOW:
+    case PWM_PAT_HIGH:
+        return write ? 0xffff : 0;
+    default:
+        return 0; /* DIV and VERSION: contents not established */
+    }
+}
+
+static bool pwm_accepts(void *opaque, hwaddr addr, unsigned size, bool write,
+                        MemTxAttrs attrs)
+{
+    K706AonGates *s = opaque;
+    bool enabled = s->latch[aon_gate_index(PWM_EB2)] & PWM_EB(addr / 0x20);
+
+    if (enabled && size == 4 && !(addr & 3) && pwm_reg_mask(addr % 0x20, write)) {
+        return true;
+    }
+    qemu_log_mask(LOG_GUEST_ERROR, "V3PWM blocked %s +%x gate=%d\n",
+                  write ? "write" : "read", (unsigned)addr, enabled);
+    return false;
+}
+
+static MemTxResult pwm_read(void *opaque, hwaddr addr, uint64_t *value,
+                            unsigned size, MemTxAttrs attrs)
+{
+    K706AonGates *s = opaque;
+
+    *value = s->pwm_reg[addr / 0x20][(addr % 0x20) / 4];
+    qemu_log_mask(LOG_UNIMP, "V3PWM R %x %04x\n", (unsigned)addr, (unsigned)*value);
+    return MEMTX_OK;
+}
+
+static MemTxResult pwm_write(void *opaque, hwaddr addr, uint64_t value,
+                             unsigned size, MemTxAttrs attrs)
+{
+    K706AonGates *s = opaque;
+    unsigned channel = addr / 0x20;
+    hwaddr reg = addr % 0x20;
+    uint32_t *regs = s->pwm_reg[channel];
+
+    if (value & ~(uint64_t)pwm_reg_mask(reg, true)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "V3PWM invalid bits +%x %x\n",
+                      (unsigned)addr, (unsigned)value);
+        return MEMTX_ERROR;
+    }
+    regs[reg / 4] = value;
+    qemu_log_mask(LOG_UNIMP, "V3PWM W %x %04x\n", (unsigned)addr, (unsigned)value);
+    if (reg == PWM_DUTY) {
+        s->pwm_out[channel][0] = regs[PWM_MOD / 4];
+        s->pwm_out[channel][1] = regs[PWM_DUTY / 4];
+    }
+    if (reg == PWM_DUTY || reg == PWM_ENABLE) {
+        qemu_log_mask(LOG_UNIMP, "V3PWM output %u enable=%u duty=%u/%u prescale=%u clock=%u Hz\n",
+                      channel, regs[PWM_ENABLE / 4], s->pwm_out[channel][1],
+                      s->pwm_out[channel][0], regs[PWM_PRESCALE / 4],
+                      pwm_clk_hz[s->pwm_sel[channel]]);
+    }
+    return MEMTX_OK;
+}
+
+static const MemoryRegionOps pwm_ops = {
+    .read_with_attrs = pwm_read,
+    .write_with_attrs = pwm_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4, .accepts = pwm_accepts },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
 static void aon_gate_init(Object *obj)
 {
     K706AonGates *s = K706_AON_GATES(obj);
@@ -765,6 +1086,19 @@ static void aon_gate_init(Object *obj)
     memory_region_init_io(&s->pin_trace, obj, &pin_trace_ops, s,
                           "k706-pin-trace", 0x10000);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->pin_trace);
+    memory_region_init_io(&s->v3gpio_regs, obj, &v3gpio_ops, s, "k706-v3gpio", 0x880);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->v3gpio_regs);
+    memory_region_init_io(&s->pwm_clk_regs, obj, &pwm_clk_ops, s, "k706-pwm-clk", 0x10);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->pwm_clk_regs);
+    memory_region_init_io(&s->pwm_regs, obj, &pwm_ops, s, "k706-pwm", 0x80);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->pwm_regs);
+    for (unsigned i = 0; i < ARRAY_SIZE(s->pwm_out); i++) {
+        g_autofree char *mod = g_strdup_printf("pwm%u-mod", i);
+        g_autofree char *duty = g_strdup_printf("pwm%u-duty", i);
+
+        object_property_add_uint32_ptr(obj, mod, &s->pwm_out[i][0], OBJ_PROP_FLAG_READ);
+        object_property_add_uint32_ptr(obj, duty, &s->pwm_out[i][1], OBJ_PROP_FLAG_READ);
+    }
     s->ts0_out = qdev_init_clock_out(DEVICE(obj), "ts0-out");
     object_property_add_uint32_ptr(obj, "ts0-output-hz", &s->ts0_output_hz,
                                    OBJ_PROP_FLAG_READ);
@@ -775,6 +1109,14 @@ static void aon_gate_reset(DeviceState *dev)
     K706AonGates *s = K706_AON_GATES(dev);
     /* Explicit lab baseline. The SPL handoff values are not captured. */
     memset(s->latch, 0, sizeof(s->latch));
+    memset(s->v3gpio, 0, sizeof(s->v3gpio));
+    memset(s->pwm_sel, 0, sizeof(s->pwm_sel));
+    memset(s->pwm_reg, 0, sizeof(s->pwm_reg));
+    memset(s->pwm_out, 0, sizeof(s->pwm_out));
+    rc100m_reset(s);
+    auto_gate3_reset(s);
+    auto_gate1_reset(s);
+    auto_gate0_reset(s);
     aon_matrix_reset(s);
     top_mtx_reset(s);
     cluster_reset(s);
@@ -801,6 +1143,33 @@ static int ts0_post_load(void *opaque, int version)
     }
     if (version < 3) {
         tmr2_reset(s);
+    }
+    if (version < 12) {
+        rc100m_reset(s);
+    }
+    if ((s->rc100m_cfg & ~RC100M_CONFIG) ||
+        (!s->rc100m_lab && s->rc100m_cfg)) {
+        return -EINVAL;
+    }
+    if (version < 11) {
+        auto_gate3_reset(s);
+    }
+    if ((s->auto_gate3 & ~AUTO_GATE3_VALID) ||
+        (!s->auto_gate3_lab && s->auto_gate3)) {
+        return -EINVAL;
+    }
+    if (version < 10) {
+        auto_gate1_reset(s);
+    }
+    if ((s->auto_gate1 & ~AUTO_GATE1_VALID) ||
+        (!s->auto_gate1_lab && s->auto_gate1)) {
+        return -EINVAL;
+    }
+    if (version < 9) {
+        auto_gate0_reset(s);
+    }
+    if (!s->auto_gate0_lab && s->auto_gate0) {
+        return -EINVAL;
     }
     if (version < 8) {
         aon_matrix_reset(s);
@@ -856,7 +1225,7 @@ static int ts0_post_load(void *opaque, int version)
 static const VMStateDescription vmstate_aon_gates = {
     .name = TYPE_K706_AON_GATES,
     .post_load = ts0_post_load,
-    .version_id = 8,
+    .version_id = 12,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(latch, K706AonGates, ARRAY_SIZE(aon_gates)),
@@ -878,11 +1247,23 @@ static const VMStateDescription vmstate_aon_gates = {
         VMSTATE_UINT32_V(cluster_lpc[7], K706AonGates, 6),
         VMSTATE_UINT32_V(top_mtx_ctrl, K706AonGates, 7),
         VMSTATE_UINT32_ARRAY_V(aon_matrix, K706AonGates, 18, 8),
+        VMSTATE_UINT32_V(auto_gate0, K706AonGates, 9),
+        VMSTATE_UINT32_V(auto_gate1, K706AonGates, 10),
+        VMSTATE_UINT32_V(auto_gate3, K706AonGates, 11),
+        VMSTATE_UINT32_V(rc100m_cfg, K706AonGates, 12),
         VMSTATE_END_OF_LIST()
     },
 };
 
 static const Property ts0_properties[] = {
+    DEFINE_PROP_BOOL("rc100m-lab", K706AonGates, rc100m_lab, false),
+    DEFINE_PROP_UINT32("rc100m-initial", K706AonGates, rc100m_initial, 0),
+    DEFINE_PROP_BOOL("auto-gate3-lab", K706AonGates, auto_gate3_lab, false),
+    DEFINE_PROP_UINT32("auto-gate3-initial", K706AonGates, auto_gate3_initial, 0),
+    DEFINE_PROP_BOOL("auto-gate1-lab", K706AonGates, auto_gate1_lab, false),
+    DEFINE_PROP_UINT32("auto-gate1-initial", K706AonGates, auto_gate1_initial, 0),
+    DEFINE_PROP_BOOL("auto-gate0-lab", K706AonGates, auto_gate0_lab, false),
+    DEFINE_PROP_UINT32("auto-gate0-initial", K706AonGates, auto_gate0_initial, 0),
     DEFINE_PROP_BOOL("aon-m0-lab", K706AonGates, aon_m0_lab, false),
     DEFINE_PROP_BOOL("aon-matrix-lab", K706AonGates, aon_matrix_lab, false),
     DEFINE_PROP_UINT16("aon-matrix-num", K706AonGates, aon_matrix_initial_num, 0),
@@ -900,15 +1281,52 @@ static const Property ts0_properties[] = {
     DEFINE_PROP_UINT32("id-low", K706AonGates, id_low, 0),
     DEFINE_PROP_UINT32("id-high", K706AonGates, id_high, 0),
     DEFINE_PROP_UINT32("id-version", K706AonGates, id_version, 0),
+    DEFINE_PROP_BOOL("v3gpio-present", K706AonGates, v3gpio_present, false),
+    DEFINE_PROP_STRING("gpio-inputs", K706AonGates, gpio_inputs),
     DEFINE_PROP_BOOL("tmr2-present", K706AonGates, tmr2_present, false),
     DEFINE_PROP_BOOL("ts0-present", K706AonGates, ts0_present, false),
     DEFINE_PROP_BOOL("ts0-handoff", K706AonGates, ts0_handoff, false),
     DEFINE_PROP_UINT32("ts0-rate", K706AonGates, ts0_rate, 26000000),
 };
 
+/*
+ * gpio-inputs: external levels chosen by the operator, "line=level" joined by
+ * colons. They are test stimuli, not hardware defaults: reading any input that
+ * is not listed stays an error. Resets do not change them.
+ */
+static void aon_gate_realize(DeviceState *dev, Error **errp)
+{
+    K706AonGates *s = K706_AON_GATES(dev);
+    g_auto(GStrv) items = NULL;
+
+    if (!s->gpio_inputs) {
+        return;
+    }
+    if (!s->v3gpio_present) {
+        error_setg(errp, "gpio-inputs requires the V3 GPIO banks");
+        return;
+    }
+    items = g_strsplit(s->gpio_inputs, ":", -1);
+    for (unsigned i = 0; items[i]; i++) {
+        const char *end;
+        unsigned line, level;
+
+        if (qemu_strtoui(items[i], &end, 10, &line) || *end != '=' ||
+            qemu_strtoui(end + 1, NULL, 10, &level) || level > 1 ||
+            line >= ARRAY_SIZE(s->gpio_driven) * 16 ||
+            (s->gpio_driven[line / 16] & BIT(line % 16))) {
+            error_setg(errp, "Invalid or repeated gpio-inputs entry '%s'", items[i]);
+            return;
+        }
+        s->gpio_driven[line / 16] |= BIT(line % 16);
+        s->gpio_level[line / 16] |= level << (line % 16);
+    }
+}
+
 static void aon_gate_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
+    dc->realize = aon_gate_realize;
     device_class_set_props(dc, ts0_properties);
     dc->vmsd = &vmstate_aon_gates;
     device_class_set_legacy_reset(dc, aon_gate_reset);
@@ -937,6 +1355,7 @@ struct K706ApApb {
     qemu_irq uart_gate[3];
     qemu_irq uart_reset[3];
     qemu_irq i2c0_control[2];
+    qemu_irq i2c4_control[2];
 };
 
 #define AP_RST_MASK 0x007fffffU
@@ -944,7 +1363,9 @@ struct K706ApApb {
 static void ap_apb_sync(K706ApApb *s)
 {
     qemu_set_irq(s->i2c0_control[1], (s->rst >> 8) & 1);
+    qemu_set_irq(s->i2c4_control[1], (s->rst >> 12) & 1);
     qemu_set_irq(s->i2c0_control[0], (s->eb >> 9) & 1);
+    qemu_set_irq(s->i2c4_control[0], (s->eb >> 13) & 1);
     for (int port = 0; port < 3; port++) {
         qemu_set_irq(s->uart_reset[port], (s->rst >> (13 + port)) & 1);
         qemu_set_irq(s->uart_gate[port], (s->eb >> (14 + port)) & 1);
@@ -1039,6 +1460,7 @@ static void ap_apb_init(Object *obj)
     memory_region_init_io(&s->mmio, obj, &ap_apb_ops, s, TYPE_K706_AP_APB, 0x10000);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->mmio);
     qdev_init_gpio_out_named(DEVICE(obj), s->i2c0_control, "i2c0-control", 2);
+    qdev_init_gpio_out_named(DEVICE(obj), s->i2c4_control, "i2c4-control", 2);
     qdev_init_gpio_out_named(DEVICE(obj), s->uart_gate, "uart-gate", 3);
     qdev_init_gpio_out_named(DEVICE(obj), s->uart_reset, "uart-reset", 3);
 }
@@ -1058,11 +1480,142 @@ static const TypeInfo ap_apb_info = {
     .class_init = ap_apb_class_init,
 };
 
+/* K706 V3 lab: opt-in word windows. Only OVERHEAT_CTRL overlays AON, no
+ * synthesized ready bits. Only the documented configuration masks. */
+#define TYPE_K706_V3_REGS "k706-v3-regs"
+OBJECT_DECLARE_SIMPLE_TYPE(K706V3Regs, K706_V3_REGS)
+
+static const struct {
+    uint32_t addr;
+    uint32_t mask;
+    const char *name;
+} v3_layout[] = {
+    { 0x322a00a4, 0x00000007, "TOP_DVFS_CLK_CTRL" },
+    { 0x322a802c, 0x00000003, "CGM_APCPU_DVFS_CLK_GATE_CTRL" },
+    { 0x7170003c, 0x00000003, "CGM_AP_DVFS_CLK_GATE_CTRL" },
+    { 0x322a0128, 0x00ffffff, "DIALOG_DCDC_CPU1_VOL_TUNE_DOWN_CFG" },
+    { 0x322a0124, 0x00ffffff, "DIALOG_DCDC_CPU1_VOL_TUNE_UP_CFG" },
+    { 0x323c00d8, 0x00007fff, "MPLL2_SCU_DVFS_INDEX7" },
+    { 0x323c00d4, 0x00007fff, "MPLL2_SCU_DVFS_INDEX6" },
+    { 0x323c00d0, 0x00007fff, "MPLL2_SCU_DVFS_INDEX5" },
+    { 0x323c00cc, 0x00007fff, "MPLL2_SCU_DVFS_INDEX4" },
+    { 0x323c00c8, 0x00007fff, "MPLL2_SCU_DVFS_INDEX3" },
+    { 0x322a82cc, 0x00ffffff, "APCPU_FREQ_UPD_TYPE_CFG" },
+    { 0x322a00e8, 0x0003ffff, "DCDC_MM_DVFS_VOLTAGE_VALUE1" },
+    { 0x322a8214, 0x0000000f, "ANANKE_DVFS_INDEX_CFG" },
+    { 0x322a8224, 0x0000000f, "PROMETHEUS_DVFS_INDEX_CFG" },
+    { 0x327d022c, 0x00000777, "OVERHEAT_CTRL" },
+    { 0x20200090, 0x00000007, "CGM_EMMC_2X_CFG" },
+};
+
+typedef struct V3Port {
+    MemoryRegion mmio;
+    K706V3Regs *owner;
+    unsigned index;
+} V3Port;
+
+struct K706V3Regs {
+    SysBusDevice parent_obj;
+    V3Port ports[ARRAY_SIZE(v3_layout)];
+    uint32_t values[ARRAY_SIZE(v3_layout)];
+    uint32_t stage;
+    uint32_t initial;
+};
+
+static uint64_t v3_read(void *opaque, hwaddr off, unsigned size)
+{
+    V3Port *p = opaque;
+    unsigned i = p->index;
+    uint32_t value = p->owner->values[i];
+    qemu_log_mask(LOG_UNIMP, "V3REG R %08x %08x\n", v3_layout[i].addr, value);
+    return value;
+}
+
+static MemTxResult v3_write(void *opaque, hwaddr off, uint64_t data,
+                            unsigned size, MemTxAttrs attrs)
+{
+    V3Port *p = opaque;
+    unsigned i = p->index;
+    if (data & ~(uint64_t)v3_layout[i].mask) {
+        qemu_log_mask(LOG_GUEST_ERROR, "V3REG rejected %08x\n", v3_layout[i].addr);
+        return MEMTX_ERROR;
+    }
+    p->owner->values[i] = data;
+    qemu_log_mask(LOG_UNIMP, "V3REG W %08x %08x\n", v3_layout[i].addr,
+                  (uint32_t)data);
+    return MEMTX_OK;
+}
+
+static const MemoryRegionOps v3_ops = {
+    .read = v3_read,
+    .write_with_attrs = v3_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void v3_reset(DeviceState *dev)
+{
+    K706V3Regs *s = K706_V3_REGS(dev);
+    for (unsigned i = 0; i < ARRAY_SIZE(v3_layout); i++) {
+        s->values[i] = i < 3 && i < s->stage ? s->initial & v3_layout[i].mask : 0;
+    }
+}
+
+static void v3_realize(DeviceState *dev, Error **errp)
+{
+    K706V3Regs *s = K706_V3_REGS(dev);
+    if (s->stage > ARRAY_SIZE(v3_layout) || s->initial > 7) {
+        error_setg(errp, "Invalid V3 stage or initial field");
+        return;
+    }
+    for (unsigned i = 0; i < s->stage; i++) {
+        V3Port *p = &s->ports[i];
+        p->owner = s;
+        p->index = i;
+        memory_region_init_io(&p->mmio, OBJECT(s), &v3_ops, p, v3_layout[i].name, 4);
+        sysbus_init_mmio(SYS_BUS_DEVICE(s), &p->mmio);
+        if (v3_layout[i].addr == 0x327d022c) {
+            /* One documented word inside the existing AON gates aperture. */
+            sysbus_mmio_map_overlap(SYS_BUS_DEVICE(s), i, v3_layout[i].addr, 1);
+        } else {
+            sysbus_mmio_map(SYS_BUS_DEVICE(s), i, v3_layout[i].addr);
+        }
+    }
+}
+
+static const Property v3_props[] = {
+    DEFINE_PROP_UINT32("stage", K706V3Regs, stage, 0),
+    DEFINE_PROP_UINT32("initial", K706V3Regs, initial, 0),
+};
+
+static const VMStateDescription v3_vmstate = {
+    .name = TYPE_K706_V3_REGS,
+    .unmigratable = 1,
+};
+
+static void v3_class_init(ObjectClass *oc, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(oc);
+    dc->vmsd = &v3_vmstate;
+    dc->realize = v3_realize;
+    device_class_set_props(dc, v3_props);
+    device_class_set_legacy_reset(dc, v3_reset);
+}
+
+static const TypeInfo v3_info = {
+    .name = TYPE_K706_V3_REGS,
+    .parent = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(K706V3Regs),
+    .class_init = v3_class_init,
+};
+
 static void sprd_glb_register_types(void)
 {
     type_register_static(&sprd_glb_info);
     type_register_static(&aon_gate_info);
     type_register_static(&ap_apb_info);
+    type_register_static(&v3_info);
 }
 
 type_init(sprd_glb_register_types)

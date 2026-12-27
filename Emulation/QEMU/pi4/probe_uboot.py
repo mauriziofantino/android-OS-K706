@@ -15,6 +15,8 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
+import zlib
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--digests', type=Path, default=Path('Local/firmware-digests.json'),
@@ -57,7 +59,72 @@ parser.add_argument('--aon-matrix', choices=['off', 'm0', 'all'],
                     help='AON matrix: disabled control, M0 alone or all 18 ports')
 parser.add_argument('--aon-num', type=int, default=0, metavar='0..65535',
                     help='Independent synthetic AON matrix LP_NUM reset input')
+parser.add_argument('--auto-gate0', choices=['off', 'on'],
+                    help='Select AUTO_GATE_CTRL0 build with or without the register')
+parser.add_argument('--gate0-initial', type=lambda word: int(word, 0), default=0,
+                    help='Synthetic 32-bit initial word (decimal or hex)')
+parser.add_argument('--auto-gate1', choices=['off', 'on'],
+                    help='Select the CTRL1 lab binary and control register availability')
+parser.add_argument('--gate1-initial', type=lambda word: int(word, 0), default=0,
+                    help='Synthetic CTRL1 initial word: only bits 5:2 are supported')
+parser.add_argument('--auto-gate3', choices=['off', 'on'],
+                    help='Use the CTRL3 build with or without the new register')
+parser.add_argument('--gate3-initial', type=lambda word: int(word, 0), default=0,
+                    help='Synthetic initial CTRL3 enable bits 13:0')
+parser.add_argument('--rc100m', choices=['off', 'on'],
+                    help='Select the RC100M configuration build, control or enabled')
+parser.add_argument('--rc-initial', type=lambda word: int(word, 0), default=0,
+                    help='Synthetic RC100M configuration: bits 28:7 and 1:0 only')
+parser.add_argument('--v3-stage', type=int, choices=range(17),
+                    help='Number of V3 windows in boot order (0 control, first 3 clock gates)')
+parser.add_argument('--dvfs-initial', type=int, choices=range(8), default=0,
+                    help='Synthetic initial bits (bit 2 applies to TOP only)')
+parser.add_argument('--i2c4', choices=('on', 'off'),
+                    help='I2C4 lab build, with empty bus or disabled controller')
+parser.add_argument('--v3gpio', choices=('on', 'off'), help='V3GPIO lab build')
+parser.add_argument('--emmc', choices=('absent', 'blank', 'gpt'),
+                    help='Synthetic RAM-backed eMMC, never a firmware image; uses the SDHC lab build')
+parser.add_argument('--gpio-inputs', help='External levels, e.g. 88=1:124=1:125=1; requires --emmc')
+parser.add_argument('--v3pwm', choices=('on', 'off'), help='PWM lab build; requires --gpio-inputs')
 options = parser.parse_args()
+if options.v3pwm and not options.gpio_inputs:
+    parser.error('--v3pwm requires --gpio-inputs')
+if options.gpio_inputs and options.emmc not in ('blank', 'gpt'):
+    parser.error('--gpio-inputs requires a synthetic eMMC')
+if options.emmc and (options.v3gpio != 'on' or options.v3_stage != 16):
+    parser.error('--emmc requires --v3gpio on and --v3-stage 16')
+if options.v3gpio and (options.i2c4 != 'on' or options.v3_stage != 16):
+    parser.error('--v3gpio needs --v3-stage 16 --i2c4 on')
+if options.i2c4 and options.v3_stage is None:
+    parser.error('--i2c4 requires --v3-stage')
+if options.v3_stage is not None and options.rc100m != 'on':
+    parser.error('--v3-stage requires --rc100m on')
+if options.dvfs_initial and not options.v3_stage:
+    parser.error('--dvfs-initial requires enabled DVFS registers')
+if options.rc100m and options.auto_gate3 != 'on':
+    parser.error('--rc100m requires --auto-gate3 on')
+if options.rc_initial & ~0x1fffff83:
+    parser.error('--rc-initial contains unsupported or calibration command bits')
+if options.rc_initial and options.rc100m != 'on':
+    parser.error('--rc-initial requires --rc100m on')
+if options.auto_gate3 and options.auto_gate1 != 'on':
+    parser.error('--auto-gate3 requires --auto-gate1 on')
+if options.gate3_initial & ~0x3fff:
+    parser.error('--gate3-initial must fit in 14 bits')
+if options.gate3_initial and options.auto_gate3 != 'on':
+    parser.error('--gate3-initial requires --auto-gate3 on')
+if options.auto_gate1 and options.auto_gate0 != 'on':
+    parser.error('--auto-gate1 requires --auto-gate0 on')
+if options.gate1_initial & ~0x3c:
+    parser.error('--gate1-initial uses unsupported bits')
+if options.gate1_initial and options.auto_gate1 != 'on':
+    parser.error('--gate1-initial requires --auto-gate1 on')
+if options.auto_gate0 and options.aon_matrix != 'all':
+    parser.error('--auto-gate0 requires --aon-matrix all')
+if not 0 <= options.gate0_initial <= 0xffffffff:
+    parser.error('--gate0-initial must be an unsigned 32-bit word')
+if options.gate0_initial and options.auto_gate0 != 'on':
+    parser.error('--gate0-initial requires --auto-gate0 on')
 if options.aon_matrix and options.top_mtx != 'on':
     parser.error('--aon-matrix requires --top-mtx on')
 if not 0 <= options.aon_num <= 65535:
@@ -150,6 +217,16 @@ if options.chipram:
                 program = 'topmtx/qemu-topmtx'
             if options.aon_matrix:
                 program = 'aonmtx/qemu-aonmtx'
+            if options.auto_gate0:
+                program = 'autogate0/qemu-autogate0'
+            if options.auto_gate1:
+                program = 'autogate1/qemu-autogate1'
+            if options.auto_gate3:
+                program = 'autogate3/qemu-autogate3'
+            if options.rc100m:
+                program = 'rc100m/qemu-rc100m'
+            if options.v3_stage is not None:
+                program = 'i2c4lab/qemu-i2c4lab' if options.i2c4 else 'v3regs/qemu-v3regs'
 if run_spl:
     boot0 = sys.stdin.buffer.read(4194305)
     digest = hashlib.sha256(boot0).hexdigest()
@@ -174,13 +251,19 @@ if run_spl:
         0xd61f0120, 0xd503201f,  # br x9; nop
         0x81010000, base + 0x79b8, entry, base + 0x9914,
     )
-print('QEMU SHA256:', hashlib.sha256(Path(program).read_bytes()).hexdigest())
 print('Payload SHA256:', hashlib.sha256(payload).hexdigest())
 fds = [os.memfd_create(name) for name in ('uboot','uart0','uart1')]
 with os.fdopen(os.dup(fds[0]), 'wb') as target:
     target.write(payload)
 os.lseek(fds[0], 0, 0)
 rom, uart0, uart1 = [f'/proc/self/fd/{fd}' for fd in fds]
+if options.v3gpio:
+    program = 'gpiolab/qemu-gpiolab'
+if options.emmc:
+    program = 'keylab/qemu-keylab' if options.gpio_inputs else 'sdhclab/qemu-sdhclab'
+if options.v3pwm:
+    program = 'pwmlab/qemu-pwmlab'
+print('QEMU SHA256:', hashlib.sha256(Path(program).read_bytes()).hexdigest())
 args = [program, '-machine', f'k706,el3=off,kernel-entry={entry:#x},dtb-addr=0,pmic-reset=on',
         '-accel','tcg,thread=single','-cpu','cortex-a55','-smp',str(options.cpus),'-m','2560',
         '-nodefaults','-no-user-config','-display','none','-nic','none','-no-reboot',
@@ -228,6 +311,30 @@ if run_spl:
             target.write(data)
         os.lseek(fd, 0, 0)
         args.extend(['-device', f'loader,file=/proc/self/fd/{fd},addr={addr:#x},force-raw=on'])
+if options.v3gpio == 'on':
+    args[args.index('-machine') + 1] += ',v3gpio=on'
+if options.gpio_inputs:
+    args.extend(['-global', 'k706-aon-gates.gpio-inputs=' + options.gpio_inputs])
+if options.v3pwm == 'on':
+    args[args.index('-machine') + 1] += ',v3pwm=on'
+if options.i2c4 == 'on':
+    args[args.index('-machine') + 1] += ',i2c4=on'
+if options.v3_stage is not None:
+    args[args.index('-machine') + 1] += ',v3-regs=on'
+    args.extend(['-global', f'k706-v3-regs.stage={options.v3_stage}',
+                 '-global', f'k706-v3-regs.initial={options.dvfs_initial}'])
+if options.rc100m == 'on':
+    args.extend(['-global', 'k706-aon-gates.rc100m-lab=on',
+                 '-global', f'k706-aon-gates.rc100m-initial={options.rc_initial:#x}'])
+if options.auto_gate3 == 'on':
+    args.extend(['-global', 'k706-aon-gates.auto-gate3-lab=on',
+                 '-global', f'k706-aon-gates.auto-gate3-initial={options.gate3_initial:#x}'])
+if options.auto_gate1 == 'on':
+    args.extend(['-global', 'k706-aon-gates.auto-gate1-lab=on',
+                 '-global', f'k706-aon-gates.auto-gate1-initial={options.gate1_initial:#x}'])
+if options.auto_gate0 == 'on':
+    args.extend(['-global', 'k706-aon-gates.auto-gate0-lab=on',
+                 '-global', f'k706-aon-gates.auto-gate0-initial={options.gate0_initial:#x}'])
 if options.aon_matrix in ('m0', 'all'):
     args.extend(['-global', 'k706-aon-gates.aon-m0-lab=on',
                  '-global', f'k706-aon-gates.aon-matrix-num={options.aon_num}'])
@@ -268,6 +375,72 @@ if options.aon_id and options.aon_id != 'off':
         args.extend(['-global', f'k706-aon-gates.id-{field}={setting}'])
 if options.adi_trace:
     args.extend(['-trace', 'enable=memory_region_ops_*'])
+
+
+EMMC_BOOT = 4 * 1024 * 1024
+EMMC_USER = 4 * 1024 * 1024 * 1024
+SYSDUMP_START = 2048
+
+
+def synthetic_gpt():
+    """Return primary and backup GPT data with one empty sysdumpdb partition."""
+    sectors = EMMC_USER // 512
+    # Fixed test identifiers, not values from a radio.
+    entry_data = uuid.UUID('0fc63daf-8483-4772-8e79-3d69d8477de4').bytes_le
+    entry_data += uuid.UUID(int=0x4b373036).bytes_le
+    entry_data += struct.pack('<QQQ', SYSDUMP_START, SYSDUMP_START + 20479, 0)
+    entry_data += 'sysdumpdb'.encode('utf-16-le').ljust(72, b'\0')
+    table = entry_data.ljust(128 * 128, b'\0')
+
+    def header(current, backup, table_lba):
+        fields = [b'EFI PART', 0x10000, 92, 0, 0, current, backup, 34, sectors - 34,
+                  uuid.UUID(int=0x4b373037).bytes_le, table_lba, 128, 128, zlib.crc32(table)]
+        raw = struct.pack('<8sIIIIQQQQ16sQIII', *fields)
+        fields[3] = zlib.crc32(raw)
+        return struct.pack('<8sIIIIQQQQ16sQIII', *fields).ljust(512, b'\0')
+
+    mbr = bytearray(512)
+    mbr[446:462] = struct.pack('<B3sB3sII', 0, b'\0\2\0', 0xee, b'\xff' * 3, 1, sectors - 1)
+    mbr[510:512] = b'\x55\xaa'
+    primary = bytes(mbr) + header(1, sectors - 1, 2) + table
+    backup = table + header(sectors - 1, 1, sectors - 33)
+    return primary, (sectors - 33) * 512, backup
+
+
+card_fd = None
+if options.emmc in ('blank', 'gpt'):
+    card_fd = os.memfd_create('emmc')
+    fds.append(card_fd)
+    # Layout used by the QEMU eMMC model: boot0, boot1, then the user area.
+    os.ftruncate(card_fd, 2 * EMMC_BOOT + EMMC_USER)
+    if options.emmc == 'gpt':
+        primary, backup_offset, backup = synthetic_gpt()
+        os.pwrite(card_fd, primary, 2 * EMMC_BOOT)
+        os.pwrite(card_fd, backup, 2 * EMMC_BOOT + backup_offset)
+    args.extend(['-drive', f'if=sd,index=0,format=raw,file=/proc/self/fd/{card_fd}'])
+
+
+def card_digest():
+    """Hash the allocated parts of the sparse card and their positions."""
+    digest = hashlib.sha256()
+    size = os.fstat(card_fd).st_size
+    offset = 0
+    while offset < size:
+        try:
+            start = os.lseek(card_fd, offset, os.SEEK_DATA)
+        except OSError:
+            break
+        offset = os.lseek(card_fd, start, os.SEEK_HOLE)
+        data = os.pread(card_fd, offset - start, start)
+        if any(data):
+            digest.update(start.to_bytes(8, 'little') + data)
+    return digest.digest()
+
+
+if card_fd is not None:
+    card_before = card_digest()
+if options.emmc:
+    print('Synthetic eMMC:', options.emmc, '(RAM only)')
 
 
 class AdiMonitor:
@@ -350,16 +523,44 @@ freq_events = []
 lpc_events = []
 matrix_events = []
 aon_matrix_events = []
+auto_gate_events = []
+gate1_events = []
+gate3_events = []
+rc_events = []
+v3_events = []
+i2c4_events = []
+v3gpio_events = []
+pwm_events = []
+storage_only = {}
 pin_records = bytearray()
 
 def collect():
     if options.tmr2:
         global timer_loads
         for line in proc.stderr:
+            if line.startswith((b'sprd-glb ', b'sprd-dsi: register', b'sprd-dpu: register')):
+                window, _, rest = line.decode(errors='replace').partition(': register ')
+                storage_only.setdefault(window.split()[-1], []).append(rest.split()[0])
             if line.startswith(b'PIN trace +') and len(pin_records) < 0xab8:
                 offset, data = line.split()[2:4]
                 pin_records.extend(int(offset, 16).to_bytes(4, 'little'))
                 pin_records.extend(int(data, 16).to_bytes(4, 'little'))
+            if line.startswith(b'V3PWM') and len(pwm_events) < 100:
+                pwm_events.append(line.strip().decode())
+            if line.startswith(b'V3GPIO ') and len(v3gpio_events) < 100:
+                v3gpio_events.append(line.strip().decode())
+            if line.startswith((b'I2C4', b'AP APB EB ')) and len(i2c4_events) < 80:
+                i2c4_events.append(line.strip().decode())
+            if line.startswith(b'V3REG ') and len(v3_events) < 128:
+                v3_events.append(line.strip().decode())
+            if line.startswith(b'RC100M ') and len(rc_events) < 3:
+                rc_events.append(line.strip().decode())
+            if line.startswith(b'AUTO_GATE3 ') and len(gate3_events) < 3:
+                gate3_events.append(line.strip().decode())
+            if line.startswith(b'AUTO_GATE1 ') and len(gate1_events) < 3:
+                gate1_events.append(line.strip().decode())
+            if line.startswith(b'AUTO_GATE0 ') and len(auto_gate_events) < 5:
+                auto_gate_events.append(line.strip().decode())
             if line.startswith(b'AON MTX ') and len(aon_matrix_events) < 37:
                 aon_matrix_events.append(line.strip().decode())
             if line.startswith(b'Top MTX ') and len(matrix_events) < 3:
@@ -439,9 +640,12 @@ reader = threading.Thread(target=collect,daemon=True)
 reader.start()
 try:
     command('qmp_capabilities')
-    if command('query-block'):
+    blocks = command('query-block')
+    if len(blocks) != (card_fd is not None):
         raise RuntimeError('Unexpected block device')
-    print('Block devices: []')
+    if blocks and blocks[0]['inserted']['image']['filename'] != f'/proc/self/fd/{card_fd}':
+        raise RuntimeError('Block device is not the synthetic card')
+    print('Block devices:', [block['device'] for block in blocks])
     print('Entry:',monitor('info registers').splitlines()[:4])
     print('First words:',monitor(f'xp /4wx {entry:#x}'))
     print('CPUs:',len(command('query-cpus-fast')))
@@ -477,7 +681,7 @@ try:
         match = re.search(r'X29=([0-9a-fA-F]+)', ' '.join(registers))
         fp = int(match[1], 16) if match else 0
         callers = []
-        for _ in range(7):
+        for _ in range(24 if options.emmc else 7):
             if not (0x80000000 <= fp <= 0x9ffffff0 and fp % 16 == 0):
                 break
             parent, link = read_words(fp, 2)
@@ -486,6 +690,13 @@ try:
                 break
             fp = parent
         print('Saved links:', callers)
+    if card_fd is not None:
+        header_offset = 2 * EMMC_BOOT + SYSDUMP_START * 512
+        header = os.pread(card_fd, 512, header_offset)
+        os.pwrite(card_fd, b'\0' * 512, header_offset)
+        other_changes = card_digest() != card_before
+        print('Dump header written by V3:', header.rstrip(b'\0').hex() or 'none')
+        print('Other eMMC changes:', other_changes)
     command('quit')
 finally:
     if proc.poll() is None and sys.exc_info()[0] is not None:
@@ -493,8 +704,10 @@ finally:
     proc.stdin.close()
     proc.wait(timeout=11)
     reader.join(timeout=1)
+    uart_log = os.pread(fds[2], 65536, 0)
     for fd in fds[1:3]:
-        print('UART bytes:',os.fstat(fd).st_size,os.pread(fd,320,0))
+        print('UART bytes:',os.fstat(fd).st_size,
+              os.pread(fd,8000,0).decode(errors='replace').replace('\r', '') if options.emmc else os.pread(fd,320,0))
     if options.tmr2:
         print('TMR2 loads:', timer_loads)
         if options.aon_id:
@@ -572,3 +785,174 @@ if options.aon_matrix:
     if aon_matrix_events != expected:
         raise RuntimeError('Unexpected AON matrix order or register value')
     print('Verified V3 AON matrix register pairs:', count)
+if options.auto_gate0:
+    expected = []
+    if options.auto_gate0 == 'on':
+        initial = options.gate0_initial
+        selected = initial | 0x80000804
+        released = selected & 0xffffeffd
+        expected = [f'AUTO_GATE0 read {initial:08x}', f'AUTO_GATE0 write {selected:08x}',
+                    f'AUTO_GATE0 read {selected:08x}', f'AUTO_GATE0 write {released:08x}']
+    print('AUTO_GATE_CTRL0 events:', auto_gate_events)
+    if auto_gate_events != expected:
+        raise RuntimeError('Unexpected AUTO_GATE_CTRL0 access order or value')
+    print('Verified V3 AUTO_GATE_CTRL0:', options.auto_gate0)
+if options.auto_gate1:
+    expected = []
+    if options.auto_gate1 == 'on':
+        initial = options.gate1_initial
+        final = (initial & 0x30) | 0x08
+        expected = [f'AUTO_GATE1 read {initial:08x}', f'AUTO_GATE1 write {final:08x}']
+    print('AUTO_GATE_CTRL1 events:', gate1_events)
+    if gate1_events != expected:
+        raise RuntimeError('Unexpected CTRL1 access sequence or value')
+    print('Verified V3 AUTO_GATE_CTRL1:', options.auto_gate1)
+if options.auto_gate3:
+    expected = []
+    if options.auto_gate3 == 'on':
+        expected = [f'AUTO_GATE3 read {options.gate3_initial:08x}',
+                    'AUTO_GATE3 write 00003fff']
+    print('AUTO_GATE_CTRL3 events:', gate3_events)
+    if gate3_events != expected:
+        raise RuntimeError('Unexpected CTRL3 read/write sequence')
+    print('Verified V3 AUTO_GATE_CTRL3:', options.auto_gate3)
+if options.rc100m:
+    expected = []
+    if options.rc100m == 'on':
+        initial = options.rc_initial
+        final = (initial & 0x1fffff80) | 1
+        expected = [f'RC100M read {initial:08x}', f'RC100M write {final:08x}']
+    print('RC100M_CFG events:', rc_events)
+    if rc_events != expected:
+        raise RuntimeError('Unexpected RC100M_CFG read/write sequence')
+    print('Verified V3 RC100M_CFG:', options.rc100m)
+if options.v3_stage is not None:
+    expected = []
+    ports = [(0x322a00a4, 7), (0x322a802c, 3), (0x7170003c, 3)]
+    for address, mask in ports[:options.v3_stage]:
+        word = options.dvfs_initial & mask
+        expected.extend([f'V3REG R {address:08x} {word:08x}',
+                         f'V3REG W {address:08x} {(word & 4) | 1:08x}'])
+    # Ordered stores and RMW pairs from the V3 instruction stream, not POR data.
+    sequence = [
+        (0x322a0128, None, 0x924924),
+        (0x322a0124, None, 0x924924),
+        (0x323c00d8, None, 0x362),
+        (0x323c00d4, None, 0x331),
+        (0x323c00d0, None, 0x2f1),
+        (0x323c00cc, None, 0x2b0),
+        (0x323c00c8, None, 0x270),
+        (0x322a82cc, 0, 0x0),
+        (0x322a00e8, 0, 0x110),
+        (0x322a8214, None, 0x2),
+        (0x322a8224, None, 0x1),
+        (0x327d022c, 0, 0x70),
+        (0x20200090, None, 0x3),
+    ]
+    for address, before, after in sequence[:max(0, options.v3_stage - 3)]:
+        if before is not None:
+            expected.append(f'V3REG R {address:08x} {before:08x}')
+        expected.append(f'V3REG W {address:08x} {after:08x}')
+    print('V3 DVFS events:', v3_events)
+    if v3_events != expected:
+        raise RuntimeError('Unexpected V3 DVFS transactions')
+    print('Verified DVFS pairs:', len(ports[:options.v3_stage]))
+    print('Verified V3 transactions:', len(expected))
+
+if options.i2c4:
+    port_events = []
+    for event in i2c4_events:
+        if event.startswith('AP APB EB '):
+            old, new = (int(event.split()[index], 16) for index in (4, 6))
+            if (old ^ new) & (1 << 13):
+                port_events.append('enable' if new & (1 << 13) else 'disable')
+        else:
+            port_events.append(event)
+    print('V3GPIO events:', v3gpio_events)
+    print('PWM events:', pwm_events)
+    # Windows shared with the Android profiles accept any access. Never count
+    # these registers as verified behaviour.
+    for window, offsets in storage_only.items():
+        print(f'Storage only, not verified: {window} {len(offsets)} registers:', ' '.join(offsets))
+    print('I2C4 trace:', port_events)
+    initialization = [
+        'enable', 'I2C4 +0x00 <- 00082002', 'I2C4 +0x20 <- 0033004c',
+        'I2C4 +0x24 <- 00000000', 'I2C4 +0x28 <- 00000068',
+        'I2C4 +0x2c <- 00000001', 'I2C4 +0x00 <- 00082006', 'disable',
+    ]
+    cycles = 3 if options.i2c4 == 'on' else 0
+    if options.v3_stage == 16:
+        assert port_events == (initialization * cycles if cycles else ['enable'])
+        print('Verified I2C4 initializations:', cycles)
+    else:
+        assert not port_events
+
+if options.v3gpio:
+    expected_gpio = [
+        'V3GPIO R 384 0000', 'V3GPIO W 384 1000',
+        'V3GPIO R 388 0000', 'V3GPIO W 388 0000',
+        'V3GPIO R 384 1000', 'V3GPIO W 384 3000',
+        'V3GPIO R 388 0000', 'V3GPIO W 388 0000',
+        'V3GPIO R 284 0000', 'V3GPIO W 284 0100',
+        'V3GPIO R 288 0000', 'V3GPIO W 288 0000',
+    ]
+    if card_fd is not None and options.v3gpio == 'on':
+        # With storage, V3 goes on to scan its keys and reads an undriven input.
+        if options.gpio_inputs:
+            levels = dict(item.split('=') for item in options.gpio_inputs.split(':'))
+            if set(levels) != {'88', '124', '125'}:
+                raise RuntimeError('This trace needs lines 88, 124 and 125')
+            bank7 = (levels['124'] == '1') << 12 | (levels['125'] == '1') << 13
+            bank5 = (levels['88'] == '1') << 8
+            scan = ['V3GPIO R 384 3000', f'V3GPIO R 380 {bank7:04x}'] * 2
+            scan += ['V3GPIO R 284 0100', f'V3GPIO R 280 {bank5:04x}']
+            # V3 repeats the scan up to ten times while no key is pressed.
+            expected_gpio += scan * (1 if '0' in levels.values() else 10)
+            if options.v3pwm == 'on':
+                # Panel power lines 46, 28, 86, 51 and 50; then a DATA read-modify-write
+                # of bank 3 while line 50 is still an undriven input.
+                expected_gpio += [
+                    'V3GPIO R 104 0000', 'V3GPIO W 104 4000', 'V3GPIO R 84 0000', 'V3GPIO W 84 1000',
+                    'V3GPIO R 284 0100', 'V3GPIO W 284 0140', 'V3GPIO R 184 0000', 'V3GPIO W 184 0008',
+                    'V3GPIO R 184 0008', 'V3GPIO W 184 000c', 'V3GPIO R 188 0000', 'V3GPIO W 188 0008',
+                    'V3GPIO unknown inputs +180 0004']
+        else:
+            expected_gpio += ['V3GPIO R 384 3000', 'V3GPIO unknown inputs +380 3000']
+    assert v3gpio_events == (expected_gpio if options.v3gpio == 'on' else [])
+    print('Verified GPIO transactions:', len(v3gpio_events))
+
+if options.emmc:
+    uart_text = uart_log.decode(errors='replace')
+    first_lines = b''.join(fault).decode(errors='replace')
+    if options.emmc == 'absent':
+        assert 'mmc_init: -17' in uart_text and 'mmc_init: 0' not in uart_text
+        assert 'FAR 0x8\n' in first_lines and 'ELR 0x9f029524' in first_lines
+    else:
+        assert 'mmc_init: 0,' in uart_text and 'mmc_init: -' not in uart_text
+        assert ('sysdumpdb: read header from sysdumpdb error' in uart_text) == (options.emmc == 'blank')
+        assert ('is_partition_ok : 1' in uart_text) == (options.emmc == 'gpt')
+        if options.gpio_inputs:
+            # Later keys win in V3: 88 and 124 select recovery over 125.
+            recovery = '0' in (levels['88'], levels['124'])
+            boot_mode = 3 if recovery else 17 if levels['125'] == '0' else 2
+            assert f'\nenter boot mode {boot_mode}\r' in uart_text
+            if options.v3pwm == 'on':
+                assert 'preset vcom-pwm power on. pwm_index=1  level=170' in uart_text
+                assert 'FAR 0x32070180\n' in first_lines and 'ELR 0x9f035538' in first_lines
+                assert pwm_events == [
+                    'V3PWMCLK R 1 0', 'V3PWMCLK W 1 1',
+                    'V3PWM W 20 0003', 'V3PWM W 24 00ff', 'V3PWM W 28 00aa',
+                    'V3PWM output 1 enable=0 duty=170/255 prescale=3 clock=26000000 Hz',
+                    'V3PWM W 30 ffff', 'V3PWM W 34 ffff', 'V3PWM W 38 0001',
+                    'V3PWM output 1 enable=1 duty=170/255 prescale=3 clock=26000000 Hz']
+                print('Verified V3 VCOM preset on PWM1: 170/255')
+            else:
+                assert 'FAR 0x3208023c\n' in first_lines and 'ELR 0x9f0040ac' in first_lines
+                assert not pwm_events
+            print('Verified V3 boot mode:', boot_mode)
+        else:
+            assert 'FAR 0x32070380\n' in first_lines and 'ELR 0x9f0356b8' in first_lines
+        # V3 stores its default flag (mini dump) when the header is empty.
+        flags = b'\0' * 8 + b'\4' if options.emmc == 'gpt' else b''
+        assert header == flags.ljust(512, b'\0') and not other_changes
+    print('Verified V3 eMMC case:', options.emmc)

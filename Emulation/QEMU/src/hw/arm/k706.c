@@ -103,8 +103,12 @@ struct K706MachineState {
     bool apcputs0;
     bool aon_tmr2;
     bool pin_trace;
+    bool v3_regs;
+    bool v3gpio;
+    bool v3pwm;
     bool ap_apb;
     bool i2c0;
+    bool i2c4;
     bool spl_scratch;
     DeviceState *ap_controller;
     bool el3;                   /* authored EL3 firmware (-bios); off for HVF/KVM */
@@ -473,6 +477,18 @@ static void k706_init(MachineState *machine)
         error_report("k706: el3=off runs no EL3 firmware; remove -bios");
         exit(1);
     }
+    if (kms->v3pwm && !kms->v3gpio) {
+        error_report("k706: v3pwm requires v3gpio=on");
+        exit(1);
+    }
+    if (kms->v3gpio && !kms->v3_regs) {
+        error_report("k706: v3gpio requires v3-regs=on");
+        exit(1);
+    }
+    if (kms->v3_regs && !kms->aon_tmr2) {
+        error_report("k706: v3-regs requires the timer lab");
+        exit(1);
+    }
     if (kms->pin_trace && !kms->aon_tmr2) {
         error_report("k706: pin-trace requires the TCG timer lab");
         exit(1);
@@ -570,6 +586,10 @@ static void k706_init(MachineState *machine)
         error_report("k706: i2c0 needs ap-apb=on");
         exit(1);
     }
+    if (kms->i2c4 && !kms->ap_apb) {
+        error_report("k706: i2c4 needs ap-apb=on");
+        exit(1);
+    }
     if (kms->ap_apb) {
         kms->ap_controller = sysbus_create_simple("k706-ap-apb", 0x71000000, NULL);
     }
@@ -581,10 +601,19 @@ static void k706_init(MachineState *machine)
                                         qdev_get_gpio_in_named(i2c, "ap-control", line));
         }
     }
+    if (kms->i2c4) {
+        DeviceState *i2c = sysbus_create_simple("k706-i2c4", 0x70700000,
+                                               qdev_get_gpio_in(kms->gic, 15));
+        for (int line = 0; line < 2; line++) {
+            qdev_connect_gpio_out_named(kms->ap_controller, "i2c4-control", line,
+                                        qdev_get_gpio_in_named(i2c, "ap-control", line));
+        }
+    }
     if (kms->aon_gates) {
         DeviceState *aon = qdev_new("k706-aon-gates");
         SysBusDevice *bus = SYS_BUS_DEVICE(aon);
 
+        qdev_prop_set_bit(aon, "v3gpio-present", kms->v3gpio);
         qdev_prop_set_bit(aon, "tmr2-present", kms->aon_tmr2);
         qdev_prop_set_bit(aon, "ts0-present", kms->apcputs0);
         qdev_prop_set_uint32(aon, "ts0-rate", K706_CNTFRQ_HZ);
@@ -592,6 +621,13 @@ static void k706_init(MachineState *machine)
         sysbus_mmio_map(bus, 0, 0x327d0000);
         if (kms->aon_tmr2) {
             sysbus_mmio_map(bus, 2, 0x32050040);
+            if (kms->v3gpio) {
+                sysbus_mmio_map(bus, 4, 0x32070000);
+            }
+            if (kms->v3pwm) {
+                sysbus_mmio_map(bus, 5, 0x32080238);
+                sysbus_mmio_map(bus, 6, 0x32260000);
+            }
             if (kms->pin_trace) {
                 sysbus_mmio_map(bus, 3, 0x32450000);
             }
@@ -600,10 +636,17 @@ static void k706_init(MachineState *machine)
             sysbus_mmio_map(bus, 1, 0x32610000);
         }
     }
+    if (kms->v3_regs) {
+        DeviceState *regs = qdev_new("k706-v3-regs");
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(regs), &error_fatal);
+    }
     k706_create_glb(K706_PMU_APB, K706_PMU_APB_SIZE, "pmu-apb", true);
     k706_create_glb(K706_MM_AHB, K706_MM_AHB_SIZE, "mm-ahb", false);
     k706_create_glb(K706_AP_AHB, K706_AP_AHB_SIZE, "ap-ahb", false);
-    k706_create_glb(K706_AON_PWM, K706_AON_PWM_SIZE, "aon-pwm", false);
+    if (!kms->v3pwm) {
+        /* Android profiles: storage only. The V3 lab maps a checked model. */
+        k706_create_glb(K706_AON_PWM, K706_AON_PWM_SIZE, "aon-pwm", false);
+    }
     k706_create_display(kms, sysmem);
     k706_create_sprd_uart(kms, K706_UART0, K706_SPI_UART0, serial_hd(0));
     k706_create_sprd_uart(kms, K706_UART1, K706_SPI_UART1, serial_hd(1));
@@ -670,6 +713,36 @@ static void k706_set_aon_gates(Object *obj, bool value, Error **errp)
     K706_MACHINE(obj)->aon_gates = value;
 }
 
+static bool k706_get_v3gpio(Object *obj, Error **errp)
+{
+    return K706_MACHINE(obj)->v3gpio;
+}
+
+static void k706_set_v3gpio(Object *obj, bool value, Error **errp)
+{
+    K706_MACHINE(obj)->v3gpio = value;
+}
+
+static bool k706_get_v3pwm(Object *obj, Error **errp)
+{
+    return K706_MACHINE(obj)->v3pwm;
+}
+
+static void k706_set_v3pwm(Object *obj, bool value, Error **errp)
+{
+    K706_MACHINE(obj)->v3pwm = value;
+}
+
+static bool k706_get_v3_regs(Object *obj, Error **errp)
+{
+    return K706_MACHINE(obj)->v3_regs;
+}
+
+static void k706_set_v3_regs(Object *obj, bool value, Error **errp)
+{
+    K706_MACHINE(obj)->v3_regs = value;
+}
+
 static bool k706_get_pin_trace(Object *obj, Error **errp)
 {
     return K706_MACHINE(obj)->pin_trace;
@@ -715,9 +788,19 @@ static bool k706_get_i2c0(Object *obj, Error **errp)
     return K706_MACHINE(obj)->i2c0;
 }
 
+static bool k706_get_i2c4(Object *obj, Error **errp)
+{
+    return K706_MACHINE(obj)->i2c4;
+}
+
 static void k706_set_i2c0(Object *obj, bool value, Error **errp)
 {
     K706_MACHINE(obj)->i2c0 = value;
+}
+
+static void k706_set_i2c4(Object *obj, bool value, Error **errp)
+{
+    K706_MACHINE(obj)->i2c4 = value;
 }
 
 static bool k706_get_spl_scratch(Object *obj, Error **errp)
@@ -778,9 +861,22 @@ static void k706_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_bool(oc, "i2c0", k706_get_i2c0, k706_set_i2c0);
     object_class_property_set_description(oc, "i2c0",
         "SharkL5Pro I2C0 polling master; empty bus, requires ap-apb=on");
+    object_class_property_add_bool(oc, "i2c4", k706_get_i2c4, k706_set_i2c4);
+    object_class_property_set_description(oc, "i2c4",
+        "SharkL5Pro I2C4 polling master; empty bus, requires ap-apb=on");
     object_class_property_add_bool(oc, "ap-apb", k706_get_ap_apb, k706_set_ap_apb);
     object_class_property_set_description(oc, "ap-apb",
         "AP EB/RST with UART0-2 gates and resets; synthetic all-off baseline");
+    object_class_property_add_bool(oc, "v3gpio", k706_get_v3gpio, k706_set_v3gpio);
+    object_class_property_set_description(oc, "v3gpio",
+        "V3 lab digital GPIO banks, no external input levels");
+    object_class_property_add_bool(oc, "v3pwm", k706_get_v3pwm, k706_set_v3pwm);
+    object_class_property_set_description(oc, "v3pwm",
+        "V3 lab PWM0-3 with clock selectors, digital state only");
+    object_class_property_add_bool(oc, "v3-regs", k706_get_v3_regs,
+                                   k706_set_v3_regs);
+    object_class_property_set_description(oc, "v3-regs",
+        "Opt-in V3 register probes; no KVM or physical clock effects");
     object_class_property_add_bool(oc, "pin-trace", k706_get_pin_trace,
                                    k706_set_pin_trace);
     object_class_property_set_description(oc, "pin-trace",

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* K706 SharkL5Pro I2C0: R8P0 polling master, not a DMA or wire model.
+/* K706 SharkL5Pro I2C0 and I2C4: R8P0 polling master, not a DMA or wire model.
  * Register contract: U-Boot sprd_i2c_v3.c and Linux i2c-sprd.c.
  * No built-in responder: address and data ACKs come from QEMU I2CBus.
  */
@@ -14,6 +14,7 @@
 #include "migration/vmstate.h"
 
 #define TYPE_K706_I2C "k706-i2c0"
+#define TYPE_K706_I2C4 "k706-i2c4"
 OBJECT_DECLARE_SIMPLE_TYPE(K706I2C, K706_I2C)
 
 enum {
@@ -32,6 +33,7 @@ struct K706I2C {
     QEMUTimer *tick;
     Fifo8 tx, rx;
     uint32_t ctl, addr, count, dvd0, dvd1, sta0, flags, left;
+    unsigned port;
     bool gated, reset, addressing, held;
 };
 
@@ -76,7 +78,7 @@ static void ap_control(void *opaque, int line, int level)
     if (line == 0) {
         s->gated = !level;
         if (s->gated && ((s->flags & BUSY) || s->held)) {
-            qemu_log_mask(LOG_GUEST_ERROR, "I2C0: clock lost during transfer\n");
+            qemu_log_mask(LOG_GUEST_ERROR, "I2C%u: clock lost during transfer\n", s->port);
             cancel(s);
         }
     } else {
@@ -112,7 +114,7 @@ static void finish(K706I2C *s, bool failed)
         fifo8_reset(&s->tx);
     }
     s->flags = DONE | (failed ? NACK : 0);
-    qemu_log_mask(LOG_UNIMP, "I2C0 addr=%02x %s count=%u %s\n", s->addr >> 1,
+    qemu_log_mask(LOG_UNIMP, "I2C%u addr=%02x %s count=%u %s\n", s->port, s->addr >> 1,
                   (s->ctl & READ_MODE) ? "read" : "write", s->count,
                   failed ? "NACK" : (s->held ? "ACK hold" : "ACK stop"));
     update_irq(s);
@@ -162,7 +164,7 @@ static bool accepts(void *opaque, hwaddr reg, unsigned size,
                  (reg <= STATUS || (reg >= DVD0 && reg <= RST)) &&
                  !(write && reg == RX) && !(!write && (reg == TX || reg == RST));
     if (!valid) {
-        qemu_log_mask(LOG_GUEST_ERROR, "I2C0 blocked %s +0x%02x gate=%d reset=%d\n",
+        qemu_log_mask(LOG_GUEST_ERROR, "I2C%u blocked %s +0x%02x gate=%d reset=%d\n", s->port,
                       write ? "write" : "read", (unsigned)reg, !s->gated, s->reset);
     }
     return valid;
@@ -215,7 +217,7 @@ static MemTxResult write_reg(void *opaque, hwaddr reg, uint64_t value,
     case CTL:
         /* Standard polling only. Never report completion for DMA or HS. */
         if ((v & ~0x1ff1cfU) || ((v & START) && !(v & ENABLE))) {
-            qemu_log_mask(LOG_GUEST_ERROR, "I2C0 unsupported CTL %08x\n", v);
+            qemu_log_mask(LOG_GUEST_ERROR, "I2C%u unsupported CTL %08x\n", s->port, v);
             return MEMTX_ERROR;
         }
         if (!(v & ENABLE) || ((s->flags & BUSY) && !(v & START))) {
@@ -258,7 +260,7 @@ static MemTxResult write_reg(void *opaque, hwaddr reg, uint64_t value,
     default: return MEMTX_ERROR;
     }
     if (reg != TX && reg != STATUS) {
-        qemu_log_mask(LOG_UNIMP, "I2C0 +0x%02x <- %08x\n", (unsigned)reg, v);
+        qemu_log_mask(LOG_UNIMP, "I2C%u +0x%02x <- %08x\n", s->port, (unsigned)reg, v);
     }
     update_irq(s);
     return MEMTX_OK;
@@ -275,12 +277,13 @@ static const MemoryRegionOps i2c0_ops = {
 static void i2c0_init(Object *obj)
 {
     K706I2C *s = K706_I2C(obj);
+    s->port = object_dynamic_cast(obj, TYPE_K706_I2C4) ? 4 : 0;
     s->gated = true;
-    memory_region_init_io(&s->mmio, obj, &i2c0_ops, s, TYPE_K706_I2C, 0x100);
+    memory_region_init_io(&s->mmio, obj, &i2c0_ops, s, object_get_typename(obj), 0x100);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->mmio);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
     qdev_init_gpio_in_named(DEVICE(obj), ap_control, "ap-control", 2);
-    s->bus = i2c_init_bus(DEVICE(obj), "k706-i2c0");
+    s->bus = i2c_init_bus(DEVICE(obj), object_get_typename(obj));
     s->tick = timer_new_ns(QEMU_CLOCK_VIRTUAL, byte_tick, s);
     fifo8_create(&s->rx, DEPTH);
     fifo8_create(&s->tx, DEPTH);
@@ -316,9 +319,16 @@ static const TypeInfo i2c0_info = {
     .class_init = i2c0_class_init,
 };
 
+/* Same polling engine, independent bus, IRQ, FIFOs and virtual timer. */
+static const TypeInfo i2c4_info = {
+    .name = TYPE_K706_I2C4,
+    .parent = TYPE_K706_I2C,
+};
+
 static void i2c0_register(void)
 {
     type_register_static(&i2c0_info);
+    type_register_static(&i2c4_info);
 }
 
 type_init(i2c0_register)
