@@ -16,7 +16,11 @@ parser.add_argument('--ts0', action='store_true', help='Check APCPUTS0 and AON i
 parser.add_argument('--ap-apb', action='store_true', help='Include AP APB EB/RST and UART tests')
 parser.add_argument('--i2c0', action='store_true', help='I2C0 virtual-clock suite with RAM-only EEPROM')
 parser.add_argument('--tmr2', action='store_true', help='Use the R4P0 build; alone for timer QTest')
+parser.add_argument('--efuse', action='store_true',
+                    help='Use SC2730 build; run alone for virtual-clock eFuse and timer tests')
 options = parser.parse_args()
+if options.efuse:
+    options.tmr2 = True
 if options.ap_apb:
     options.ts0 = True
 if not __debug__ or list(Path('.').glob('*/vm.pid')):
@@ -51,6 +55,10 @@ if options.tmr2:
     args[args.index('-machine') + 1] += ',aon-tmr2=on'
     if timer_clock:
         args[args.index('tcg')] = 'qtest'
+if options.efuse:
+    args[4] = 'efuse/qemu-efuse'
+    args[args.index('-machine') + 1] += ',pmic-reset=on'
+    args.extend(['-global', 'sprd-adi.efs-lab=on'])
 proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE)
 try:
@@ -82,6 +90,66 @@ def access(offset, value=None):
     assert reply and reply[0]==b'OK', (line, reply)
     if value is None:
         return int(reply[1], 0)
+
+
+def test_efuse():
+    def step(ns):
+        client.sendall(f'clock_step {ns}\n'.encode())
+        assert stream.readline().startswith(b'OK')
+
+    def write(reg, value):
+        access(0x32120000 - BASE + reg, value)
+
+    def read(reg):
+        access(0x32100028 - BASE, 0x32120000 + reg)
+        value = access(0x3210002c - BASE)
+        assert value >> 16 == reg >> 2, (reg, value)
+        return value & 0xffff
+
+    power, data, index, mode, status = 0x1808, 0x304, 0x30c, 0x310, 0x314
+    write(index, 7)
+    write(mode, 2)
+    assert read(index) == read(status) == read(data) == 0
+    write(power, 0x40)
+    write(mode, 4)
+    write(mode, 2)
+    step(999999)
+    assert read(status) == 0
+    step(1)
+    assert read(status) == 4
+    write(index, 32)
+    write(status, 0x14)
+    write(data, 0xffff)
+    write(mode, 1)
+    assert read(index) == read(data) == read(mode) == 0
+    assert read(status) == 4
+    for block in range(32):
+        write(index, block)
+        write(mode, 2)
+        assert read(mode) == 0 and read(status) == 2
+        if block == 7:
+            write(index, 17)
+            write(mode, 4)
+            write(mode, 2)
+        step(499999)
+        assert read(index) == block and read(status) == 2 and read(data) == 0
+        step(1)
+        assert read(status) == 0x14 and read(data) == (0xa500 | block)
+        write(mode, 4)
+        assert read(status) == 4
+
+    write(mode, 2)
+    step(1000)
+    write(power, 0)
+    step(500000)
+    assert read(status) == read(index) == read(data) == 0
+    write(power, 0x40)
+    step(1000000)
+    write(mode, 2)
+    assert read(status) == 2
+    qmp('system_reset')
+    step(1000000)
+    assert read(power) == read(status) == read(index) == read(data) == 0
 
 
 def test_tmr2():
@@ -355,6 +423,8 @@ try:
     if timer_clock:
         qmp('cont')
         test_tmr2()
+        if options.efuse:
+            test_efuse()
     if options.i2c0:
         qmp('cont')  # qtest accelerator: virtual clock only, no guest CPU
         test_i2c0()
@@ -424,3 +494,8 @@ if timer_clock:
     assert 'AON TMR2: unsupported read +0x4' in errors
     assert 'AON TMR2: unsupported write +0x10' in errors
     print('PASS: R4P0 26 MHz timing, 32-bit load, one-shot, gates, resets, invalid accesses')
+
+if options.efuse and timer_clock:
+    assert errors.count('SC2730 eFuse: disabled') == 2
+    assert errors.count('SC2730 eFuse: rejected write') == 7
+    print('PASS: SC2730 32 blocks, ADI echo, deadlines, rejected writes, abort and reset')

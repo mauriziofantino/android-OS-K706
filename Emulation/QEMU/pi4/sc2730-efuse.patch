@@ -1,0 +1,233 @@
+--- a/include/hw/misc/sprd_adi.h
++++ b/include/hw/misc/sprd_adi.h
+@@ -29,6 +29,11 @@
+     uint32_t ctrl[SPRD_ADI_CTRL_SIZE / 4];  /* controller registers: plain storage */
+     uint16_t pmic[SPRD_ADI_PMIC_REGS];      /* 16-bit PMIC registers of the slave window */
+     uint32_t rd_data;                       /* REG_ADI_RD_DATA after the last RD_CMD */
++    /* Optional SC2730 read-only fixture. No physical OTP backing. */
++    bool efs_present;
++    bool efs_no_standby;
++    bool efs_no_data;
++    int64_t efs_deadline;
+     bool wdg_unlocked;
+     uint32_t guest_resets;                  /* resets requested by the PMIC watchdog */
+     uint32_t last_mode;                     /* RST_STATUS bits 7:4 at the last request */
+--- a/sprd_adi.c
++++ b/sprd_adi.c
+@@ -17,10 +17,10 @@
+  * priorities, GSSI configuration, hardware channel addresses and enables) is plain storage.
+  *
+  * PMIC: a 16-bit register file. The watchdog (LOAD_LOW +0x0, LOAD_HIGH +0x4, CTRL +0x8, LOCK +0x20 from
+- * 0x40) is its only behaviour: with its interface and work clocks on (MODULE_EN and CLK_EN bit 2) and
++ * 0x40) is its default behaviour: with its interface and work clocks on (MODULE_EN and CLK_EN bit 2) and
+  * unlocked with 0xe551, CTRL with RUN (bit 1) and RST (bit 3) starts a countdown of LOAD ticks at
+  * 32768 Hz, and at zero the PMIC resets the system: a guest reset request. RST_STATUS (reboot mode in
+- * bits 7:4) survives it, as in the PMIC. Regulators, RTC, fuel gauge, thermal sensor and every other PMIC
++ * bits 7:4) survives it, as in the PMIC. Regulators, RTC, fuel gauge, thermal sensor and other PMIC
+  * function are not modelled: the derived device tree keeps pmic@0 and its children disabled.
+  *
+  * Copyright (c) 2026 K706 NEXT Engineering
+@@ -29,6 +29,7 @@
+
+ #include "qemu/osdep.h"
+ #include "hw/misc/sprd_adi.h"
++#include "hw/core/qdev-properties.h"
+ #include "migration/vmstate.h"
+ #include "qemu/host-utils.h"
+ #include "qemu/log.h"
+@@ -56,8 +57,85 @@
+ #define WDG_UNLOCK_KEY      0xe551
+ #define WDG_HZ              32768
+
++/* SC2730 polling path only. The 2 ms delays in V3 are software waits,
++ * not measured hardware latencies. Use separate, synthetic lab intervals.
++ * These registers share the existing PMIC array and ADI address echo.
++ */
++#define EFS_EN         (1u << 6)
++#define EFS_BASE       0x300
++#define EFS_DATA       0x304
++#define EFS_INDEX      0x30c
++#define EFS_MODE       0x310
++#define EFS_STATUS     0x314
++#define EFS_START      (1u << 1)
++#define EFS_CLEAR      (1u << 2)
++#define EFS_BUSY       (1u << 1)
++#define EFS_STANDBY    (1u << 2)
++#define EFS_DONE       (1u << 4)
++#define EFS_WAKE_NS    1000000
++#define EFS_READ_NS    500000
++
++static void efs_power(SPRDADIState *s, bool on)
++{
++    s->pmic[EFS_DATA / 4] = 0;
++    s->pmic[EFS_INDEX / 4] = 0;
++    s->pmic[EFS_STATUS / 4] = 0;
++    s->efs_deadline = on && !s->efs_no_standby ?
++        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + EFS_WAKE_NS : 0;
++}
++
++/* No IRQ: update at transaction time, never by counting guest polls. */
++static void efs_sync(SPRDADIState *s)
++{
++    uint16_t *status = &s->pmic[EFS_STATUS / 4];
++
++    if (!s->efs_deadline ||
++        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < s->efs_deadline) {
++        return;
++    }
++    s->efs_deadline = 0;
++    if (*status & EFS_BUSY) {
++        /* Distinct deterministic test words, not factory trim values. */
++        s->pmic[EFS_DATA / 4] = 0xa500 | (s->pmic[EFS_INDEX / 4] & 31);
++        *status = EFS_STANDBY | EFS_DONE;
++    } else {
++        *status = EFS_STANDBY;
++    }
++}
++
++static void efs_write(SPRDADIState *s, uint32_t reg, uint16_t value)
++{
++    uint16_t *status = &s->pmic[EFS_STATUS / 4];
++
++    efs_sync(s);
++    if (!(s->pmic[PMIC_MODULE_EN / 4] & EFS_EN)) {
++        qemu_log_mask(LOG_GUEST_ERROR, "SC2730 eFuse: disabled\n");
++        return;
++    }
++    if (reg == EFS_MODE && value == EFS_CLEAR) {
++        *status &= ~EFS_DONE;
++        return;
++    }
++    if (*status == EFS_STANDBY && reg == EFS_INDEX && value < 32) {
++        s->pmic[EFS_INDEX / 4] = value;
++        return;
++    }
++    if (*status == EFS_STANDBY && reg == EFS_MODE && value == EFS_START) {
++        *status = EFS_BUSY;
++        s->pmic[EFS_DATA / 4] = 0;
++        s->efs_deadline = s->efs_no_data ? 0 :
++            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + EFS_READ_NS;
++        return;
++    }
++    /* Includes programming, data/status writes and conflicting commands. */
++    qemu_log_mask(LOG_GUEST_ERROR, "SC2730 eFuse: rejected write at 0x%x\n", reg);
++}
++
+ static uint16_t sprd_adi_pmic(SPRDADIState *s, uint32_t reg)
+ {
++    if (s->efs_present && reg >= EFS_BASE && reg < EFS_BASE + 0x40) {
++        efs_sync(s);
++    }
+     return s->pmic[(reg % SPRD_ADI_SLAVE_SIZE) / 4];
+ }
+
+@@ -93,6 +171,15 @@
+
+ static void sprd_adi_pmic_write(SPRDADIState *s, uint32_t reg, uint16_t value)
+ {
++    if (s->efs_present) {
++        if (reg >= EFS_BASE && reg < EFS_BASE + 0x40) {
++            efs_write(s, reg, value);
++            return;
++        }
++        if (reg == PMIC_MODULE_EN && ((s->pmic[reg / 4] ^ value) & EFS_EN)) {
++            efs_power(s, value & EFS_EN);
++        }
++    }
+     s->pmic[reg / 4] = value;
+     switch (reg) {
+     case PMIC_WDG_LOCK:
+@@ -177,6 +264,7 @@
+     memset(s->ctrl, 0, sizeof(s->ctrl));
+     memset(s->pmic, 0, sizeof(s->pmic));
+     s->pmic[PMIC_RST_STATUS / 4] = status;      /* the PMIC keeps the reboot mode */
++    s->efs_deadline = 0;
+     s->rd_data = 0;
+     s->wdg_unlocked = false;
+ }
+@@ -197,7 +285,7 @@
+
+ static const VMStateDescription vmstate_sprd_adi = {
+     .name = TYPE_SPRD_ADI,
+-    .version_id = 1,
++    .version_id = 2,
+     .minimum_version_id = 1,
+     .fields = (const VMStateField[]) {
+         VMSTATE_UINT32_ARRAY(ctrl, SPRDADIState, SPRD_ADI_CTRL_SIZE / 4),
+@@ -207,14 +295,22 @@
+         VMSTATE_TIMER_PTR(wdg_timer, SPRDADIState),
+         VMSTATE_UINT32(guest_resets, SPRDADIState),
+         VMSTATE_UINT32(last_mode, SPRDADIState),
++        VMSTATE_INT64_V(efs_deadline, SPRDADIState, 2),
+         VMSTATE_END_OF_LIST()
+     }
+ };
+
++static const Property adi_properties[] = {
++    DEFINE_PROP_BOOL("efs-lab", SPRDADIState, efs_present, false),
++    DEFINE_PROP_BOOL("efs-no-standby", SPRDADIState, efs_no_standby, false),
++    DEFINE_PROP_BOOL("efs-no-data", SPRDADIState, efs_no_data, false),
++};
++
+ static void sprd_adi_class_init(ObjectClass *oc, const void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(oc);
+
++    device_class_set_props(dc, adi_properties);
+     dc->vmsd = &vmstate_sprd_adi;
+     device_class_set_legacy_reset(dc, sprd_adi_reset);
+ }
+--- a/build.py
++++ b/build.py
+@@ -48,18 +48,18 @@
+ extra = []
+ def build_one(row, source):
+     cmd = shlex.split(row['command'])
+-    if source.parent == home/'tmr2':
++    if source.parent == home/'efuse':
+         obj = source.with_suffix('.o')
+     else:
+         obj = work / (source.name+'.o')
+-    if source.parent != home/'tmr2' and obj.exists() and obj.stat().st_mtime > max(source.stat().st_mtime,(work/'config-host.h').stat().st_mtime):
++    if source.parent != home/'efuse' and obj.exists() and obj.stat().st_mtime > max(source.stat().st_mtime,(work/'config-host.h').stat().st_mtime):
+         return str(obj)
+-    if obj.parent != home/'tmr2':
++    if obj.parent != home/'efuse':
+         raise RuntimeError(f'Unexpected stale object: {obj}')
+     for flag in ['-o','-MQ','-MF']:
+         cmd[cmd.index(flag)+1] = str(obj) + ('.d' if flag=='-MF' else '')
+     cmd[cmd.index('-c')+1] = str(source)
+-    cmd[1:1] = ['-iquote',str(home/'tmr2/include'),'-iquote',str(work),'-iquote',str(objects/'include'),'-I'+str(objects/'include'),'-I'+str(headers),'-I'+str(headers/'virgl'),'-I'+str(headers/'libdrm'),'-I'+str(build/'ui')]
++    cmd[1:1] = ['-iquote',str(home/'efuse/include'),'-iquote',str(work),'-iquote',str(objects/'include'),'-I'+str(objects/'include'),'-I'+str(headers),'-I'+str(headers/'virgl'),'-I'+str(headers/'libdrm'),'-I'+str(build/'ui')]
+     cmd.extend(['-iquote',str((build/row['file']).resolve().parent),'-g0','-O1'])
+     print(source.name,flush=True)
+     subprocess.run(cmd,cwd=build,check=True)
+@@ -83,14 +83,14 @@
+ for name in ['qapi-types-ui.c','qapi-visit-ui.c','qapi-introspect.c']:
+     row, = [r for r in rows if r['file'].endswith('qapi/'+name) and r['output'].startswith('libqemuutil')]
+     extra.append(build_one(row,build/'qapi'/name))
+-extra.append(build_one(lookup('sprd_glb.c'), home/'tmr2/sprd_i2c.c'))
++extra.append(build_one(lookup('sprd_glb.c'), home/'efuse/sprd_i2c.c'))
+ for obj in objects.glob('*.o'):
+     if obj.stem=='sprd_adi':
+-        extra.append(str(obj))
++        extra.append(build_one(lookup('sprd_glb.c'), home/'efuse/sprd_adi.c'))
+         continue
+     row = lookup(obj.stem+'.c')
+     if obj.stem in ('k706', 'sprd_glb', 'sprd_uart'):
+-        obj = build_one(row,home/'tmr2'/(obj.stem+'.c'))
++        obj = build_one(row,home/'efuse'/(obj.stem+'.c'))
+     if row['file'].endswith('/sprd_dpu.c'):
+         obj = build_one(row,home/'v3d140/dpu.c')
+     argv[argv.index(row['output'])] = str(obj)
+@@ -100,8 +100,8 @@
+     source = (build/row['file']).resolve()
+     if source.is_file() and (re.search(r'CONFIG_OPENGL|CONFIG_GBM|VIRGL_VERSION|HAVE_DRM_H',source.read_text(errors='ignore')) or str(source).endswith('/ui/console.c') or source.name in ('display-surface.c','virtio-gpu.c','virtio-gpu-base.c')):
+         argv[argv.index(row['output'])] = build_one(row,source)
+-argv[argv.index('-o')+1] = str(home/'tmr2/qemu-tmr2')
++argv[argv.index('-o')+1] = str(home/'efuse/qemu-efuse')
+ argv[1:1] = extra
+ argv.extend([str(home/'v3d140/gpu.o'),'-L'+str(libs),'-L'+str(home/'K13-gpu/runtime/usr/lib/aarch64-linux-gnu'),'-Wl,-rpath,'+os.environ['LD_LIBRARY_PATH'],'-lvirglrenderer','-lepoxy','-lGLESv2','-l:libEGL.so.1','-l:libgbm.so.1','-l:libdrm.so.2'])
+ subprocess.run(argv,cwd=build,check=True)
+-subprocess.run([home/'tmr2/qemu-tmr2','--version'],check=True)
++subprocess.run([home/'efuse/qemu-efuse','--version'],check=True)

@@ -27,7 +27,16 @@ parser.add_argument('--i2c0', action='store_true', help='Enable AP APB and empty
 parser.add_argument('--chipram', choices=['empty', '2+4', '4+2', '3+3', '6'],
                     help='SPL lab only: no handoff or synthetic rank sizes in GiB; requires --ts0')
 parser.add_argument('--tmr2', action='store_true', help='Enable the AON R4P0 polling timer in the SPL lab')
+parser.add_argument('--adi-trace', action='store_true',
+                    help='Monitor SC2730 read-handshake traffic in the timer lab')
+parser.add_argument('--efuse', choices=['synthetic', 'off', 'no-standby', 'no-data'],
+                    help='Use isolated SC2730 build with ADI tracing; off is a control')
 options = parser.parse_args()
+if options.efuse:
+    options.tmr2 = True
+    options.adi_trace = True
+if options.adi_trace and not options.tmr2:
+    parser.error('--adi-trace requires --tmr2')
 if options.tmr2 and not options.chipram:
     parser.error('--tmr2 requires --chipram')
 if options.chipram:
@@ -56,6 +65,8 @@ if options.i2c0:
     program = 'i2c0/qemu-i2c0'
 if options.chipram:
     program = 'tmr2/qemu-tmr2' if options.tmr2 else 'chipram/qemu-chipram'
+    if options.efuse:
+        program = 'efuse/qemu-efuse'
 if run_spl:
     boot0 = sys.stdin.buffer.read(4194305)
     digest = hashlib.sha256(boot0).hexdigest()
@@ -111,6 +122,11 @@ if options.chipram:
     args[2] += ',spl-scratch=on'
     if options.tmr2:
         args[2] += ',aon-tmr2=on'
+        if options.efuse and options.efuse != 'off':
+            args.extend(['-global', 'sprd-adi.efs-lab=on'])
+            if options.efuse != 'synthetic':
+                args.extend(['-global', 'sprd-adi.efs-' + options.efuse + '=on'])
+            print('SC2730 synthetic read-only fixture:', options.efuse)
     pos = args.index('-m')
     del args[pos:pos + 2]
     args[2] += ',memory-backend=ddr'
@@ -129,6 +145,63 @@ if run_spl:
             target.write(data)
         os.lseek(fd, 0, 0)
         args.extend(['-device', f'loader,file=/proc/self/fd/{fd},addr={addr:#x},force-raw=on'])
+if options.adi_trace:
+    args.extend(['-trace', 'enable=memory_region_ops_*'])
+
+
+class AdiMonitor:
+    """Summarize PMIC control/status only. Never log OTP payloads."""
+
+    def __init__(self):
+        self.polls = 0
+        self.ready = 0
+        self.unexpected = 0
+        self.done = 0
+        self.pending = None
+        self.events = []
+        self.index_writes = 0
+        self.data_reads = 0
+        self.data_replies = 0
+        self.data_echo_errors = 0
+
+    def observe(self, line):
+        if b"name 'sprd-adi'" not in line:
+            return
+        parts = line.split()
+        if len(parts) < 9 or parts[5] != b'addr' or parts[7] != b'value':
+            return
+        op = parts[0]
+        addr = int(parts[6], 16)
+        value = int(parts[8], 16)
+        if op == b'memory_region_ops_write':
+            if addr == 0x32100028:
+                self.pending = value
+                if value == 0x32120304:
+                    self.data_reads += 1
+            elif addr == 0x3212030c:
+                self.index_writes += 1
+            elif addr in (0x32121808, 0x32120310) and len(self.events) < 16:
+                self.events.append((self.polls, hex(addr), hex(value)))
+        elif addr == 0x3210002c and self.pending == 0x32120304:
+            self.data_replies += 1
+            self.data_echo_errors += (value >> 16) != 0xc1
+            self.pending = None
+        elif addr == 0x3210002c and self.pending == 0x32120314:
+            self.polls += 1
+            self.ready += bool(value & 4)
+            self.done += bool(value & 16)
+            self.unexpected += (value >> 16) != 0xc5
+            self.pending = None
+
+    def report(self):
+        print('ADI writes (poll count, register, value):', self.events)
+        print('ADI status polls, standby, done, echo errors:',
+              self.polls, self.ready, self.done, self.unexpected)
+        print('ADI block selections and data requests:', self.index_writes, self.data_reads)
+        print('ADI data responses and echo errors:', self.data_replies, self.data_echo_errors)
+
+
+adi = AdiMonitor()
 trace = bytearray()
 fault = []
 timer_loads = 0
@@ -137,6 +210,9 @@ def collect():
     if options.tmr2:
         global timer_loads
         for line in proc.stderr:
+            if options.adi_trace and line.startswith(b'memory_region_ops_'):
+                adi.observe(line)
+                continue
             if line.startswith(b'AON TMR2 +0x00 <-'):
                 timer_loads += 1
             if len(trace) < 131072:
@@ -220,7 +296,7 @@ try:
         print('Descriptor and mirror initially zero')
     command('cont')
     if options.tmr2:
-        for _ in range(36):
+        for _ in range(50 if options.adi_trace else 36):
             time.sleep(0.15)
             if fault:
                 break
@@ -259,10 +335,13 @@ finally:
     reader.join(timeout=1)
     for fd in fds[1:3]:
         print('UART bytes:',os.fstat(fd).st_size,os.pread(fd,320,0))
-    for fd in fds:
-        os.close(fd)
     if options.tmr2:
         print('TMR2 loads:', timer_loads)
+        if options.adi_trace:
+            adi.report()
+            print('PMIC line-160 warnings:', os.pread(fds[2], 4096, 0).count(b'pmic_efuse.c line 160'))
+    for fd in fds:
+        os.close(fd)
     print('Trace sample:',len(trace))
     if proc.returncode:
         print(trace[:512].decode(errors='replace'))

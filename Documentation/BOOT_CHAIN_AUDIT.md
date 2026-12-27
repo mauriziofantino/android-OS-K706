@@ -389,3 +389,104 @@ ADI, with a 3000-tick timeout. Saved links included 0x9f02e5b8; the outer
 caller changed between samples. The archived V3 log contains six shutdown
 flag messages but no matching line-160 warning. Check ADI/PMIC transaction
 semantics before attributing a cause. No forced ready bits or delay bypass.
+
+## SC2730 eFuse status bit 2 investigation | 2026-12-27
+
+The V3 runtime DT identifies the ADI PMIC as SC2730 and its eFuse node at
+0x300. The [reference PMIC driver](https://github.com/copslock/sprd_bsp_bootloader_u-boot15/blob/5b7db755595e98828727cbac83bc2d5aaa926421/drivers/misc/pmic_efuse.c)
+names STATUS[2] `BIT_STANDBY_BUSY`, but its SC2730 path tests the inverted
+value. V3 at 0x9f02e5b8 likewise loops while bit 2 is **zero**. This is the
+pre-read condition, distinct from STATUS[4] (normal read complete). The
+MODE_CTRL write of 4 at 0x32120310 clears a read flag; it is not a direct
+write to STATUS at 0x32120314. Physical transition timing is not established.
+
+Reproduction: add `--adi-trace` to the diskless `--tmr2 --chipram 2+4
+--ts0 on` probe with the previous V3 stdin. The new option monitors QEMU
+memory-region events in memory for up to 7.5 s, stopping on the first fault.
+It changes no device state. Counts vary with scheduling and trace overhead.
+
+| CPUs | STATUS replies | Bit 2 set | Block selections | DATA_RD requests | Line-160 warnings |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 102974 | 0 | 0 | 0 | 2 |
+| 4 | 101284 | 0 | 0 | 0 | 2 |
+
+Both runs show two sequences: MODULE_EN at 0x32121808 set to 0x40,
+MODE_CTRL set to 4, repeated ADI requests for STATUS, then MODULE_EN cleared.
+Every RD_DATA response was 0x00c50000: the expected address echo and a zero
+16-bit payload, not a busy ADI transport. The Pi model stores PMIC register
+writes and implements the watchdog but no eFuse status transitions. The
+failure is in that emulation, not evidence of bad physical fuses. No OTP
+values were supplied, read or programmed. Do not force readiness.
+
+After two timeouts, both runs faulted on the AON CHIP_ID0 read at FAR
+0x327d00e0, ELR 0x9f0027d8. This is a separate unsupported register, not
+the cause of the eFuse warnings. These runs did not establish full boot.
+
+## SC2730 synthetic read model | 2026-12-27
+
+Tested on Pi 4, diskless single-thread TCG, isolated QEMU 11.1.4 build
+`efuse/qemu-efuse`, SHA-256
+`afc3c70608006d75ff3a6480748b8af1cea31c630376d7ded495b30536c54fea`.
+The previous timer binary and Android launch profiles are not replaced.
+The PMIC model is opt-in (`pmic-reset=on`, `sprd-adi.efs-lab=on`).
+
+The [Linux SC27xx driver](https://github.com/torvalds/linux/blob/master/drivers/nvmem/sc27xx-efuse.c)
+and V3 transactions support a 32-block, 16-bit read interface. The test
+fixture implements only the polling path. Offsets are relative to the PMIC
+window at 0x32120000. MODULE_EN 0x1808 bit 6 starts the wake interval.
+STATUS 0x314 becomes STANDBY (0x04). With an index at 0x30c, MODE 0x310
+command 2 enters BUSY (0x02); completion sets STANDBY and DONE (0x14) and
+publishes a synthetic word at DATA_RD 0x304. Command 4 clears DONE. Power
+loss or reset cancels pending work. Programming and data/status writes are
+rejected. No physical OTP access, firmware patch or factory data is involved.
+
+The 1 ms wake interval, 0.5 ms read interval, BUSY behavior and synthetic
+words are model choices, not measurements. Transitions follow virtual time,
+not poll counts. This tests transaction sequencing, not calibration accuracy.
+
+| Mode | vCPUs | STATUS responses | Standby | Done | Index writes | Data requests | Line-160 warnings |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| off | 4 | 100238 | 0 | 0 | 0 | 0 | 2 |
+| no-standby | 4 | 100057 | 0 | 0 | 0 | 0 | 2 |
+| no-data | 4 | 102363 | 2 | 0 | 2 | 0 | 2 |
+| synthetic | 1 | 4 | 4 | 2 | 2 | 2 | 0 |
+| synthetic | 4 | 4 | 4 | 2 | 2 | 2 | 0 |
+
+These are sample counts, not timing criteria. Both successful runs had two
+DATA_RD responses with correct address echoes. All five runs verified the
+SPL snapshot and DDR sum and stopped at the same unsupported AON CHIP_ID0
+read (FAR 0x327d00e0, ELR 0x9f0027d8). No full boot. TS0 off and empty
+handoff controls stopped earlier at 0x32610000 and 0x7f8edfe0 respectively,
+without eFuse requests. The UART warning alone cannot distinguish a failure
+to enter standby from a failure to finish the read.
+
+Rebuild only in an idle, provisioned Pi lab with the previous timer tree.
+Set PI4 to the staged copy of Emulation/QEMU/pi4. Use a fresh directory;
+the patch targets the Pi lab sources, not the upstream QEMU tree.
+
+```bash
+set -eu
+cd ~/caros-pi4-cm
+umask 077
+mkdir efuse
+cp -r tmr2/include efuse/
+mkdir -p efuse/include/hw/misc
+cp tmr2/{k706.c,sprd_glb.c,sprd_uart.c,sprd_i2c.c,build.py} efuse/
+cp objects/hw/misc/sprd_adi.c efuse/
+cp objects/include/hw/misc/sprd_adi.h efuse/include/hw/misc/
+patch --fuzz=0 -d efuse -p1 < "$PI4/sc2730-efuse.patch"
+cp "$PI4"/{probe_uboot.py,check_aon_gates.py} efuse/
+export LD_LIBRARY_PATH="$PWD/gl140/deps/usr/lib/aarch64-linux-gnu:$PWD/K13-gpu/runtime/usr/lib/aarch64-linux-gnu"
+nice -n 10 python3 -B efuse/build.py
+python3 -B efuse/check_aon_gates.py --efuse
+python3 -B efuse/check_aon_gates.py --efuse --ap-apb
+python3 -B efuse/check_aon_gates.py --efuse --i2c0
+```
+
+QTest passed all 32 words and address echoes, both deadline boundaries,
+invalid accesses, power loss and reset during a read. AON, timer, TS0,
+AP APB/UART and I2C0 regression checks passed on the same build.
+For the guest probe use the same V3 stdin as the timer experiment with
+`python3 -B efuse/probe_uboot.py --efuse synthetic --chipram 2+4 --ts0 on --cpus 4`.
+Replace synthetic with off, no-standby or no-data for controls. The option
+includes the timer and ADI monitor; the monitor reports counts, not fuse words.
