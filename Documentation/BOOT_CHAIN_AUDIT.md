@@ -46,64 +46,18 @@ Both prepared Radio profiles match their respective base profiles for kernel, DT
 - Both VM trees describe four A55 nodes and GIC-400 rather than six A55 plus two A75 and GICv3. Both set 242 common nodes to disabled where runtime status was absent or enabled, including PMIC, watchdog, GPIO keys and the audio DSP. This counts nodes, not independent devices. The eMMC host node remains enabled; electrical behavior is not validated. C140g2 replaces the serial node at 0x70f00000 with USB and adds virtio MMIO.
 - Next evidence required: trusted corrected recovery, passive original normal/recovery traces or authoritative vendor boot documentation for actual DT selection and memory fixups, and independent validation of the recovery path. No physical installation based on QEMU success.
 
-## Evidence IDs — SHA-256
+## Evidence IDs
 
-| Source | Digest |
-|---|---|
-| V3 mmcblk0boot0.img | `1936c90c9ef2e3eda6a43aa1698556807dad1424891ce1c6c483852e30da286e` |
-| V3 mmcblk0boot1.img | `1936c90c9ef2e3eda6a43aa1698556807dad1424891ce1c6c483852e30da286e` |
-| V3 uboot.img | `594b97bc28cbbbd511dc0ac6036ca1eb3a42724d7f6e020d8df949d43604ab04` |
-| V3 uboot_bak.img | `594b97bc28cbbbd511dc0ac6036ca1eb3a42724d7f6e020d8df949d43604ab04` |
-| V3 uboot_log.img | `b9c08983643957beaf60a01b2ccc36d320aef00ddd15b248c2ac0e63a363a5b8` |
-| V3 ubootdata.img | `420e17379fc67d4597b95b730af52c0500c14eebe1b032cf0ebc9f7b4b3801c8` |
-| V3 sml.img | `a95311acc5c060c3abc6d70bfa95e5bd2472bb1ee6554c2d4d8549ce98a09c46` |
-| V3 sml_bak.img | `a95311acc5c060c3abc6d70bfa95e5bd2472bb1ee6554c2d4d8549ce98a09c46` |
-| V3 teecfg.img | `8a50e351220e199f25cde0242b34937597bdfa42c32ede66e75a480ed19892a4` |
-| V3 teecfg_bak.img | `8a50e351220e199f25cde0242b34937597bdfa42c32ede66e75a480ed19892a4` |
-| V3 trustos.img | `817a6299366dbf238e2ae2a8729dbcb7bc92ccac9fe79abd889789428321b0fe` |
-| V3 trustos_bak.img | `817a6299366dbf238e2ae2a8729dbcb7bc92ccac9fe79abd889789428321b0fe` |
-| V3 boot.img | `f70ffdfc7c467697ca563434d4e4d2ce3fa099dca72a6f64cef0de78155e7cb5` |
-| V3 dtbo.img | `d67749a32ef783d8a7807d12cede359b80170a9b52e46585afc913fd52c067be` |
-| V3 recovery.img | `97a1b93c58bbc2e0cc9c7a7e085614abffa760d9c22f58715073cef594fb2d86` |
-| V3 vbmeta.img | `60f8db10055cf3a578c9be1625ddfcd9572b5814275696dd671198e816c13aa8` |
-| V3 vbmeta_bak.img | `60f8db10055cf3a578c9be1625ddfcd9572b5814275696dd671198e816c13aa8` |
-| V3 vbmeta_vendor.img | `01d790800a6c241667f25cc57c96cae8d8599476e9173acaa1801d56dbf578c7` |
-| V3 vbmeta_system.img | `225d71af7c74bd10c168dfd8b394c9846470bcccc1d2ee1e92f2fe15c127d7cf` |
-| V3 Kernel/runtime.dtb | `3cef2c55c458edb2e7972c765577fd465660ab9e63e3b98a9f5c45a86c400629` |
-| V3 Kernel/boot.img | `f70ffdfc7c467697ca563434d4e4d2ce3fa099dca72a6f64cef0de78155e7cb5` |
-| V3 Hardware_Info/EXT_CSD.bin | `8be1ae08df53848543805e61fb03833a6b5a7b5478d0fc9fc813e0d8cf9018fd` |
-| OTA boot.img | `fa1bb37a9f0b2c764e716dfdfe4d3a22ca895bf77f9ab80c8692c297222e8a66` |
-| OTA dtbo.img | `4dcd63a5dcef590b4e565716675c727232390dc104dbde785f08855fde99565b` |
-| OTA recovery.img | `cdc9d3b32eec9afebf2352fe70df729db3d6425eed904e59c4b7d4e2d5eb11df` |
-| OTA vbmeta.img | `59e6ade2c06dddfd479fb3d9d7c398185fc10c1052cac72afb0c748e01815ee8` |
-| OTA vbmeta_vendor.img | `8efb59417f932f219ae94d14cb5f128217530ede0ea0e0c6dd4211acd472641a` |
-| OTA vbmeta_system.img | `85ad5c18c60a65c7a31bae952269c640dedc03bf07135c8ee50983c8dc1ee70a` |
-| Stock kernel payload | `2c944a86efafb124e56d15bf912525f23dacf4acdbbaf51e55877bf9651f0776` |
-| Stock rd payload | `3ce187bfbc24d987cec9b5d465c44d36c6a218f9e4b5b9fefa03c0aa70916c42` |
-| Stock dtb payload | `77c0c241f1b8eebf7d6b4c91acba731b5f2ba94941a23b0b73ecca5f68de51af` |
-| OTA kernel payload | `8e0d41973162946053384dcac3ba31980542c3df467acc611b265b35f1660258` |
-| OTA rd payload | `3ce187bfbc24d987cec9b5d465c44d36c6a218f9e4b5b9fefa03c0aa70916c42` |
-| OTA dtb payload | `77c0c241f1b8eebf7d6b4c91acba731b5f2ba94941a23b0b73ecca5f68de51af` |
-| Stock recovery kernel payload | `2c944a86efafb124e56d15bf912525f23dacf4acdbbaf51e55877bf9651f0776` |
-| Stock recovery rd payload | `01099c70c659c0a7a7bc10b99be4c0ff17a948b537b6e62f98ab5b1e2a88b983` |
-| Stock recovery overlay payload | `affdf38fe8f77707fe9af7565bee8bd1b853091cde11b5c37d8c44b76fcfbeda` |
-| Stock recovery dtb payload | `77c0c241f1b8eebf7d6b4c91acba731b5f2ba94941a23b0b73ecca5f68de51af` |
-| Pi RoCoUART2/Image | `2c944a86efafb124e56d15bf912525f23dacf4acdbbaf51e55877bf9651f0776` |
-| Pi RoCoUART2/rd.gz | `afaa5c082fef635df2b3ddaafb5ac25631c1be8747389760590e4414b44caf50` |
-| Pi RoCoUART2/board.dtb | `8ce81b30afe7369974ace30279046ff544fc5bf3fcc786dcb1b71bd811f75054` |
-| Pi RoCoUART2/args.json | `fcdd91a06da98078180f55e8e554a7d8811ec98461432893f7a5c441d3d7325d` |
-| Pi C140g2/Image | `4847ae21de7a2a6761f8317a1331464abfce59ff6f2f42a345651c74b206674b` |
-| Pi C140g2/rd.gz | `afaa5c082fef635df2b3ddaafb5ac25631c1be8747389760590e4414b44caf50` |
-| Pi C140g2/board.dtb | `a16fea8a9a4baf91cc59051f7dfb971a1ff607fb0f55991031a07bfd2fd42637` |
-| Pi C140g2/args.json | `8e13474c79f8b3e452d351c3ef291e355e88a391110c76418e9bbe4be12c9f3f` |
-| Offline merged FDT | `9a28fd60343651f7b577766af49bb739d901e2437dcca73c5b9f751798e35483` |
+SHA-256 identifiers of the firmware inputs are kept in the private evidence
+record, not in this repository. Digests below refer only to test-bench builds
+and model sources. `$BENCH_ROOT` is the prepared bench directory on the Pi.
 
 ## Follow-up: original U-Boot direct-entry test | 2026-12-26
 
 **Partial execution, not a boot.** The preceding audit was static. This separate probe executed the unmodified V3 U-Boot payload in RAM, not a Linux kernel. No media, MCU, network or physical radio were attached. No zero-fill peripheral placeholders, exception suppression or firmware patches were used.
 
 - Pi QEMU 11.1.4 SHA-256 `3850564871d020b1833fdd7bf18b5135f86037a74bb600233715f11fd4ecf684`, k706, TCG Cortex-A55, GICv2, 2560 MiB, EL3 off. The installed build rejected eight CPUs; both one and four CPUs reproduced the same first fault. This does not establish the actual SPL handoff state.
-- From the verified V3 uboot partition, skip the 512-byte DHTB wrapper in memory and use its declared payload length 0x9c9c0. Payload SHA-256 `c698bb72ea2c193150775d3a4547087f0281f5adf5791105a19ea60064ba0b00`. Start address inferred from the image: 0x9f000000. QMP confirmed entry PC, first words and no block devices.
+- From the verified V3 uboot partition, skip the 512-byte DHTB wrapper in memory and use its declared payload length 0x9c9c0. Payload SHA-256 in the private evidence record. Start address inferred from the image: 0x9f000000. QMP confirmed entry PC, first words and no block devices.
 - First fault: 32-bit read, CPU0 at EL1, ELR 0x9f001720, FAR 0x327d0004, ESR 0x96000010. QEMU rejects the unmapped read. The captured hardware FDT names `/soc/syscon@327d0000` as `aon_apb_regs`. No UART output. The later invalid write at 0x32050040 occurs after exception entry; do not diagnose that as the initial fault.
 - Repeat with `Emulation/QEMU/pi4/probe_uboot.py` under Linux from the Pi lab directory, feeding only the known V3 image via stdin. Select `--cpus 1` or `--cpus 4`. The probe reports the first fault, not a pass/fail verdict on boot. An empty trace is inconclusive.
 - Next: verify the AON APB register semantics and reset/clock dependencies using SoC evidence, then implement and test the QEMU model. Do not force reads to succeed. No SPL, EL3, media access, AVB, DTBO selection, recovery path or kernel handoff validated here. This test does not clear the OTA recovery blocker.
@@ -120,7 +74,7 @@ bits, other offsets and alias reads are rejected by lab policy, not a claim abou
 Initial all-off latch state is a modelling assumption, not a measured reset or SPL handoff.
 The model does not propagate these gates to actual timers or implement reset controls.
 
-Pi lab directory: `/home/roco/caros-pi4-cm`. The Pi uses a different K706 board variant
+Pi lab directory: `$BENCH_ROOT`. The Pi uses a different K706 board variant
 from the portable tree. The same machine option and device were integrated into the Pi
 variant, built separately (`aon-apb/qemu-aon`, SHA-256
 `022714a7c342e54f73fef8c5d87e8353f7a3768c2f5d94a840528b3a9c1b57e9`).
@@ -225,7 +179,7 @@ Lab assumptions: zero initial EB and RST, register retention while gated, blocke
 when gated or in reset, full RX timeout restart, active-high reset clearing FIFO and
 configuration. Serial TX drains immediately; no claim about physical baud or pin timing.
 
-From `/home/roco/caros-pi4-cm`, `python3 -B ap-apb/check_aon_gates.py --ap-apb`
+From `$BENCH_ROOT`, `python3 -B ap-apb/check_aon_gates.py --ap-apb`
 passed 55 AP register bit tests, all three UART gate/reset/isolation checks, invalid
 access tests, 100 AON gate tests and TS0 regression. The same lab directory contains
 `ap-apb/probe_uboot.py`; use `--ap-apb --ts0 on` or `--ap-apb --ts0 off` and feed
@@ -258,7 +212,7 @@ wire-level timing, clock stretching, arbitration or live migration. IRQ routing
 is wired, not end-to-end verified with Linux. No K706 peripherals added.
 
 Pi build `i2c0/qemu-i2c0` SHA256 `580c13a82ff65456281bc7343c97215b5b8da9b125bc3593d6afc14497a91ef3`.
-Only the Pi variant compiled. From `/home/roco/caros-pi4-cm` run
+Only the Pi variant compiled. From `$BENCH_ROOT` run
 `python3 -B i2c0/check_aon_gates.py --i2c0`. QTest passed gating, reset during
 transfer, FIFO refill/drain, virtual time, NACK at 0x08/0x1c/0x20, and a separate
 RAM-only EEPROM at 0x50 for ACK, write and repeated-start readback. The fixture
@@ -280,7 +234,7 @@ DDR training, the complete SPL, image loading, authentication, secure stages or
 Android boot. The physical number and sizes of ranks are unknown. No disks,
 network, peripherals on I2C0 or radio attached. No OEM image edits. The same
 4 MiB SHA256 was verified for the V3 boot0 and boot1 dumps:
-`1936c90c9ef2e3eda6a43aa1698556807dad1424891ce1c6c483852e30da286e`.
+in the private evidence record.
 
 ### Producer and consumer
 
@@ -315,7 +269,7 @@ experiment, not evidence that X20 targets that image on the real device.
 
 Pi variant only, QEMU 11.1.4 SHA256
 `89f5e96a5e45013b291c6adbda8d122792f852553c5196471e13454d53925823`.
-From `/home/roco/caros-pi4-cm`, use `python3 -B chipram/probe_uboot.py
+From `$BENCH_ROOT`, use `python3 -B chipram/probe_uboot.py
 --chipram 2+4 --ts0 on --cpus 4`. Feed the known V3 1 MiB U-Boot dump
 followed immediately by the V3 4 MiB boot0 dump on stdin. For `empty`, feed
 only U-Boot. The probe uses a sparse `reserve=off` backend, no preallocation,
@@ -466,7 +420,7 @@ the patch targets the Pi lab sources, not the upstream QEMU tree.
 
 ```bash
 set -eu
-cd ~/caros-pi4-cm
+cd "$BENCH_ROOT"
 umask 077
 mkdir efuse
 cp -r tmr2/include efuse/
