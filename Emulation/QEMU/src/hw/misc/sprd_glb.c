@@ -39,6 +39,7 @@
 #include "qemu/host-utils.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "qemu/timer.h"
 
 static bool sprd_glb_has_pd(SPRDGlbState *s)
 {
@@ -235,7 +236,13 @@ struct K706AonGates {
     bool ts0_request;
     uint32_t ts0_rate;
     uint32_t ts0_output_hz;
-    uint32_t ts0_rst1;
+    uint32_t rst1;
+    MemoryRegion tmr2_regs;
+    bool tmr2_present;
+    bool tmr2_run;
+    uint32_t tmr2_load;
+    int64_t tmr2_stamp;
+    int64_t tmr2_units;
 };
 
 static int aon_gate_index(hwaddr addr)
@@ -257,9 +264,117 @@ static int aon_gate_index(hwaddr addr)
 #define TS0_EB1       0x004
 #define TS0_RST1      0x010
 
+/* AON R4P0 channel 2: V3 uses the 32-bit, polled one-shot path.
+ * Keep 1000 units/tick, 26 units/ns across gate transitions.
+ * No IRQ in this subset, so no host timer callback is needed. Requiring both
+ * gates, freezing while gated and rejecting gated MMIO are lab assumptions.
+ */
+#define TMR2_EB        (1U << 6)
+#define TMR2_RTC_EB    (1U << 4)
+#define TMR2_RST       (1U << 6)
+#define TMR2_RUN       2U
+#define TMR2_LOAD      0x00
+#define TMR2_VALUE     0x08
+#define TMR2_CTL       0x10
+#define TMR2_SHADOW    0x18
+
+static bool tmr2_enabled(K706AonGates *s)
+{
+    return (s->latch[aon_gate_index(0x004)] & TMR2_EB) &&
+           (s->latch[aon_gate_index(0x018)] & TMR2_RTC_EB) &&
+           !(s->rst1 & TMR2_RST);
+}
+
+static void tmr2_reset(K706AonGates *s)
+{
+    s->tmr2_load = 0;
+    s->tmr2_run = false;
+    s->tmr2_units = 0;
+    s->tmr2_stamp = 0;
+}
+
+static void tmr2_update(K706AonGates *s, int64_t now)
+{
+    if (s->tmr2_run && tmr2_enabled(s) && now > s->tmr2_stamp) {
+        int64_t elapsed = now - s->tmr2_stamp;
+
+        if (elapsed >= DIV_ROUND_UP(s->tmr2_units, 26)) {
+            s->tmr2_units = 0;
+        } else {
+            s->tmr2_units -= elapsed * 26;
+        }
+    }
+    s->tmr2_stamp = now;
+}
+
+static MemTxResult tmr2_read(void *opaque, hwaddr addr, uint64_t *data,
+                             unsigned size, MemTxAttrs attrs)
+{
+    K706AonGates *s = opaque;
+
+    *data = 0;
+    if (!tmr2_enabled(s)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "AON TMR2: read blocked\n");
+        return MEMTX_ERROR;
+    }
+    switch (addr) {
+    case TMR2_LOAD:
+        *data = s->tmr2_load;
+        return MEMTX_OK;
+    case TMR2_CTL:
+        *data = s->tmr2_run ? TMR2_RUN : 0;
+        return MEMTX_OK;
+    case TMR2_VALUE:
+    case TMR2_SHADOW:
+        tmr2_update(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+        *data = DIV_ROUND_UP(s->tmr2_units, 1000);
+        return MEMTX_OK;
+    default:
+        qemu_log_mask(LOG_GUEST_ERROR, "AON TMR2: unsupported read +0x%x\n",
+                      (unsigned)addr);
+        return MEMTX_ERROR;
+    }
+}
+
+static MemTxResult tmr2_write(void *opaque, hwaddr addr, uint64_t data,
+                              unsigned size, MemTxAttrs attrs)
+{
+    K706AonGates *s = opaque;
+
+    if (!tmr2_enabled(s)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "AON TMR2: write blocked\n");
+        return MEMTX_ERROR;
+    }
+    if (addr == TMR2_LOAD && !s->tmr2_run) {
+        s->tmr2_load = data;
+        s->tmr2_units = data * 1000;
+    } else if (addr == TMR2_CTL && (data == 0 || data == TMR2_RUN)) {
+        tmr2_update(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+        if (!s->tmr2_run && data) {
+            s->tmr2_units = (int64_t)s->tmr2_load * 1000;
+        }
+        s->tmr2_run = data != 0;
+    } else {
+        qemu_log_mask(LOG_GUEST_ERROR, "AON TMR2: unsupported write +0x%x\n",
+                      (unsigned)addr);
+        return MEMTX_ERROR;
+    }
+    qemu_log_mask(LOG_UNIMP, "AON TMR2 +0x%02x <- %08x\n",
+                  (unsigned)addr, (unsigned)data);
+    return MEMTX_OK;
+}
+
+static const MemoryRegionOps tmr2_ops = {
+    .read_with_attrs = tmr2_read,
+    .write_with_attrs = tmr2_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
 static bool ts0_enabled(K706AonGates *s)
 {
-    return (s->latch[aon_gate_index(TS0_EB1)] & TS0_BIT) && !s->ts0_rst1;
+    return (s->latch[aon_gate_index(TS0_EB1)] & TS0_BIT) && !(s->rst1 & TS0_BIT);
 }
 
 static void ts0_sync(K706AonGates *s, bool propagate)
@@ -282,7 +397,7 @@ static MemTxResult ts0_write(void *opaque, hwaddr addr, uint64_t data,
     if (!ts0_enabled(s) || data > 1) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "APCPUTS0 rejected: EB1=%08x RST1=%08x value=%08x\n",
-                      s->latch[aon_gate_index(TS0_EB1)], s->ts0_rst1,
+                      s->latch[aon_gate_index(TS0_EB1)], s->rst1,
                       (unsigned)data);
         return MEMTX_ERROR;
     }
@@ -313,7 +428,7 @@ static bool aon_gate_accepts(void *opaque, hwaddr addr, unsigned size,
                              bool write, MemTxAttrs attrs)
 {
     K706AonGates *s = opaque;
-    bool rst1 = s->ts0_present && (addr & 0xfff) == TS0_RST1;
+    bool rst1 = (s->ts0_present || s->tmr2_present) && (addr & 0xfff) == TS0_RST1;
 
     /* Do not invent readback semantics for write aliases. */
     bool valid = size == 4 && addr < (write ? 0x3000 : 0x1000) &&
@@ -329,7 +444,7 @@ static uint64_t aon_gate_read(void *opaque, hwaddr addr, unsigned size)
 {
     K706AonGates *s = opaque;
     if (addr == TS0_RST1) {
-        return s->ts0_rst1;
+        return s->rst1;
     }
     return s->latch[aon_gate_index(addr)];
 }
@@ -340,8 +455,10 @@ static MemTxResult aon_gate_write(void *opaque, hwaddr addr, uint64_t data,
     K706AonGates *s = opaque;
     int i = aon_gate_index(addr);
     bool rst1 = (addr & 0xfff) == TS0_RST1;
-    uint32_t *reg = rst1 ? &s->ts0_rst1 : &s->latch[i];
-    uint32_t mask = rst1 ? TS0_BIT : aon_gates[i].mask;
+    uint32_t *reg = rst1 ? &s->rst1 : &s->latch[i];
+    uint32_t rst_mask = (s->ts0_present ? TS0_BIT : 0) |
+                        (s->tmr2_present ? TMR2_RST : 0);
+    uint32_t mask = rst1 ? rst_mask : aon_gates[i].mask;
     uint32_t old = *reg;
     uint32_t bits = data;
 
@@ -350,6 +467,9 @@ static MemTxResult aon_gate_write(void *opaque, hwaddr addr, uint64_t data,
                       (unsigned)addr, bits & ~mask);
         return MEMTX_ERROR;
     }
+    if (s->tmr2_present) {
+        tmr2_update(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    }
     if (addr >= SPRD_GLB_CLR_ALIAS) {
         *reg &= ~bits;
     } else if (addr >= SPRD_GLB_SET_ALIAS) {
@@ -357,13 +477,16 @@ static MemTxResult aon_gate_write(void *opaque, hwaddr addr, uint64_t data,
     } else {
         *reg = bits;
     }
+    if (s->tmr2_present && (s->rst1 & TMR2_RST)) {
+        tmr2_reset(s);
+    }
     if (s->ts0_present && (rst1 || (addr & 0xfff) == TS0_EB1)) {
-        if (s->ts0_rst1) {
+        if (s->rst1 & TS0_BIT) {
             s->ts0_request = false;
         }
         ts0_sync(s, true);
     }
-    qemu_log_mask(LOG_UNIMP, "AON APB +0x%04x: %08x -> %08x (latch only)\n",
+    qemu_log_mask(LOG_UNIMP, "AON APB +0x%04x: %08x -> %08x\n",
                   (unsigned)addr, old, *reg);
     return MEMTX_OK;
 }
@@ -385,6 +508,8 @@ static void aon_gate_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->regs);
     memory_region_init_io(&s->ts0_regs, obj, &ts0_ops, s, "apcputs0", 4);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->ts0_regs);
+    memory_region_init_io(&s->tmr2_regs, obj, &tmr2_ops, s, "aon-tmr2", 0x20);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->tmr2_regs);
     s->ts0_out = qdev_init_clock_out(DEVICE(obj), "ts0-out");
     object_property_add_uint32_ptr(obj, "ts0-output-hz", &s->ts0_output_hz,
                                    OBJ_PROP_FLAG_READ);
@@ -395,8 +520,9 @@ static void aon_gate_reset(DeviceState *dev)
     K706AonGates *s = K706_AON_GATES(dev);
     /* Explicit lab baseline. The SPL handoff values are not captured. */
     memset(s->latch, 0, sizeof(s->latch));
+    tmr2_reset(s);
     s->ts0_request = false;
-    s->ts0_rst1 = 0;
+    s->rst1 = 0;
     if (s->ts0_present && s->ts0_handoff) {
         s->latch[aon_gate_index(TS0_EB1)] = TS0_BIT;
     }
@@ -410,11 +536,20 @@ static int ts0_post_load(void *opaque, int version)
     K706AonGates *s = opaque;
 
     if (version < 2) {
-        s->ts0_rst1 = 0;
+        s->rst1 = 0;
         s->ts0_request = false;
     }
-    if ((s->ts0_rst1 & ~TS0_BIT) || (s->ts0_request && s->ts0_rst1) ||
-        (!s->ts0_present && (s->ts0_rst1 || s->ts0_request))) {
+    if (version < 3) {
+        tmr2_reset(s);
+    }
+    if ((s->rst1 & ~(TS0_BIT | TMR2_RST)) ||
+        (s->ts0_request && (s->rst1 & TS0_BIT)) ||
+        (!s->ts0_present && ((s->rst1 & TS0_BIT) || s->ts0_request)) ||
+        (!s->tmr2_present && ((s->rst1 & TMR2_RST) || s->tmr2_load ||
+                              s->tmr2_run)) ||
+        ((s->rst1 & TMR2_RST) && (s->tmr2_load || s->tmr2_run)) ||
+        s->tmr2_stamp < 0 || s->tmr2_units < 0 ||
+        s->tmr2_units > (int64_t)s->tmr2_load * 1000) {
         return -EINVAL;
     }
     ts0_sync(s, false);
@@ -424,17 +559,22 @@ static int ts0_post_load(void *opaque, int version)
 static const VMStateDescription vmstate_aon_gates = {
     .name = TYPE_K706_AON_GATES,
     .post_load = ts0_post_load,
-    .version_id = 2,
+    .version_id = 3,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(latch, K706AonGates, ARRAY_SIZE(aon_gates)),
-        VMSTATE_UINT32_V(ts0_rst1, K706AonGates, 2),
+        VMSTATE_UINT32_V(rst1, K706AonGates, 2),
         VMSTATE_BOOL_V(ts0_request, K706AonGates, 2),
+        VMSTATE_BOOL_V(tmr2_run, K706AonGates, 3),
+        VMSTATE_UINT32_V(tmr2_load, K706AonGates, 3),
+        VMSTATE_INT64_V(tmr2_stamp, K706AonGates, 3),
+        VMSTATE_INT64_V(tmr2_units, K706AonGates, 3),
         VMSTATE_END_OF_LIST()
     },
 };
 
 static const Property ts0_properties[] = {
+    DEFINE_PROP_BOOL("tmr2-present", K706AonGates, tmr2_present, false),
     DEFINE_PROP_BOOL("ts0-present", K706AonGates, ts0_present, false),
     DEFINE_PROP_BOOL("ts0-handoff", K706AonGates, ts0_handoff, false),
     DEFINE_PROP_UINT32("ts0-rate", K706AonGates, ts0_rate, 26000000),

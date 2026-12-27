@@ -101,6 +101,7 @@ struct K706MachineState {
     bool touch_bridge;
     bool aon_gates;
     bool apcputs0;
+    bool aon_tmr2;
     bool ap_apb;
     bool i2c0;
     bool spl_scratch;
@@ -471,6 +472,10 @@ static void k706_init(MachineState *machine)
         error_report("k706: el3=off runs no EL3 firmware; remove -bios");
         exit(1);
     }
+    if (kms->aon_tmr2 && (!kms->aon_gates || kvm_enabled())) {
+        error_report("k706: aon-tmr2 needs aon-gates=on; no KVM");
+        exit(1);
+    }
     if (kms->apcputs0 && (!kms->aon_gates || !tcg_enabled())) {
         error_report("k706: apcputs0 needs aon-gates=on and TCG");
         exit(1);
@@ -575,10 +580,14 @@ static void k706_init(MachineState *machine)
         DeviceState *aon = qdev_new("k706-aon-gates");
         SysBusDevice *bus = SYS_BUS_DEVICE(aon);
 
+        qdev_prop_set_bit(aon, "tmr2-present", kms->aon_tmr2);
         qdev_prop_set_bit(aon, "ts0-present", kms->apcputs0);
         qdev_prop_set_uint32(aon, "ts0-rate", K706_CNTFRQ_HZ);
         sysbus_realize_and_unref(bus, &error_fatal);
         sysbus_mmio_map(bus, 0, 0x327d0000);
+        if (kms->aon_tmr2) {
+            sysbus_mmio_map(bus, 2, 0x32050040);
+        }
         if (kms->apcputs0) {
             sysbus_mmio_map(bus, 1, 0x32610000);
         }
@@ -651,6 +660,16 @@ static bool k706_get_aon_gates(Object *obj, Error **errp)
 static void k706_set_aon_gates(Object *obj, bool value, Error **errp)
 {
     K706_MACHINE(obj)->aon_gates = value;
+}
+
+static bool k706_get_aon_tmr2(Object *obj, Error **errp)
+{
+    return K706_MACHINE(obj)->aon_tmr2;
+}
+
+static void k706_set_aon_tmr2(Object *obj, bool value, Error **errp)
+{
+    K706_MACHINE(obj)->aon_tmr2 = value;
 }
 
 static bool k706_get_apcputs0(Object *obj, Error **errp)
@@ -744,6 +763,10 @@ static void k706_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_bool(oc, "ap-apb", k706_get_ap_apb, k706_set_ap_apb);
     object_class_property_set_description(oc, "ap-apb",
         "AP EB/RST with UART0-2 gates and resets; synthetic all-off baseline");
+    object_class_property_add_bool(oc, "aon-tmr2", k706_get_aon_tmr2,
+                                   k706_set_aon_tmr2);
+    object_class_property_set_description(oc, "aon-tmr2",
+        "Experimental R4P0 channel 2, 26 MHz one-shot polling (requires aon-gates)");
     object_class_property_add_bool(oc, "apcputs0", k706_get_apcputs0,
                                    k706_set_apcputs0);
     object_class_property_set_description(oc, "apcputs0",

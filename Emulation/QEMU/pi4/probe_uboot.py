@@ -26,7 +26,10 @@ parser.add_argument('--ap-apb', action='store_true', help='Wire AP EB/RST to UAR
 parser.add_argument('--i2c0', action='store_true', help='Enable AP APB and empty I2C0 bus')
 parser.add_argument('--chipram', choices=['empty', '2+4', '4+2', '3+3', '6'],
                     help='SPL lab only: no handoff or synthetic rank sizes in GiB; requires --ts0')
+parser.add_argument('--tmr2', action='store_true', help='Enable the AON R4P0 polling timer in the SPL lab')
 options = parser.parse_args()
+if options.tmr2 and not options.chipram:
+    parser.error('--tmr2 requires --chipram')
 if options.chipram:
     options.i2c0 = True
 if options.i2c0:
@@ -52,7 +55,7 @@ if options.ts0:
 if options.i2c0:
     program = 'i2c0/qemu-i2c0'
 if options.chipram:
-    program = 'chipram/qemu-chipram'
+    program = 'tmr2/qemu-tmr2' if options.tmr2 else 'chipram/qemu-chipram'
 if run_spl:
     boot0 = sys.stdin.buffer.read(4194305)
     digest = hashlib.sha256(boot0).hexdigest()
@@ -106,6 +109,8 @@ if options.i2c0:
     print('I2C0: no attached peripherals')
 if options.chipram:
     args[2] += ',spl-scratch=on'
+    if options.tmr2:
+        args[2] += ',aon-tmr2=on'
     pos = args.index('-m')
     del args[pos:pos + 2]
     args[2] += ',memory-backend=ddr'
@@ -125,7 +130,20 @@ if run_spl:
         os.lseek(fd, 0, 0)
         args.extend(['-device', f'loader,file=/proc/self/fd/{fd},addr={addr:#x},force-raw=on'])
 trace = bytearray()
+fault = []
+timer_loads = 0
+
 def collect():
+    if options.tmr2:
+        global timer_loads
+        for line in proc.stderr:
+            if line.startswith(b'AON TMR2 +0x00 <-'):
+                timer_loads += 1
+            if len(trace) < 131072:
+                trace.extend(line)
+            if len(fault) < 8 and (fault or line.startswith((b'Invalid ', b'Taking exception'))):
+                fault.append(line)
+        return
     while True:
         data = proc.stderr.read1(32768)
         if not data:
@@ -201,7 +219,13 @@ try:
             raise RuntimeError('Non-empty handoff area before guest execution')
         print('Descriptor and mirror initially zero')
     command('cont')
-    time.sleep(0.65 if options.ap_apb else 0.035)
+    if options.tmr2:
+        for _ in range(36):
+            time.sleep(0.15)
+            if fault:
+                break
+    else:
+        time.sleep(0.65 if options.ap_apb else 0.035)
     command('stop')
     if options.chipram:
         check_snapshot()
@@ -210,7 +234,22 @@ try:
         if options.ts0 == 'on':
             print('UART1 LCR:', monitor('xp /1wx 0x70100018'))
             print('UART1 CLKD0:', monitor('xp /1wx 0x70100024'))
-    print('CPU sample:', monitor('info registers').splitlines()[:3])
+    registers = monitor('info registers').splitlines()
+    print('CPU sample:', registers[:3])
+    if options.tmr2:
+        print('Link:', [line for line in registers if 'X30=' in line])
+        match = re.search(r'X29=([0-9a-fA-F]+)', ' '.join(registers))
+        fp = int(match[1], 16) if match else 0
+        callers = []
+        for _ in range(7):
+            if not (0x80000000 <= fp <= 0x9ffffff0 and fp % 16 == 0):
+                break
+            parent, link = read_words(fp, 2)
+            callers.append(hex(link))
+            if parent <= fp:
+                break
+            fp = parent
+        print('Saved links:', callers)
     command('quit')
 finally:
     if proc.poll() is None and sys.exc_info()[0] is not None:
@@ -222,12 +261,16 @@ finally:
         print('UART bytes:',os.fstat(fd).st_size,os.pread(fd,320,0))
     for fd in fds:
         os.close(fd)
+    if options.tmr2:
+        print('TMR2 loads:', timer_loads)
     print('Trace sample:',len(trace))
     if proc.returncode:
         print(trace[:512].decode(errors='replace'))
     lines = trace.decode(errors='replace').splitlines()
-    for msg in [line for line in lines if line.startswith(('AON APB', 'APCPUTS0', 'AP APB', 'AP UART', 'I2C0'))][:40]:
+    for msg in [line for line in lines if line.startswith(('AON APB', 'APCPUTS0', 'AP APB', 'AP UART', 'I2C0', 'AON TMR2'))][:40]:
         print(msg)
+    if fault:
+        lines = b''.join(fault).decode(errors='replace').splitlines()
     for index, line in enumerate(lines):
         if line.startswith(('Invalid ', 'Taking exception')):
             print('First fault:')

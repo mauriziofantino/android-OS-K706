@@ -352,3 +352,40 @@ layers and must not be added together.
 
 The distribution remained registered and stopped. This was host storage
 maintenance only; no post-compaction build or K706 boot test was performed.
+
+## AON R4P0 timer 2 | 2026-12-27
+
+The previous Pi build reproduced FAR 0x32050040 at ELR 0x9f0018b4 before
+this change. The new `aon-tmr2=on` machine option requires AON gates and
+rejects KVM. It is off by default. The Pi variant was compiled and tested;
+no Android launcher or OEM image was changed.
+
+The polling subset maps LOAD_LO, VALUE_LO, CTL and SHDW_LO at 0x32050040,
+0x32050048, 0x32050050 and 0x32050058. A RUN rising edge starts a 32-bit
+26 MHz one-shot. Countdown uses QEMU virtual time with fractional tick
+retention. Zero persists until reloaded and software clears RUN. No IRQ,
+periodic mode, 64-bit pair or high-word support. The [SharkL5Pro AON header](https://github.com/copslock/sprd_bsp_bootloader_u-boot15/blob/5b7db755595e98828727cbac83bc2d5aaa926421/arch/arm/include/asm/arch-sharkl5pro/chip_sharkl5pro/aon_apb.h)
+identifies EB1 bit 6, RTC_EB bit 4 and RST1 bit 6. Requiring both enables,
+freezing across gate loss, blocking gated accesses, reload semantics and
+immediate shadow visibility are assumptions, not measurements on the radio.
+
+Pi lab binary `tmr2/qemu-tmr2` SHA256
+`6991a641193ab2459fe2065b55a6c1f9fb2094b62f0ca3556db18cb4641e7054`.
+From the Pi lab root run `python3 -B tmr2/check_aon_gates.py --tmr2`, then
+repeat separately with `--ap-apb` and `--i2c0`. The 38/39 ns tick boundary,
+999/1000 ns and 9999/10000 ns expiry, full-width load, gate pause/resume,
+soft and machine resets, invalid accesses and earlier controller tests passed.
+
+Repeat the previous SPL matrix using `tmr2/probe_uboot.py` with `--tmr2`.
+The probe separately captures the first exception even beyond its trace prefix.
+All 12 trials used diskless TCG with one or four CPUs. The four controls kept
+FAR 0x7f8edfe0 (empty) or 0x32610000 (TS0 off). All eight TS0-on SPL runs
+verified the DDR sum, printed the shutdown flag and reached a warning in
+`pmic_efuse.c` line 160. No data abort was observed within 5.4 seconds.
+This is neither a full boot nor proof of a permanent stall.
+
+Next investigation: U-Boot at 0x9f02e5ac polls bit 2 of PMIC 0x32120314 via
+ADI, with a 3000-tick timeout. Saved links included 0x9f02e5b8; the outer
+caller changed between samples. The archived V3 log contains six shutdown
+flag messages but no matching line-160 warning. Check ADI/PMIC transaction
+semantics before attributing a cause. No forced ready bits or delay bypass.

@@ -15,6 +15,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--ts0', action='store_true', help='Check APCPUTS0 and AON in the TS0 build')
 parser.add_argument('--ap-apb', action='store_true', help='Include AP APB EB/RST and UART tests')
 parser.add_argument('--i2c0', action='store_true', help='I2C0 virtual-clock suite with RAM-only EEPROM')
+parser.add_argument('--tmr2', action='store_true', help='Use the R4P0 build; alone for timer QTest')
 options = parser.parse_args()
 if options.ap_apb:
     options.ts0 = True
@@ -44,6 +45,12 @@ if options.i2c0:
     args[args.index('-machine') + 1] += ',ap-apb=on,i2c0=on'
     args[args.index('tcg')] = 'qtest'
     args.extend(['-device', 'at24c-eeprom,bus=k706-i2c0,address=0x50,rom-size=256'])
+timer_clock = options.tmr2 and not (options.ts0 or options.i2c0)
+if options.tmr2:
+    args[4] = 'tmr2/qemu-tmr2'
+    args[args.index('-machine') + 1] += ',aon-tmr2=on'
+    if timer_clock:
+        args[args.index('tcg')] = 'qtest'
 proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE)
 try:
@@ -75,6 +82,85 @@ def access(offset, value=None):
     assert reply and reply[0]==b'OK', (line, reply)
     if value is None:
         return int(reply[1], 0)
+
+
+def test_tmr2():
+    def step(ns):
+        client.sendall(f'clock_step {ns}\n'.encode())
+        assert stream.readline().startswith(b'OK')
+
+    def reg(offset, value=None):
+        return access(0x32050040 - BASE + offset, value)
+
+    eb = 1 << 6
+    rtc = 1 << 4
+    reg(0, 55)
+    access(0x1004, eb)
+    reg(0, 44)
+    access(0x1018, rtc)
+    assert reg(0) == 0
+    reg(0, 26)
+    reg(0x10, 2)
+    assert reg(0x18) == 26
+    step(38)
+    assert reg(8) == 26
+    step(1)
+    assert reg(8) == reg(0x18) == 25
+    step(461)
+    assert reg(0x18) == 13
+    reg(0x10, 2)
+    reg(0, 42)
+    assert reg(0) == 26
+    step(499)
+    assert reg(0x18) == 1
+    step(1)
+    assert reg(0x18) == 0 and reg(0x10) == 2
+    step(1000)
+    assert reg(0x18) == 0
+    reg(0x10, 0)
+    reg(0x10, 3)
+    assert reg(0x10) == 0
+    reg(0x10, 2)
+    step(100)
+    reg(0x10, 0)
+    step(2000)
+    assert reg(8) == 24
+    for gate, flag in [(4, eb), (0x18, rtc)]:
+        reg(0, 1)
+        assert reg(0x18) == 1
+        reg(0x10, 2)
+        step(20)
+        access(0x2000 + gate, flag)
+        reg(0x10, 0)
+        step(5000)
+        access(0x1000 + gate, flag)
+        step(18)
+        assert reg(0x18) == 1
+        step(1)
+        assert reg(0x18) == 0
+        reg(0x10, 0)
+    reg(0, 0xffffffff)
+    reg(0x10, 2)
+    step(1000)
+    assert reg(8) == 0xffffffff - 26
+    access(0x1010, eb)
+    assert access(0x10) == eb
+    reg(0, 99)
+    access(0x2010, eb)
+    assert reg(0) == reg(0x10) == reg(8) == 0
+    reg(4)
+    reg(0, 260)
+    reg(0x10, 2)
+    step(9999)
+    assert reg(0x18) == 1
+    step(1)
+    assert reg(0x18) == 0
+    qmp('system_reset')
+    assert access(4) == access(0x18) == 0
+    access(4, eb)
+    access(0x18, rtc)
+    assert reg(0) == reg(0x10) == reg(0x18) == 0
+    qmp('system_reset')
 
 
 def test_i2c0():
@@ -266,6 +352,9 @@ def test_ts0():
 try:
     qmp('qmp_capabilities')
     assert not qmp('query-block')
+    if timer_clock:
+        qmp('cont')
+        test_tmr2()
     if options.i2c0:
         qmp('cont')  # qtest accelerator: virtual clock only, no guest CPU
         test_i2c0()
@@ -329,3 +418,9 @@ if options.i2c0:
     for msg in ['gate=0 reset=0','gate=1 reset=1','clock lost','unsupported CTL']:
         assert msg in errors
     print('PASS: I2C0 gates, resets, timing, three missing targets, ACK, repeated START, FIFO and RAM-only EEPROM readback')
+
+if timer_clock:
+    assert errors.count('AON TMR2: write blocked') == 5
+    assert 'AON TMR2: unsupported read +0x4' in errors
+    assert 'AON TMR2: unsupported write +0x10' in errors
+    print('PASS: R4P0 26 MHz timing, 32-bit load, one-shot, gates, resets, invalid accesses')
