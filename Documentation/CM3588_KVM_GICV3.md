@@ -202,6 +202,11 @@ python3 Scripts/cm3588_viewer.py --launch         # on the desktop session of th
 PYTHONPATH=$PWD/Local/py python3 -B Tests/kvm_gicv3.py --bundle . --qemu-img Local/k706-qemu/bin-kvm3/qemu-img
 ```
 
+Since 28 December 2026 the digests of the firmware files are not in the repository: `verify` and every phase read
+them from the private file `Local/firmware-digests.json` (`Scripts/known_digests.py`) and stop when it is missing.
+A bundle deployed earlier does not contain it: copy it once from `Local/` of the lab PC to `Local/` of this
+checkout.
+
 A clean KVM disk: `bash Scripts/cm3588.sh p4 --guest-reset stop --save-state kvm3-clean-1` boots, runs the
 probes, restarts the guest cleanly and keeps the run's disk layer as state `kvm3-clean-1` (accepted only from a
 passing p4 whose guest stopped itself). Later phases take `--state kvm3-clean-1`.

@@ -12,6 +12,7 @@ import struct
 import zipfile
 
 from Kernel import fdt
+from Scripts.known_digests import known
 
 PROFILE = 'A10_EMU_KVM_GICV3'
 STATE = 'a10emu-start-a2d954a5'  # disk only, first-boot scan + seven A10_EMU adaptations
@@ -29,12 +30,7 @@ GIC_REG = [0, 0x12000000, 0, 0x20000, 0, 0x12040000, 0, 0x100000]
 TIMER_PPI = [1, 13, 4, 1, 14, 4, 1, 11, 4, 1, 10, 4]
 ADAPTATIONS = ('bootanim-off', 'gralloc-linear', 'init-sockbuf', 'permctrl-timeout', 'quiet-services',
                'touch-bridge', 'watchdog-scale')
-BOOT = {
-    'boot/Image': '2c944a86efafb124e56d15bf912525f23dacf4acdbbaf51e55877bf9651f0776',
-    'boot/ramdisk.cpio.gz': '3ce187bfbc24d987cec9b5d465c44d36c6a218f9e4b5b9fefa03c0aa70916c42',
-    'boot/runtime.dtb': '3cef2c55c458edb2e7972c765577fd465660ab9e63e3b98a9f5c45a86c400629',
-}
-DHCPCD_SHA256 = 'eb38200ff768c79006d7c9c9daf5cfb3b1c4a6ad411419a7d49d99d509781e9a'
+BOOT = ('boot/Image', 'boot/ramdisk.cpio.gz', 'boot/runtime.dtb')    # recognised by their private digests
 # No entropy boot argument: nohz=off (b262533) did not move crng init (222 s vs 221 s). The original
 # kernel has no hw_random, rng-seed or trust_cpu, and per-CPU timer interrupts do not feed entropy.
 # Instead the machine gets a testbench UART that carries host random bytes and the first process of the
@@ -302,8 +298,9 @@ def verify_bundle(root, *, full=True):
     manifest = root / 'k706-bundle.json'
     require(file_hash(manifest) == MANIFEST_SHA256, 'unexpected bundle manifest')
     data = json.loads(manifest.read_bytes())
+    boot = {name: known(name, root / 'Local') for name in BOOT}        # the bundle carries the private record
     require(data['state'] == STATE and data['configuration'] == 'A10_EMU' and not data.get('demo')
-            and tuple(data['adaptations']) == ADAPTATIONS and data['boot_files'] == BOOT,
+            and tuple(data['adaptations']) == ADAPTATIONS and data['boot_files'] == boot,
             'not the approved A10_EMU disk-only bundle')
     local = root / 'Local'
 
@@ -343,7 +340,7 @@ def verify_bundle(root, *, full=True):
     for name, digest in data['guest_programs'].items():
         require(file_hash(owned('k706-qemu/guest/' + name)) == digest, f'{name}: hash mismatch')
     with zipfile.ZipFile(owned('Firmware.zip')) as archive:
-        for name, digest in BOOT.items():
+        for name, digest in boot.items():
             require(hashlib.sha256(archive.read(name)).hexdigest() == digest, f'{name}: SHA-256 mismatch')
     return {'state': STATE, 'layers': len(layers), 'disk_file_bytes': sum(item['bytes'] for item in layers),
             'manifest': MANIFEST_SHA256, 'hashed_all_layers': full, 'snapshots': 0}

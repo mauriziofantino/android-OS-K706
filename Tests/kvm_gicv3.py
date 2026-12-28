@@ -24,6 +24,7 @@ from Emulation import emmc, kvm_gicv3 as kvm, kvm_timing, stock  # noqa: E402
 from Emulation.guest import build as guest  # noqa: E402
 from Kernel import fdt  # noqa: E402
 from Scripts import cm3588 as ctl  # noqa: E402
+from Scripts.known_digests import known  # noqa: E402
 from Emulation.console_tap import Await as stock_await  # noqa: E402
 
 
@@ -76,6 +77,10 @@ class KvmContracts(unittest.TestCase):
         patcher = mock.patch.object(ctl, 'IDENTITY', ROOT / 'Tests' / 'no-such-identity.json')
         patcher.start()
         self.addCleanup(patcher.stop)
+        # public: one fixture value instead of the private digests of the firmware files
+        digests = mock.patch.object(ctl, 'known', return_value='ef' * 32)
+        digests.start()
+        self.addCleanup(digests.stop)
 
     def test_tree_aff0_hvc_unchanged_gic(self):
         tree = fixture()
@@ -919,7 +924,7 @@ class KvmContracts(unittest.TestCase):
 
     def test_irq_and_redistributor_evidence(self):
         result = {'profile_variant': kvm.PROFILE, 'kvm_prestart': {'irqchip': 'kvm-arm-gicv3'},
-                  'kvm_timing': {'verified': True}, 'inputs': {'Image': kvm.BOOT['boot/Image']}}
+                  'kvm_timing': {'verified': True}, 'inputs': {'Image': ctl.known('boot/Image')}}
         text = ('[    0.000000] c0 Booting Linux on physical CPU 0x0\n'
                 '[    1.200000] c0 k706-entropy (A10_EMU_KVM_GICV3, testbench): ttyS4 128 bytes, credited 512 bits, '
                 'input pool 3 -> 387 bits\n[    1.210000] c0 random: crng init done\n'
@@ -937,6 +942,10 @@ class KvmContracts(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=ROOT / 'Tests') as tmp:
             (Path(tmp) / 'k706-bundle.json').write_text('{}')
             with self.assertRaisesRegex(ValueError, 'manifest'):
+                kvm.verify_bundle(tmp)
+            approved = kvm.file_hash(Path(tmp) / 'k706-bundle.json')
+            with mock.patch.object(kvm, 'MANIFEST_SHA256', approved), \
+                    self.assertRaisesRegex(RuntimeError, 'boot/Image cannot be checked'):    # no private record
                 kvm.verify_bundle(tmp)
 
 
@@ -997,8 +1006,8 @@ class ExportTests(unittest.TestCase):
         self.assertNotIn('-bios', args)
         self.assertNotIn('-incoming', args)
         self.assertTrue(run.touch_bridge)
-        self.assertEqual(kvm.BOOT['boot/Image'], stock.sha256(run.image))
-        self.assertEqual(kvm.BOOT['boot/ramdisk.cpio.gz'], run.ramdisk_record['original_sha256'])
+        self.assertEqual(known('boot/Image', self.local), stock.sha256(run.image))
+        self.assertEqual(known('boot/ramdisk.cpio.gz', self.local), run.ramdisk_record['original_sha256'])
         stop = stock.StockRun(kvm.PROFILE, firmware=self.fw, smp=4, mem=6144, accel='kvm', mcu='firmware',
                               from_state=kvm.STATE, kvm_guest_reset='stop', save_state='kvm3-dry-clean')
         stop.overlay = 'kvm3-dry.qcow2'
@@ -1040,7 +1049,7 @@ class ExportTests(unittest.TestCase):
                 self.assertIsNone(tcg_tree.find('/aliases').get(kvm.ENTROPY_ALIAS))
                 self.assertEqual('disabled', tcg_tree.find(kvm.ADI).text('status'))
                 self.assertFalse(tcg_tree.find('/soc').has('dma-coherent'))
-        self.assertEqual(stock.sha256(stock.load_runtime_dtb(self.fw)), kvm.BOOT['boot/runtime.dtb'])
+        self.assertEqual(stock.sha256(stock.load_runtime_dtb(self.fw)), known('boot/runtime.dtb', self.local))
 
     def test_disposable_timing_and_neighbours(self):
         tmp = ROOT / 'Local/tmp'

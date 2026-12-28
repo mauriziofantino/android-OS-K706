@@ -58,7 +58,7 @@ class Layout(unittest.TestCase):
         self.assertTrue(all(lp.parse(image, i) == ref for i in slots))
         self.assertEqual(set(offsets), set(build.IMAGES))
         for name, offset in offsets.items():
-            length = build.VENDOR_SIZE if name == 'vendor' else build.IMAGES[name][0]
+            length = build.VENDOR_SIZE if name == 'vendor' else build.IMAGES[name]
             self.assertEqual([(offset // 512, length // 512)], lp.partition_extents(ref, name))
             self.assertEqual(0, offset % build.MIB)
             self.assertLessEqual(offset + length, 4299161600)

@@ -116,8 +116,8 @@ def boot_files(carrier):
     kernel = boot[page:page + kernel_size]
     pos = page + (kernel_size + page - 1) // page * page
     rd = boot[pos:pos + ramdisk_size]
-    require(a.sha256(kernel) == '8e0d41973162946053384dcac3ba31980542c3df467acc611b265b35f1660258', 'kernel')
-    require(a.sha256(rd) == '3ce187bfbc24d987cec9b5d465c44d36c6a218f9e4b5b9fefa03c0aa70916c42', 'ramdisk')
+    require(a.sha256(kernel) == build.pinned('caros/Image'), 'kernel')
+    require(a.sha256(rd) == build.pinned('boot/ramdisk.cpio.gz'), 'ramdisk')       # the original K706 ramdisk
     rd, _ = a.ramdisk_with_sockbuf(rd, portable=True)
     rd, _ = kvm.ramdisk_with_entropy(rd, *a.guest.portable_program(kvm.ENTROPY_PROGRAM))
     original = stock.load_runtime_dtb()

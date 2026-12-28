@@ -41,11 +41,13 @@ Posizionare i seguenti input sotto `Local/caros`, mai in Git. Il costruttore non
 
 | File locale | Provenienza | SHA-256 atteso |
 |---|---|---|
-| `Local/caros/update.zip` | OTA completa fornita dall'utente, non l'APK | `519f518096b2284c8459514855475fd4c0a211fd60ce12bddde9e1d43bf52061` |
+| `Local/caros/update.zip` | OTA completa fornita dall'utente, non l'APK | nel registro privato |
 | `Local/caros/way-arm6418.zip` | [Waydroid ARM64 MAINLINE 18.1, 2025-06-28](https://sourceforge.net/projects/waydroid/files/images/vendor/waydroid_arm64/lineage-18.1-20250628-MAINLINE-waydroid_arm64-vendor.zip/download) | `e3b81b0c7f86d316350081a5d43622dd5dc2f9e028f10a715422133853ba886c` |
 | `Local/caros/way-arm6420.zip` | [Waydroid ARM64 MAINLINE 20.0, 2026-10-22](https://sourceforge.net/projects/waydroid/files/images/vendor/waydroid_arm64/lineage-20.0-20261022-MAINLINE-waydroid_arm64-vendor.zip/download) | `89d5fb9a5c977adcc9fc7755483d3762c397b9c8579524f9d1df052b51c83fb3` |
 
-Le impronte dei due insiemi di driver ARMv7/ARM64 e delle immagini sono fissate nel codice.
+Le impronte dei due insiemi di driver ARMv7/ARM64 sono fissate nel codice. Quelle dell'OTA e delle sue immagini
+sono private: il programma le legge da `Local/firmware-digests.json` del banco (`Scripts/known_digests.py`), da
+copiare dal PC di laboratorio, e senza quel file si ferma.
 Gli indici pubblici sono su [Waydroid OTA](https://ota.waydro.id/vendor/waydroid_arm64/MAINLINE.json).
 Non si eseguono gli installer né si estraggono percorsi arbitrari dagli archivi. I binari e le rispettive
 licenze restano nei pacchetti di origine; nessun binario proprietario o di terzi viene incluso nel repository.
@@ -69,7 +71,7 @@ aggiuntive in `Local/caros/app`, con `Local/caros.sh` che punta a `caros/app/Scr
 Per riprodurla, esportare dal commit di questo profilo i soli percorsi:
 
 ```sh
-git archive HEAD Scripts/caros.sh Emulation/caros.py Emulation/caros_build.py \
+git archive HEAD Scripts/caros.sh Scripts/known_digests.py Emulation/caros.py Emulation/caros_build.py \
     Emulation/guest/caros_mapper.c Emulation/QEMU/caros/caros-hardware.patch
 ```
 

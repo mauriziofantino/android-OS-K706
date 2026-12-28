@@ -19,14 +19,14 @@ import tempfile
 from Emulation import adaptations as a, datafs, emmc
 from Emulation.graphics import ext4edit, lpmeta
 from Emulation.kvm_gicv3 import require
+from Scripts.known_digests import known
 
 # File offsets and original words proven by E-A10-WATCHDOG / W-47 and Tests/run.py.
 # Never accept a different build just because a block/word looks similar.
 SITES = {
-    'watchdog_multiplier': (a.WATCHDOG_ODEX, a.WATCHDOG_ORIGINALS[a.WATCHDOG_ODEX],
-                            a.WATCHDOG_DEFAULT_MS, ((22472064, 0xd29d4c15), (22474980, 0xd29d4c03))),
-    'permctrl_multiplier': (a.PERMCTRL_OAT, a.PERMCTRL_ORIGINALS[a.PERMCTRL_OAT],
-                           a.PERMCTRL_DEFAULT_MS, ((32156512, 0xd28ea600),)),
+    'watchdog_multiplier': (a.WATCHDOG_ODEX, a.WATCHDOG_DEFAULT_MS,
+                            ((22472064, 0xd29d4c15), (22474980, 0xd29d4c03))),
+    'permctrl_multiplier': (a.PERMCTRL_OAT, a.PERMCTRL_DEFAULT_MS, ((32156512, 0xd28ea600),)),
 }
 
 
@@ -129,7 +129,8 @@ def digest(data):
 
 
 def plan_file(content, key, factor, inherited):
-    path, pinned, base, sites = SITES[key]
+    path, base, sites = SITES[key]
+    pinned = known(path, emmc.LOCAL)
     restored = bytearray(content)
     source_hw, source_imm, before_ms = a.scaled_timeout(base, inherited, key)
     hw, imm, after_ms = a.scaled_timeout(base, factor, key)

@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from Emulation import kvm_gicv3 as kvm, stock  # noqa: E402
 from Emulation.console_tap import Await  # noqa: E402
+from Scripts.known_digests import known  # noqa: E402
 
 LOCAL = ROOT / 'Local'
 LOGS = LOCAL / 'cm3588'
@@ -375,7 +376,7 @@ def evaluate(phase, smp, result, console, screens, plan=None, identity=None):
     checks = {
         'KVM GICv3 paused check': result.get('profile_variant') == kvm.PROFILE
         and result.get('kvm_prestart', {}).get('irqchip') == 'kvm-arm-gicv3',
-        'original Image': result.get('inputs', {}).get('Image') == kvm.BOOT['boot/Image'],
+        'original Image': result.get('inputs', {}).get('Image') == known('boot/Image'),
         'timing readback': result.get('kvm_timing', {}).get('verified') is True,
         'kernel': 'Booting Linux on physical CPU' in log,
         'PSCI': 'psci: PSCIv' in log,
@@ -406,7 +407,7 @@ def evaluate(phase, smp, result, console, screens, plan=None, identity=None):
             'IPI': smp == 1 or bool(re.search(r'^\s*IPI\d+:\s+(?:0\s+)*[1-9]', transcript, re.M)),
             'logical partitions': all(f'Created logical partition {p} ' in log for p in ['system', 'vendor', 'product']),
             'init': all(t in log for t in ('init first stage started', "Switching root to '/system'", 'init second stage started')),
-            'guest ELF32': bool(re.search(r'^K3_ELF32 0 ' + kvm.DHCPCD_SHA256 + r'\s*$', transcript, re.M))
+            'guest ELF32': bool(re.search(r'^K3_ELF32 0 ' + known('/system/bin/dhcpcd') + r'\s*$', transcript, re.M))
             and bool(re.search(r'^dhcpcd 5\.5\.6\b', transcript, re.M)),
             # init_expand.rc sizes the ART heap from the bootloader's DDR range (16 MiB default without it)
             'ART heap from the DDR size': bool(heaps) and all(heap == expected_heap for heap in heaps),

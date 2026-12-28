@@ -1,5 +1,19 @@
 # Change log
 
+## 0.3.16-kvm3-1 · 2026-12-28 UTC · experimental/cm3588-kvm-gicv3 (firmware digests kept out of the repository)
+
+- The SHA-256 values of the original firmware files, of their copies changed for the test bench and of the carOS
+  package are no longer written in programs, tests or documents, neither whole nor shortened. Digests of QEMU
+  builds, public downloads, authored programs, the bundle manifest and saved VM states stay. Earlier commits still
+  contain the removed values.
+- New `Scripts/known_digests.py`: the programs read the expected digest from the private file
+  `Local/firmware-digests.json`. Without a valid entry the check stops with the reason; there is no fallback.
+  A CM3588 that takes this version needs that file in its `Local/` folder.
+- `Scripts/k706_bundle.py export` adds that file to the private bundle and `verify` reports when it is missing;
+  `Scripts/Deploy-CM3588.ps1` expects it (20 files).
+- Tests on the lab PC: public suites and the checks against the original firmware and the bundle. Not repeated on
+  the CM3588 itself.
+
 ## 0.3.16-kvm3 · 2026-12-22 UTC · experimental/cm3588-kvm-gicv3 (CM3588 KVM: launcher, restarts, touch)
 
 Branch only, not merged into `main`. Details and numbers in `Documentation/CM3588_KVM_GICV3.md`.

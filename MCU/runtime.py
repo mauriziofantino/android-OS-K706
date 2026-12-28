@@ -17,7 +17,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from MCU.qf05 import Board, FLASH, SRAM, arm, uc, EXPECTED, LOCAL
+from MCU.qf05 import Board, FLASH, SRAM, arm, uc, known, LOCAL
 from Automotive.qf import Decoder, command, describe
 
 RCC = 0x40021000
@@ -758,7 +758,7 @@ def replay_trace():
             port = trace['uart'][0]
             writes = bytes(item[2] for item in port['tx_writes'])
             entered = bytes(item[2] for item in port['rx_reads'])
-            if not (trace.get('firmware_sha256') == EXPECTED and trace.get('patches') == 0
+            if not (trace.get('firmware_sha256') == known('mcu.bin') and trace.get('patches') == 0
                     and all(row[3] == 27 for row in port['tx_writes'] + port['rx_reads'])
                     and writes.hex() == port['tx'] == ''.join(item['guest_rx'] for item in record['wire'])
                     and entered.hex() == port['rx_consumed'] == record['guest_stream']):
@@ -855,7 +855,7 @@ def scenario(profile):
         log.writestr(tag + 'run.json', json.dumps(result))
         log.writestr(tag + 'progress.json', json.dumps(progress))
     print(tag, result['stop'], result['reason'], result['unsupported'][-1:])
-    if result['firmware_sha256'] != EXPECTED or result['stop'] != 'budget':
+    if result['firmware_sha256'] != known('mcu.bin') or result['stop'] != 'budget':
         raise SystemExit(1)
 
 
@@ -887,7 +887,7 @@ def main():
     print('irq', result['irq'], 'active', result['active'], 'PC', result['pc'])
     print('ports', [(row['divider'], row['control'], row['tx'][:88], row['rx_consumed']) for row in result['uart']])
     print('MMIO', result['events'][-3:])
-    if result['firmware_sha256'] != EXPECTED:
+    if result['firmware_sha256'] != known('mcu.bin'):
         raise ValueError('guest application changed')
 
 

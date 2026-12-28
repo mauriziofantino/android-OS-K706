@@ -17,14 +17,12 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'Local/py'))
 import brotli
+from known_digests import known
 from verify import RAW, OTAS, LOCAL, require, digest
 
 BLOCK = 4096
 CHUNK = 4 * 1024 * 1024
-OTAHASH = {
-    '2023': '8dbfc68ebe478f04fa67d8d66c8216ed0289aaa40ef3641089a0a506c896a7b9',
-    '2026': 'd101a80f7fa77720f903581870ea4863047507142ebb0d98659d8b7bd7196fdc',
-}
+OTA_YEARS = ('2023', '2026')
 
 
 def sha(data):
@@ -215,8 +213,8 @@ def make_bundle():
     require(not destination.exists(), 'preserving earlier output')
     require(shutil.disk_usage(LOCAL).free > 23 * 1024**3, 'requires 23 GiB scratch/free')
     report = dict(sha256={}, boot={}, ota={}, script=digest(Path(__file__)))
-    for y, expected in OTAHASH.items():
-        require(digest(OTAS / y / 'update.zip') == expected, 'unexpected original ' + y)
+    for y in OTA_YEARS:
+        require(digest(OTAS / y / 'update.zip') == known(f'ota/{y}/update.zip'), 'unexpected original ' + y)
     with tempfile.TemporaryDirectory(dir=LOCAL / 'tmp') as folder:
         temp = Path(folder)
         result = temp / 'working.zip'

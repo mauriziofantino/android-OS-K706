@@ -22,7 +22,7 @@ Configuration **STOCK** = original Android 10 userspace + original Linux 4.14.13
 
 |Checkpoint|Status|Evidence / missing condition|
 |---|---|---|
-|S0 original kernel instruction execution|VERIFIED|Original Image (`2c944a86…0776`) runs at EL1; 331-record printk ring read from guest RAM through kallsyms. E-S3-SYMBOLS, E-S3-UNDEF|
+|S0 original kernel instruction execution|VERIFIED|Original Image runs at EL1; 331-record printk ring read from guest RAM through kallsyms. E-S3-SYMBOLS, E-S3-UNDEF|
 |S1 EL3/PSCI integration and SMP|VERIFIED (authored monitor)|PSCI 1.0 over SMC, SiP `0x82000100` answered `SMC_UNK`, 4 CPUs via `CPU_ON`. Not the original secure monitor or Trusty. E-S3-VSM, E-S3-SMP|
 |S2 original Android first-stage init|VERIFIED|`init: init first stage started!`, fstab read, waits for `metadata` and `super`. E-S3-INIT|
 |S3 kernel detects virtual eMMC|VERIFIED (k706, QEMU eMMC model)|Original `sprd-sdhcr11` on the SDHC r11p1 model: `mmcblk0: mmc0:0001 QEMU!! 116 GiB`, boot0/1, `p1 … p46` from the original GPT; Auto-CMD23 required (E-S3-EMMC-DETECT, E-S3-CMD23)|

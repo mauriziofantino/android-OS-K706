@@ -254,8 +254,8 @@ reboot: Power down
 Hashes below are SHA-256 of private outputs, not redistribution grants. The log archive is append-only during the session and excluded from self-hashing.
 
 ```text
-Firmware.zip 12860086802 eb56ef0780033c40badf58f93e2503d0024dde54c1f59a9e6f13450965172622
-Inventory.zip 394216 2802e007b9cacde11fb336974cf99e86042a72add77aca4d98f4511b39fb52cc
+Firmware.zip 12860086802 (digest in the private record)
+Inventory.zip 394216 (digest in the private record)
 Image 39959040 77bf0848e2a8d6bf76fadafd8386c608f63f87681adb2c63af41906fa73d7304
 geometry.qcow2 524288 8c88b8f80c871e8ec11049bb6a6074b8ae8210843896414ab345b56bd2b131c8
 work.qcow2 198656 72acf642878eb82ff6419fde3447641ba80ceaef72176a6b9164565804be452e

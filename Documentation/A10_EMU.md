@@ -30,7 +30,10 @@ Authorised by the user on 18 Dec 2026: W-37 option A and W-39 option B, on these
 
 All changes are applied to the vendor partition as STOCK_SWIFTSHADER presents it (the original vendor with the
 three 64-bit SwiftShader libraries, the 32-bit alias and two `build.prop` lines, `GRAPHICS_PROFILES.md`). Seven
-files change; no file is added or removed; 11 blocks of 4 KiB are written.
+files change; no file is added or removed; 11 blocks of 4 KiB are written. The SHA-256 values of the original
+firmware files and of their changed copies are not published: they are in the private record
+`Local/firmware-digests.json` (`Scripts/known_digests.py`). `gralloc-linear`, `watchdog-scale` and
+`permctrl-timeout` refuse to change a file that does not have the recorded digest.
 
 Since 19 Dec 2026 (authorisation of W-43, W-39 option C and the interactive demo) three more adaptations exist;
 they also touch the system partition (`watchdog-scale`, two instructions), the boot files (`init-sockbuf`: a second
@@ -42,10 +45,10 @@ Since 20 Dec 2026 (authorisation of W-47 options A and B) two more exist: `permc
 
 ### gralloc-linear (W-37 option A)
 
-| File | Bytes | SHA-256 before (original) | SHA-256 after | Change |
-|---|---|---|---|---|
-| `/vendor/lib64/hw/gralloc.ums512.so` (A64) | 85,648 | `9d5ab7d9…f706` | `f6e54f20…fcbb` | 6 instructions `mov w8, #0x188f` → `mov w8, #0x188d` at file offsets 0xd770, 0xd954, 0xda90, 0xdccc, 0xe508, 0xe5c0 (`e8118352` → `a8118352`, one byte each) |
-| `/vendor/lib/hw/gralloc.ums512.so` (Thumb-2) | 72,152 | `f09b1aea…caa9` | `20c4298c…f92c` | 1 instruction `movw r2, #0x188f` → `movw r2, #0x188d` at file offset 0xa5de (`41f68f02` → `41f68d02`, one byte) |
+| File | Bytes | Change |
+|---|---|---|
+| `/vendor/lib64/hw/gralloc.ums512.so` (A64) | 85,648 | 6 instructions `mov w8, #0x188f` → `mov w8, #0x188d` at file offsets 0xd770, 0xd954, 0xda90, 0xdccc, 0xe508, 0xe5c0 (`e8118352` → `a8118352`, one byte each) |
+| `/vendor/lib/hw/gralloc.ums512.so` (Thumb-2) | 72,152 | 1 instruction `movw r2, #0x188f` → `movw r2, #0x188d` at file offset 0xa5de (`41f68f02` → `41f68d02`, one byte) |
 
 **Reason.** Android 10 SurfaceFlinger renders its client target through an EGLImage; the buffer has usage 0x1a00
 (GPU render target, composer client target, no CPU bit). The original Arm Mali gralloc decides the layout from
@@ -93,13 +96,13 @@ Three lines are inserted after the `service` line of six vendor services, nothin
 | `vendor.nsproxy` | `/vendor/etc/init/storageproxyd_androidp.rc` | Trusty IPC | `failed (-2) to connect to storage server`, exit 1 |
 | `vendor.tsupplicant` | `/vendor/etc/init/tsupplicant.rc` | TEE firmware supplicant (Trusty) | exits with status 0 after every start; restarted because it is not oneshot |
 
-| File | Bytes before → after | SHA-256 before | SHA-256 after (current, with `oneshot`) |
-|---|---|---|---|
-| `android.hardware.keymaster@4.0-unisoc.service.rc` | 157 → 282 | `fabc15e8…0210` | `32464a12…6cfa` |
-| `android.hardware.vibrator@1.0-service.rc` | 128 → 253 | `d3227ec6…ea23` | `c4f06958…684b` |
-| `refnotify.rc` | 107 → 232 | `65a1ebb1…9e84` | `1697d7aa…12cd` |
-| `storageproxyd_androidp.rc` (two services) | 1,597 → 1,847 | `a1b4e43b…1373` | `d5ff3d84…ff5f` |
-| `tsupplicant.rc` (`vendor.tsupplicant` only; `vendor.tsupplicant-cali` untouched) | 420 → 545 | `54e5bbab…e204` | `85c82532…5836` |
+| File | Bytes before → after (current, with `oneshot`) |
+|---|---|
+| `android.hardware.keymaster@4.0-unisoc.service.rc` | 157 → 282 |
+| `android.hardware.vibrator@1.0-service.rc` | 128 → 253 |
+| `refnotify.rc` | 107 → 232 |
+| `storageproxyd_androidp.rc` (two services) | 1,597 → 1,847 |
+| `tsupplicant.rc` (`vendor.tsupplicant` only; `vendor.tsupplicant-cali` untouched) | 420 → 545 |
 
 The first layer (used by the first run) inserted only the comment and `disabled` (sizes 270, 241, 220, 1,823 and
 533 bytes).
@@ -127,9 +130,9 @@ loops, not a function that the emulated STOCK system had. keystore keeps waiting
 
 ### watchdog-scale (W-43, authorised 19 Dec 2026)
 
-| File | Bytes | SHA-256 before (original) | SHA-256 after (multiplier 5) |
-|---|---|---|---|
-| `/system/framework/oat/arm64/services.odex` (OAT 170, compiler filter `speed`, AOT code of `services.jar`) | 29,877,928 | `88666902…4300` | `1f057e83…22c0` |
+| File | Bytes, before and after |
+|---|---|
+| `/system/framework/oat/arm64/services.odex` (OAT 170, compiler filter `speed`, AOT code of `services.jar`) | 29,877,928 |
 
 | Method | File offset | Before | After |
 |---|---|---|---|
@@ -165,7 +168,7 @@ it. On the device the start-up phase concerned takes seconds; the change only co
 
 | Part | Content | SHA-256 |
 |---|---|---|
-| Ramdisk (boot file, applied by `stock.py`) | original `rd.gz` (793,786 bytes, byte-identical first), 2 zero bytes, a second gzip newc archive (3,010 bytes) with `/k706-sockbuf` 0755; 796,798 bytes; device-tree `linux,initrd-end` follows | `fc881a7c…2850` (original `3ce187bf…6c42`) |
+| Ramdisk (boot file, applied by `stock.py`) | original `rd.gz` (793,786 bytes, byte-identical first), 2 zero bytes, a second gzip newc archive (3,010 bytes) with `/k706-sockbuf` 0755; 796,798 bytes; device-tree `linux,initrd-end` follows | private record |
 | Boot argument | `rdinit=/k706-sockbuf` appended to the allowlisted original arguments | — |
 | `/vendor/bin/k706-sockbuf` (new, 0755 root:shell, `vendor_file` like `/vendor/bin/awk`) | the same program (`Emulation/guest/k706_sockbuf.c`, freestanding AArch64, clang 22.1.3 + ld.lld, 6,776 bytes) | `3877d316…4ffc` |
 | `/vendor/etc/init/k706-a10emu-sockbuf.rc` (new, 0644 root:root, `vendor_configs_file` like `refnotify.rc`) | `on early-init`: `write /proc/sys/net/core/wmem_default 229376` and one kernel-log line | `97b9fda8…` |
@@ -212,9 +215,9 @@ driver; the bench's UART2 (`ttyS2`, the Bluetooth module of `gocsdk`) is deliber
 
 ### permctrl-timeout (W-47 option A, authorised 20 Dec 2026)
 
-| File | Bytes | SHA-256 before (original) | Method | File offset | Before | After (multiplier 20) |
-|---|---|---|---|---|---|---|
-| `/system/framework/arm64/boot-framework.oat` (boot image, AOT code of `framework.jar`) | 45,657,408 | `37d2b034…4faa` | `android.permission.PermissionControllerManager$RemoteService.getRemoteRequestMillis()` | 32,156,512 | `d28ea600` `movz x0, #0x7530` (30000) | `d2a00140` `movz x0, #0xa, lsl #16` (655360) |
+| File | Bytes | Method | File offset | Before | After (multiplier 20) |
+|---|---|---|---|---|---|
+| `/system/framework/arm64/boot-framework.oat` (boot image, AOT code of `framework.jar`) | 45,657,408 | `android.permission.PermissionControllerManager$RemoteService.getRemoteRequestMillis()` | 32,156,512 | `d28ea600` `movz x0, #0x7530` (30000) | `d2a00140` `movz x0, #0xa, lsl #16` (655360) |
 
 **Original behaviour.** At start-up `PermissionPolicyService` asks the PermissionController app to grant or upgrade
 the default runtime permissions through `PermissionControllerManager`; every request of its `RemoteService` has the
@@ -238,7 +241,7 @@ would crash system_server after 30 s.
 | `/vendor/etc/init/k706-a10emu-bootanim.rc` (new, 0644 root:root, `vendor_configs_file`) | `on early-init`: `setprop debug.sf.nobootanimation 1` |
 
 **Original behaviour.** `bootanim` is a `disabled`, `oneshot` service (`/system/etc/init/bootanim.rc`) that
-SurfaceFlinger starts; the original `/system/bin/bootanimation` (`cd099c40…a499`) reads `debug.sf.nobootanimation`
+SurfaceFlinger starts; the original `/system/bin/bootanimation` reads `debug.sf.nobootanimation`
 (and `ro.boot.quiescent`) and, as in AOSP, exits at once when it is set. On the bench SurfaceFlinger and
 bootanimation render the animation with SwiftShader and take 43 % of the four vCPUs (E-A10-BOOT6); the vendor
 `system_rescue` counts the time the animation runs (KNOWN_ISSUES 61).
@@ -288,9 +291,9 @@ a separate layer, or run without `--adapt` for STOCK. A state saved from an A10_
 ## Baseline integrity
 
 Manifest before the first layer (`Local/k706-qemu/a10emu/baseline-before.json`, 18 Dec 2026 19:58 UTC, 46 s):
-28 files (Firmware.zip 12,860,086,802 bytes `eb56ef07…`, `stock-base.qcow2` `fe601c30…`, four STOCK_SWIFTSHADER
+28 files (Firmware.zip 12,860,086,802 bytes, `stock-base.qcow2`, four STOCK_SWIFTSHADER
 layers, four userdata layers, five STOCK states with their descriptions) plus the derived hashes of the original
-kernel `Image` (`2c944a86…0776`), ramdisk (`3ce187bf…6c42`), both gralloc copies and the five .rc files.
+kernel `Image`, ramdisk, both gralloc copies and the five .rc files.
 After the first A10_EMU run (`baseline-after-run1.json`, 30 files including the new A10_EMU state): 0 differences.
 
 ## Condition 4: QF services and MCU

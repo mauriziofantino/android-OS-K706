@@ -23,7 +23,7 @@ BASE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BASE))
 from Emulation.arm64 import IMAGE_HASH
 from Automotive.qf import command, Decoder
-from MCU.runtime import FirmwareLink, EXPECTED
+from MCU.runtime import FirmwareLink, known
 
 LOCAL = BASE / 'Local'
 RUNS = LOCAL / 'S2.zip'
@@ -271,7 +271,7 @@ def exchange(folder, kernel, record, transport, kvm=False):
     ensure(bytes(output) == b''.join(expected), 'serial traffic differs')
     ensure(bytes(mcu.uarts[0].read_bytes) == bytes(output), 'guest requests not read by original handler')
     ensure(all(item[3] == 27 for item in mcu.uarts[0].tx_writes), 'unexpected transmitter')
-    ensure(mcu.report()['firmware_sha256'] == EXPECTED, 'firmware changed')
+    ensure(mcu.report()['firmware_sha256'] == known('mcu.bin'), 'firmware changed')
 
 
 def run(only=False, kvm=False):

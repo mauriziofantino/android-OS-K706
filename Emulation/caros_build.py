@@ -12,6 +12,7 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
@@ -19,17 +20,16 @@ import zipfile
 from Emulation import adaptations as a, datafs, emmc, kvm_gicv3 as kvm, kvm_timing as timing
 from Emulation.graphics import ext4edit, lpmeta
 
+# Last in the path: only a source-only install next to an older A10 checkout takes the module from here.
+sys.path.append(str(Path(__file__).resolve().parents[1] / 'Scripts'))
+from known_digests import known  # noqa: E402
+
 ROOT = emmc.LOCAL.parent
 STORE = ROOT / 'Local/caros'
 ARCHIVE = STORE / 'update.zip'
 BASE = STORE / 'caros16-base.qcow2'
 BLANK = emmc.STORE / 'stock-userdata-ext4-silent.qcow2'
-PACKAGE_HASH = '519f518096b2284c8459514855475fd4c0a211fd60ce12bddde9e1d43bf52061'
-IMAGES = {
-    'product': (16777216, 'f6c84544ec44e09b81517e65d7ccde6198fe4c233b07da0f4ac905ae54d93e7f'),
-    'vendor': (312819712, 'cf6cee0a38b0c7fc368a2004cef296d2be092d9b9e7555b7f6495106fa03fe75'),
-    'system': (3211091968, 'a89530558386d1a089eddcb8451ff0078951a579b6c009c97883e66831dabfce'),
-}
+IMAGES = {'product': 16777216, 'vendor': 312819712, 'system': 3211091968}      # bytes
 BOOT_PARTS = ('boot', 'recovery', 'dtbo', 'vbmeta', 'vbmeta_bak', 'vbmeta_system', 'vbmeta_vendor')
 MIB = 1 << 20
 VENDOR_SIZE = 512 * MIB
@@ -38,6 +38,11 @@ VENDOR_SIZE = 512 * MIB
 def require(ok, reason):
     if not ok:
         raise ValueError(reason)
+
+
+def pinned(name):
+    """SHA-256 of a private input, from Local/firmware-digests.json of this bench."""
+    return known(name, emmc.LOCAL)
 
 
 def block_ranges(lines, blocks):
@@ -59,7 +64,7 @@ def block_ranges(lines, blocks):
 
 def extract_partition(archive, name, target):
     import brotli
-    size, digest = IMAGES[name]
+    size = IMAGES[name]
     lines = archive.read(f'{name}.transfer.list').decode('ascii').splitlines()
     decoder = brotli.Decompressor()
     buf = bytearray()
@@ -81,16 +86,17 @@ def extract_partition(archive, name, target):
         if tail:
             buf.extend(decoder.process(tail))
         require(decoder.is_finished() and not buf, 'trailing or incomplete Brotli data')
-    require(kvm.file_hash(target) == digest, 'partition digest ' + name)
+    require(kvm.file_hash(target) == pinned(f'caros/{name}.img'), 'partition digest ' + name)
 
 
 def extract_ota():
-    require(kvm.file_hash(ARCHIVE) == PACKAGE_HASH, 'unexpected carOS archive')
+    require(kvm.file_hash(ARCHIVE) == pinned('caros/update.zip'), 'unexpected carOS archive')
     with zipfile.ZipFile(ARCHIVE) as archive, tempfile.TemporaryDirectory(dir=STORE) as tmp:
-        for name, (size, digest) in IMAGES.items():
+        for name, size in IMAGES.items():
             target = STORE / (name + '.img')
             if target.exists():
-                require(target.stat().st_size == size and kvm.file_hash(target) == digest, 'old image ' + name)
+                require(target.stat().st_size == size and kvm.file_hash(target) == pinned(f'caros/{name}.img'),
+                        'old image ' + name)
                 continue
             print('Extracting', name, flush=True)
             scratch = Path(tmp) / target.name
@@ -122,11 +128,11 @@ def super_layout(head):
     original = lpmeta.parse(head, slots[0])
     lpmeta.validate(original)
     require({row['name'] for row in original['partitions']} == set(IMAGES), 'unexpected super layout')
-    offsets = {'product': MIB, 'vendor': MIB + IMAGES['product'][0]}
+    offsets = {'product': MIB, 'vendor': MIB + IMAGES['product']}
     offsets['system'] = offsets['vendor'] + VENDOR_SIZE
     extents = {}
     for name, offset in offsets.items():
-        length = VENDOR_SIZE if name == 'vendor' else IMAGES[name][0]
+        length = VENDOR_SIZE if name == 'vendor' else IMAGES[name]
         extents[name] = [(offset // 512, length // 512)]
     updated = lpmeta.with_extents(original, extents)
     size = geometry['metadata_max_size']
@@ -142,7 +148,7 @@ def super_layout(head):
 def build_base():
     os.umask(0o077)
     require(not BASE.exists() and not BASE.is_symlink(), 'base already exists')
-    require(kvm.file_hash(ARCHIVE) == PACKAGE_HASH, 'unexpected package')
+    require(kvm.file_hash(ARCHIVE) == pinned('caros/update.zip'), 'unexpected package')
     first, length = partition('super')
     with contextlib.closing(datafs.Qcow2(BLANK)) as original:
         head, offsets = super_layout(original.read(first, MIB))
@@ -154,9 +160,10 @@ def build_base():
             with raw.open('xb') as target:
                 target.truncate(length)
                 target.write(head)
-                for name, (size, digest) in IMAGES.items():
+                for name, size in IMAGES.items():
                     image = STORE / f'{name}.img'
-                    require(image.stat().st_size == size and kvm.file_hash(image) == digest, name)
+                    require(image.stat().st_size == size and
+                            kvm.file_hash(image) == pinned(f'caros/{name}.img'), name)
                     print(name, size, 'verified', flush=True)
                     target.seek(offsets[name])
                     with image.open('rb') as src:
@@ -253,8 +260,7 @@ def install_drivers(fs):
             else:
                 path = '/lib64/' + name
                 original = contents(fs, path)
-                require(a.sha256(original) == '5f7bb8974fbd5a7eada2d85e3fdcfa8d9c21defcabd0bd7875db0bc925645dc7',
-                        'unknown graphics mapper')
+                require(a.sha256(original) == pinned('caros/vendor' + path), 'unknown graphics mapper')
                 require(len(data) <= len(original), 'AArch64 graphics mapper too large')
                 fs.rewrite_file(path, data.ljust(len(original), b'\0'))
 
@@ -339,7 +345,7 @@ def build_hardware():
     require(not HARDWARE.exists() and not HARDWARE.is_symlink(), 'hardware already built')
     meta = json.loads(BASE.with_suffix('.json').read_bytes())
     source = STORE / 'vendor.img'
-    require(kvm.file_hash(source) == IMAGES['vendor'][1], 'vendor')
+    require(kvm.file_hash(source) == pinned('caros/vendor.img'), 'vendor')
     scratch = STORE / 'building-hardware.qcow2'
     with tempfile.TemporaryDirectory(dir=STORE) as work:
         image = Path(work) / 'vendor.img'
@@ -455,7 +461,7 @@ def verify_install():
 def prepare():
     """Expensive one-time preparation. Refuse to overwrite any input, other layer or user disk."""
     require(STORE.resolve() == STORE, 'unexpected carOS directory')
-    require(kvm.file_hash(ARCHIVE) == PACKAGE_HASH, 'carOS archive digest')
+    require(kvm.file_hash(ARCHIVE) == pinned('caros/update.zip'), 'carOS archive digest')
     require(kvm.file_hash(DRIVER_PACKAGE) == DRIVER_SHA256, 'Waydroid archive digest')
     require(kvm.file_hash(VULKAN_PACKAGE) == VULKAN_SHA256, 'Vulkan archive digest')
     print('Verifying K706 inputs...', flush=True)

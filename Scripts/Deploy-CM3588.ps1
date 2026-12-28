@@ -17,8 +17,8 @@ $Local = Join-Path $Bundle 'Local'
 $Manifest = Join-Path $Bundle 'k706-bundle.json'
 $Files = @(Get-ChildItem -LiteralPath $Local -Force -Recurse)
 if (($Files | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }) -or
-    @($Files | Where-Object { -not $_.PSIsContainer }).Count -ne 19) {
-    throw 'Unexpected private bundle contents. Use only the approved 19 files plus manifest.'
+    @($Files | Where-Object { -not $_.PSIsContainer }).Count -ne 20) {
+    throw 'Unexpected private bundle contents. Use only the approved 20 files (firmware-digests.json included) plus manifest.'
 }
 Write-Host "Verified locally for commit $Commit. Contains proprietary firmware."
 if (-not $Send) {

@@ -99,7 +99,7 @@ above the userdata layer; the base eMMC, the original images and the other layer
 3. **Added files:** the three libraries above in `/vendor/lib64/egl/` (root:root 0644, label
    `same_process_hal_file`, cloned from `libGLES_mali.so`), contiguous from block 74,917.
 4. **Added symlink:** `/vendor/lib/egl/libGLES_swiftshader.so -> libGLES_mali.so` (32-bit processes).
-5. **Modified file:** `/vendor/build.prop` (5,806 → 5,932 bytes, SHA-256 `d5aee565…` → `91394b21…`), two lines
+5. **Modified file:** `/vendor/build.prop` (5,806 → 5,932 bytes), two lines
    appended: a comment and `ro.hardware.egl=swiftshader`. Because init loads build.prop before any action, the
    original `setprop ro.hardware.egl "mali"` in `init.common.rc` is refused and logged ("Read-only property was
    already set"); `init.common.rc` stays byte-identical.
