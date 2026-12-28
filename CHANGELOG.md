@@ -1,5 +1,17 @@
 # Change log
 
+## 0.3.15-1 · 2026-12-28 UTC · firmware digests kept out of the repository
+
+- The SHA-256 values of the original firmware files, and of their copies changed for the test bench, are no longer
+  written in programs, tests or documents, neither whole nor shortened. Digests of QEMU builds, public downloads,
+  authored programs and saved VM states stay. Earlier commits still contain the removed values.
+- New `Scripts/known_digests.py`: the programs read the expected digest from the private file
+  `Local/firmware-digests.json`. Without a valid entry the check stops with the reason; there is no fallback.
+- `Scripts/k706_bundle.py export` adds that file to the private bundle and `verify` reports when it is missing.
+- Tests: public 59/59 (new `DigestRecordTests`; one of the two needs the private file and is skipped without it);
+  laboratory tests of the changed checks pass with the original firmware, and fail closed without the record or
+  with wrong values.
+
 ## 0.3.15 · 2026-12-20 UTC · checkpoint 3p (DPU rate, accelerated hosts, Android 16 plan)
 
 - QEMU `sprd-dpu-r4p0.refresh-hz` (0 = panel timing); `stock.py --dpu-refresh-hz N` for A10_EMU only (refused for

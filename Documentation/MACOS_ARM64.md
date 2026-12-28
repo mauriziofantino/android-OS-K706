@@ -72,7 +72,8 @@ monitor il kernel vede PSCI 1.0: è l'unica differenza osservata nel registro de
   scrive una descrizione portabile (percorso sotto `Local/`, dimensione e SHA-256 di ogni strato). Gli originali
   non vengono toccati. Il pacchetto contiene anche i file di avvio del firmware, i programmi ospite già compilati,
   i due settori GPT e l'archivio QF05 originale (`Local/raw-subset/`), perché sull'altro host l'archivio di
-  backup V3 non c'è.
+  backup V3 non c'è, e il registro privato delle impronte `Local/firmware-digests.json`, con cui i programmi
+  riconoscono i file del firmware (`Scripts/known_digests.py`).
 - **Snapshot completi della macchina** (RAM e dispositivi, demo): riprendibili solo con TCG, con la stessa build
   QEMU e la stessa configurazione della macchina. **Mai** tra TCG e HVF/KVM (modello CPU, EL3 e stato del GIC
   diversi). Su un host accelerato la demo si prepara con un avvio dallo stato disco e uno snapshot nuovo.
@@ -89,6 +90,8 @@ ridistribuire.
 4. Compilare QEMU: `bash Emulation/QEMU/build-unix.sh` (circa 10–20 minuti; risultato in
    `Local/k706-qemu/bin/` con `build-receipt.json`; verificare che `-accel help` elenchi `hvf`).
 5. Verificare il pacchetto: `python3 Scripts/k706_bundle.py verify --bundle .`
+   Se segnala `firmware-digests.json: missing` (pacchetto esportato prima del 28 dicembre 2026), copiare quel file
+   da `Local/` del PC di laboratorio.
 6. Benchmark, nell'ordine (ognuno termina da solo a fine misura):
    - `python3 Emulation/bench.py run --state NOME --accel tcg --label mac-tcg`
    - `python3 Emulation/bench.py run --state NOME --accel tcg --no-el3 --label mac-tcg-el1`

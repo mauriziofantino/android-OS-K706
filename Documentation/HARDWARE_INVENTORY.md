@@ -19,7 +19,7 @@ Source order: validated V3 runtime tree and boot arguments (E-DT), system proper
 The boot arguments select `hx8279_sl101pm32d1720_b06_wuxga`. The panel node defines **720 by 1280 native**. Preserve the owner's **1280 by 720 logical** landscape. The name alone does not specify active pixels or prove orientation. Require a common transform for input, touch edges, rear camera and composition; verify the sign of rotation and whether the HWC already rotates.
 
 - DSI RGB888, four lanes, work mode cell 1, PHY bit-clock field 552000, escape-clock field 20000 (raw vendor units). Pixel clock 76.8 MHz. Horizontal front/sync/back 100/33/100; vertical 20/16/30. \(76{,}800{,}000/(953\times1346)\simeq59.872\;\mathrm{Hz}\).
-- Reset-on cells `1 30 0 30 1 120`; reset-off `0 10`. Initial-command size 1,231 bytes, SHA-256 `144b5150a346eb18d9b2de96e9d227a05f7cddc83c73f69cafb675d46d074226`. Keep original commands private. Verify vendor packet encoding, delay units, ESD and power sequencing before porting.
+- Reset-on cells `1 30 0 30 1 120`; reset-off `0 10`. Initial-command size 1,231 bytes. Keep the original commands and their digest private. Verify vendor packet encoding, delay units, ESD and power sequencing before porting.
 - Runtime tree contains alternative touch candidates. Do not pick Goodix because another Ossuret board uses it. Record touch panel, PMIC rail, brightness and AVDD state as separate gates.
 
 Rebuild the private filtered contract with `python -B BSP/contract.py`. Comparison uses a deliberately bounded set of source files and literal compatible tokens, not register equivalence. It does not prove any physical implementation.

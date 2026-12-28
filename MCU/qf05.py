@@ -13,14 +13,15 @@ import zipfile
 
 DEV = Path(__file__).resolve().parents[1]
 LOCAL = DEV / 'Local'
+sys.path.insert(0, str(DEV / 'Scripts'))
 sys.path.insert(0, str(LOCAL / 'py'))
 import capstone
 import unicorn as uc
 from unicorn import arm_const as arm
+from known_digests import known
 
 FLASH = 0x08003800
 SRAM = 0x20000000
-EXPECTED = 'bd013e4465d1188c2e8a13ed9ad14e850f0b5be88f5976c9ce58a3eefaaf14b0'
 SOURCE = DEV.parent / 'ROCO_K706_Backup_V3' / 'Original_Firmware' / 'MCU'
 if not SOURCE.is_dir() and (LOCAL / 'raw-subset' / 'Original_Firmware' / 'MCU').is_dir():
     SOURCE = LOCAL / 'raw-subset' / 'Original_Firmware' / 'MCU'    # portable bundle (Scripts/k706_bundle.py)
@@ -33,7 +34,7 @@ def firmware():
     with zipfile.ZipFile(files[0]) as outer:
         with zipfile.ZipFile(io.BytesIO(outer.read(outer.namelist()[0]))) as inner:
             binary = inner.read('QF05.V02.13.20251124.004121/mcu.bin')
-    if hashlib.sha256(binary).hexdigest() != EXPECTED:
+    if hashlib.sha256(binary).hexdigest() != known('mcu.bin'):
         raise ValueError('Not the pinned original payload')
     return binary
 
@@ -51,7 +52,7 @@ def analyze(binary):
         literal = (table[1] & ~1) - base
         if binary[literal:literal + 6] == bytes.fromhex('0e4880f30888'):
             maps.append(hex(base))
-    return dict(bytes=len(binary), sha256=EXPECTED, sp=hex(table[0]), reset=hex(table[1]),
+    return dict(bytes=len(binary), sha256=hashlib.sha256(binary).hexdigest(), sp=hex(table[0]), reset=hex(table[1]),
                 vectors=[hex(x) for x in table], scatter=regions, candidate_maps=maps)
 
 
