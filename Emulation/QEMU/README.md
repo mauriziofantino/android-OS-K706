@@ -48,6 +48,10 @@ tree (~30 min on the lab PC); a source change rebuilds one file and relinks (~30
 | `src/hw/display/sprd_dpu.c` | UNISOC DPU r4p0 at `0x20300000` (8 KiB window: DPU, DPU MMU at +0x800, GSP r8p0 at +0x1000), GIC SPI 27 (GSP 26) | RUN/STOP/REG_UPDATE, interrupt registers, frame timer from the programmed timing and the `dpi-clock-hz` property (76.8 MHz, the original panel's pixel clock), scan-out through the MMU page table to a graphic console; 8-byte accesses (merged STP stores of the original driver) split into two 32-bit register accesses; `boot-running` property: leave reset running, as the original U-Boot hands the display over (set by `stock.py --display dpu`); GSP, write-back, version and LUT read-back logged and never answered. Viewing aids without effect on the guest (default off): `console-rotation` (0/90/180/270, counter-clockwise; 90 shows the 720x1280 panel as the 1280x720 landscape picture of `persist.sys.qf.sf.hwrotation=90`) and `lazy-redraw` (recompose only after a latched register update, at least every 15 refreshes) |
 | `src/hw/display/sprd_dsi.c` | MIPI DSI host r3p1 and D-PHY window at `0x20400000`, GIC SPI 30/31 | Storage and first-access logging only (8-byte accesses split as for the DPU); interrupts never raised (the original kernel does not program DSI on the first enable) |
 | `src/hw/misc/sprd_glb.c` | UNISOC global register block (`sprd-glb`): PMU APB `0x327e0000` with the MM power-domain rule, MM AHB `0x62200000` | 32-bit storage with SET (+0x1000) and CLR (+0x2000) aliases; a power-domain state field follows its force-shutdown bit; first access to any other register is logged (`LOG_UNIMP`, `mmio.log`); the register file is migrated |
+| `src/hw/misc/sprd_adi.c` | ADI controller at `0x32100000` with the SC2730 PMIC: watchdog and reboot mode, polled eFuse, write protection, crystal straps, model number (`pmic-reset=on` or `chain=on`) | Other PMIC registers are storage; no regulators, ADC, RTC or fuel gauge |
+| `src/hw/misc/sprd_i2c.c` | I2C0 and I2C4, polling master (`i2c0=on`, `i2c4=on`) | No DMA, no electrical behaviour; devices answer only if they are modelled |
+| `src/hw/misc/sprd_ce.c`, `sprd_secure.c` | `chain=on` only: cryptographic engine, secure fuses, secure AON registers, timers, firewall and clock registers used by the original SPL, SML and TrustOS | Results are calculated; unknown commands are never reported as done; firewall and clocks only keep what was written |
+| `src/hw/misc/k706_scout.c` | `chain=on,scout=on`: logs unknown accesses instead of faulting | Survey tool; its runs are not evidence |
 | `tools/k706-windres.py` | Build helper for `windres` below paths with spaces | Build only |
 | `patches/0000-…` | configure: venv interpreter and meson in 8.3 mixed form | Build only |
 | `patches/0001-…` | Kconfig and meson integration (machine, UART, AON counters; `sprd_glb.c`, `sprd_dpu.c` and `sprd_dsi.c` built under `CONFIG_K706` without a new symbol) | Build only |
@@ -57,6 +61,9 @@ tree (~30 min on the lab PC); a source change rebuilds one file and relinks (~30
 | `patches/0005-…` | `hw/sd/sd.c`: READ_MULTIPLE_BLOCK reads the blocks the transfer will still deliver (CMD23 count, or 64 KiB open-ended, at most 1 MiB) with one host request into a read-ahead window, instead of one `blk_pread` per 512-byte block (K706 NEXT W-44) | Host side only: the window is emptied by every command and by reset, ends at the end of the accessed partition, and every block it does not cover is read as before; data and status seen by the guest are identical to the unpatched card (qtest comparison). RPMB, single-block reads and all writes unchanged |
 | `patches/0006-…` | `hw/sd/sdhci.c`: the SDHC r11p1 vendor window and 32-bit block count are migrated together with QEMU's standard SDHCI state (K706 NEXT W-46) | Saved testbench states resume with the controller as the kernel left it; nothing else changes |
 | `patches/0007-…` | `hw/sd/sdhci.c`: SDMA on the SDHC r11p1 takes its address from 0x58-0x5f, as the original U-Boot driver does, instead of the block count at 0x00 | Boundary pause and resume follow the v4 rules; a bus error is only logged. ADMA2, used by the original Linux driver, is unchanged. Checked with `pi4/check_sdhc.py` on the Pi bench only |
+| `patches/0008-…` | Builds the four files of `src/hw/misc` above | Build only |
+| `patches/0009-…` | `hw/sd/sd.c`: optional second image (`-drive if=sd,index=1`) with the RPMB partition, its key and its write counter; own name for the saved RPMB section | Without the second image nothing changes. The radio's RPMB is in no backup: the partition starts empty |
+| `patches/0010-…` | `hw/sd/sdhci.c`: an SDMA transfer of the r11p1 goes on when the next address is written and the DMA status is enabled | Needed by the original SPL, which masks the status in between; other drivers see no change |
 
 Every device of the `k706` machine has migration state, so a running guest can be saved and resumed
 (`stock.py --demo-snapshot`, `Emulation/demo.py`). QEMU 11.1's `file:` migration URI fails on a Windows host
@@ -66,11 +73,28 @@ is `sdl2-compat` and loads `SDL3.dll` at run time; `k706qemu.py build` stages bo
 bin-next` (and `test --stage bin-next`) stage into another folder while a run is using `bin`; `stock.py
 --qemu-stage bin-next` runs that build.
 
-The eMMC itself is QEMU's `emmc` model (CID "QEMU!!", EXT_CSD HS 26/52, no HS200, no RPMB) fed with the
+The eMMC itself is QEMU's `emmc` model (CID "QEMU!!", EXT_CSD HS 26/52, no HS200, RPMB only with patch 0009) fed with the
 verified working-copy image from `Emulation/emmc.py` and, by default, the synthetic userdata layer from
 `Emulation/userdata.py`.
 
+## Original boot chain
+
+`-machine k706,el3=on,chain=on,kernel-entry=0x5700` starts CPU 0 in EL3 at the original SPL, which loads and verifies
+SML, TrustOS and U-Boot itself. `boot_chain.py` prepares the private inputs, runs it and reports the stages:
+
+```text
+python Emulation/QEMU/boot_chain.py run    --exe QEMU --disk EMMC_IMAGE --output PRIVATE_FOLDER --cpus 8 --compare
+python Emulation/QEMU/boot_chain.py verify --exe QEMU --disk EMMC_IMAGE --output PRIVATE_FOLDER
+```
+
+TCG only: KVM and HVF have no EL3. The DRAM training is replaced and the keys are laboratory values; the full list of
+differences is in [the audit](../../Documentation/BOOT_CHAIN_AUDIT.md), section B04. The Android launchers do not use it.
+
 ## Tests
+
+`check_boot_chain.py --exe QEMU` checks the devices of `chain=on` with QTest, without firmware: 23 tests with standard
+vectors and Python's own library as the reference, including a saved state and an RPMB that survives a restart.
+
 
 `k706qemu.py test` checks the machine and device list, then:
 

@@ -8,7 +8,7 @@ Neither RoCoUART2 nor C140g2 is an unmodified hardware reference.
 
 | Area | Evidence available on the Pi | Still unverified on the K706 |
 |---|---|---|
-| Boot | Direct kernel, DTB and ramdisk loading; KVM with four CPUs, GICv2 and EL3 off | Original boot ROM, SPL, U-Boot, verified boot, secure world, eight-core topology and GICv3 |
+| Boot | Android profiles: direct kernel, DTB and ramdisk loading; KVM with four CPUs, GICv2 and EL3 off. Separately, the original chain from SPL to the kernel console with TCG, eight CPUs and GICv3 | Mask ROM, DRAM training, real keys; Android started through the original chain |
 | Storage | Working QCOW2 layer over a prepared base; bulk eMMC transfers | Real controller timing, tuning, sudden power loss, protected state and device-specific restore |
 | Display and input | Emulated scanout at 12 Hz; host V3D or NEON; USB HID or touch bridge | Mali driver, panel timing, actual touch controller and wake path |
 | MCU | carOS UART0 connected to V08 firmware in the lab; RoCo UART0 logged only in the observed profile | Physical pin map, timing, supplies, DSP output and reverse video |
@@ -41,6 +41,7 @@ recoverability. See [recovery and stop conditions](RISK_REGISTER.md).
 |ACC/ignition/reverse/keys|IMPLEMENTED|Model transitions, requests and event sequence|Actual wake wiring, safety or frames|
 |Storage|VERIFIED|Synthetic reference geometry and QCOW2 checks|No userdata content, secure state or attached guest disk|
 |STOCK kernel (original 4.14.133 binary)|VERIFIED to STOCK S6; S7 partial; S8 blocked|Unmodified Image and ramdisk: S0–S2 on `virt`, S3–S6, Zygote, surfaceflinger, camera power domain, DRM display stack and HWC on the `k706` machine; console on the SPRD UART; printk ring through kallsyms; logcat on `/data`; `-icount` determinism (virt)|GPU, audio, modem, secure world, most clock/PMIC drivers; System Server not reached (no GPU for SurfaceFlinger's EGL)|
+|Original boot chain (`k706,chain=on`)|VERIFIED to the first kernel console|SPL from its own entry loads and verifies SML, TrustOS and U-Boot; TrustOS verifies 14 partitions; device tree equal to the radio's except the serial number; 143 of 158 U-Boot lines equal to a real start; altered images refused|Mask ROM, DRAM training, real keys and fuses, firewall effect, panel, PMIC ADC and fuel gauge, co-processors, timing; Android on this path|
 |EL3 monitor (authored VSM)|IMPLEMENTED|PSCI 1.0 subset over SMC, SMP `CPU_ON`, every SMC logged; SiP, OEM and Trusted OS calls answered `SMC_UNK`|Original UNISOC `sml`, Trusty, DVFS, efuse or any vendor service result|
 |STOCK device tree (derived)|IMPLEMENTED|`virt`: QEMU tree + `/psci` + `/chosen`. `k706`: original runtime DT with modelled nodes enabled, fixed 26 MHz clock for UARTs and eMMC, mailbox node removed, 262 nodes disabled; every edit in the receipt|Original clock tree, regulators, pinctrl, power domains|
 |SPRD UART (k706)|VERIFIED (console TX and RX)|Original earlycon and `ttyS1` console from boot to userspace; commands typed into the stock shell executed (RX FIFO and IRQ); 1–4 byte accesses; timeout|Bit timing, DMA mode, the value of an ICLR read (driver read-modify-write, returns 0 and is logged, E-S3-UART-ICLR); `ttyS0` guest traffic not yet exercised|

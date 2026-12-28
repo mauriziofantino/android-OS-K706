@@ -1196,3 +1196,132 @@ compiler type check with the Windows build flags; it was not linked or started.
 - Build: the keylab recipe in a new `pwmlab` directory with this model.
 - Commands: those of B02.11 with `pwmlab`, plus `--v3pwm on` for the probe and
   `--v3pwm` for QTest.
+
+## Original boot chain, from SPL to the kernel | 2026-12-28 · B04
+
+**The original chain now runs without a break up to the first kernel console:**
+SPL, SML (Arm Trusted Firmware BL31 v1.4), TrustOS, U-Boot 2015.07 and the
+original kernel 4.14.133, on one and on eight CPUs, on this PC and on the Pi 4.
+Only the SPL is placed in memory, where the mask ROM would put it. It loads the
+other images from the eMMC image and verifies them with its own code. This is
+not a native boot of the radio: the differences are listed below.
+
+| Stage | Where the image comes from | Who checks it | Evidence |
+|---|---|---|---|
+| SPL | boot partition 1, copied to 0x5500; DRAM training replaced | nobody here (mask ROM on the radio) | prints chip, PMIC and strap values on UART1 |
+| SML, TEE configuration, TrustOS, U-Boot | read by SPL from the eMMC image | SPL, with the certificate in its own image | an altered copy is refused, the backup copy is used |
+| vbmeta, boot, dtbo, recovery and ten more partitions | read by U-Boot | TrustOS | state `locked`; `set_root_of_trust succeeded` |
+| Kernel and device tree | U-Boot, after the checks | | `Booting Linux on physical CPU 0x0` |
+| CPUs 1-7 | started by SML through the PMU | | eight CPUs enter the kernel |
+
+### Controls
+
+`boot_chain.py verify` runs nine cases on throw-away overlays: 10 of 10 checks
+passed. The original code decides in every case; no answer is supplied for it.
+
+| Case | Result |
+|---|---|
+| Original images, twice, one CPU | kernel; same console text both times, apart from measured times |
+| Original images, eight CPUs | kernel |
+| Unknown GPIO lines 28, 46, 50 and 86 high instead of low | kernel; the assumed level does not matter |
+| One bit of TrustOS altered | kernel, from the backup copy |
+| TrustOS and its backup altered | SPL stops in its own dead loop (0xef84), SML never starts |
+| SML and its backup altered | SPL stops (0xeeb0) |
+| One bit of the boot image altered | TrustOS stops in its own dead loop, no kernel |
+| No unique key in the fuses | TrustOS waits for the cryptographic engine, no kernel |
+
+The altered boot image matters for later work: with the lock state of this
+firmware an unsigned kernel does not fall back to anything, the start ends there.
+
+### Comparison with the radio itself
+
+The radio keeps the U-Boot text of its last starts in the `uboot_log` partition.
+Three of the six stored texts come from the U-Boot build of this backup. Of the
+158 lines of the newest one **143 are identical on the bench**; two starts of the
+radio differ from each other in 4 lines. The rest:
+
+| Difference | Reason |
+|---|---|
+| Line breaks, `ready`, `Using default environment` | the stored copy does not keep them |
+| Start times and durations | host speed, no hardware timing |
+| CSD register, first status of two failed commands | QEMU's eMMC card, not the original part |
+| `fgu voltage not ready` | no fuel gauge model |
+| ADC timeouts instead of 1231 mV | no PMIC ADC model; both values are out of range and take the same path |
+| Chip identifier zero | the identifier of the radio is private and not used |
+
+Even the warning in `adi.c line 324` is the same: it appears only when the
+original SPL has run before. The device tree handed to the kernel equals the one
+captured on the radio in all 871 nodes, except the property `serial-number`,
+which derives from the chip identifier. All 44 kernel arguments are equal.
+
+### What was added
+
+| Block | Source of the behaviour | Limit |
+|---|---|---|
+| Cryptographic engine 0x71600000 | BSP driver `sprd/r2p0lite`, compared with TrustOS | SHA-1/2, AES, CMAC, modular exponentiation and random numbers are calculated; anything else is never reported as done |
+| Secure fuses 0x32240000 | Linux `sprd-efuse.c`, BSP `sec_efuse_sharkl5pro.c` | laboratory contents; the unique key cannot be read by software |
+| Secure AON registers, timers 0x32840000 and 0x32050000 | TrustOS clock table, Linux `timer-sprd.c` | |
+| CPU power domains in the PMU | SML code, public PMU header | no power-down of idle CPUs, no delays |
+| D-PHY PLL and packet FIFOs of the DSI host | BSP display driver | no panel: a read request stays pending |
+| RPMB partition in its own image (patch 0009) | EXT_CSD of the radio | empty, no key programmed |
+| SDMA wait for a masked status (patch 0010) | sequence of the original SPL | |
+| Clock, analogue and DVFS registers, firewall | public headers | they only keep the written value |
+
+Values taken from the radio's own device tree: chip version 3, bond option T610,
+crystal mode of the PMIC, PMIC model 0x2730, CPU 0x412fd050. The mask ROM leaves
+three gates open, because the original code uses the blocks and never opens
+them: UART1, the CPU timestamp generator and the firewall registers.
+
+### Corrections to earlier sections
+
+- **SPL runs at 0x5700, with its header at 0x5500.** The earlier probe used 0xd000,
+  an arbitrary base. `probe_uboot.py` remains only to repeat old results.
+- TrustOS is loaded at 0x94040000 and the TEE configuration at 0x94020000.
+- GPIO: a read-modify-write that writes back an input bit is not an error.
+- U-Boot reads its uptime at offset 4 of the 1 kHz counter. The model returned 0
+  and the message was filtered out of the reports; the comparison with the radio
+  showed it.
+- QEMU could not load a saved state with an RPMB partition: two sections had the
+  same name. Fixed in patch 0009.
+
+### Differences that remain
+
+- No mask ROM: nothing checks the SPL, and the real root key is not involved.
+- **DRAM training is not run.** Its function (272 bytes of the SPL) is replaced in
+  the RAM copy by a stub that prints a laboratory note, states 2 GiB + 4 GiB and
+  calls the original code that writes the DRAM table. The DDR strap is not read.
+- Unique key and fuses are laboratory values; the RPMB has no key (the radio's has).
+- The firewall is stored, not enforced. 495 registers only keep what was written
+  (242 of them in the firewall): their effect is unverified.
+- Eight Cortex-A55 instead of six A55 and two A75; no engine, PLL or eMMC timing.
+- No co-processors (CM4, audio, modem), no PMIC ADC or fuel gauge, no panel.
+- Three writes to the PMIC register POWER_PD_SW are refused because the model
+  starts locked. Whether the real part does the same is unknown.
+- userdata is not in the backup.
+
+### Next boundary
+
+The kernel stops 1 to 2 seconds later in `amba_device_try_add`, on the CoreSight
+block at 0x3c002000, which has no model. A survey run suggests GPIO register
++0x28 as the following one. These belong to the peripheral work, not to this step.
+
+### Reproduction
+
+```text
+python Emulation/QEMU/k706qemu.py prepare
+python Emulation/QEMU/k706qemu.py build --stage bin-chain
+python Emulation/QEMU/check_boot_chain.py --exe QEMU
+python Emulation/QEMU/boot_chain.py run    --exe QEMU --disk EMMC_IMAGE --output PRIVATE_FOLDER --cpus 8 --compare
+python Emulation/QEMU/boot_chain.py verify --exe QEMU --disk EMMC_IMAGE --output PRIVATE_FOLDER
+```
+
+`EMMC_IMAGE` is private: both boot partitions, then the user area. The kernel is
+reached in about 30 s on this PC and 41 s on the Pi 4, both with TCG: KVM has no
+EL3, so the original secure world cannot use it.
+
+- Windows build SHA-256: `6942cf60df1d242896a46be2e5d1bc4d7a0de1bd76ffdd1c856560c96946acb6`
+- Pi build SHA-256: `8c1768e04c6fa8cacc210335ebadd27e9d201756d13fed79af0187cc5a491107`
+- `check_boot_chain.py`: 23 tests passed on both hosts.
+- Regressions with the same builds: STOCK profile to the `boot` action of init on the
+  PC; all earlier register and SDHC checks on the Pi. In `check_aon_gates.py` one
+  expectation changed: writing back a GPIO input bit is ignored, not refused.

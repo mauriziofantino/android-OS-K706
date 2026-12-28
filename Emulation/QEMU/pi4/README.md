@@ -65,6 +65,20 @@ what can be inferred about the physical board. Keep `--fast` out of reference
 runs. Reconnecting a viewer does not start a clean run or reset a working disk.
 See [bench limits](../../../Documentation/EMULATION_FIDELITY_MATRIX.md).
 
+## Original boot chain
+
+`./boot-chain` shows the original SPL, SML, TrustOS and U-Boot starting the
+original kernel, as text in the terminal, in about 40 seconds. It is a separate
+machine without a screen: Android does not start on this path, and the working
+disks of `start-radio` are not used. It runs with TCG, because KVM has no EL3.
+Add `--cpus 8 --thread multi` for eight processors.
+
+It needs `boot_chain.py` and a private eMMC image in
+`~/k706-pi4-lab/Local/boot-chain`, and `qemu-bootchain` and `qemu-img` in
+`~/caros-pi4-cm/bootchain`. The image on the present bench holds only the 33 MiB
+that the chain reads. Results and limits: section B04 of the
+[boot audit](../../../Documentation/BOOT_CHAIN_AUDIT.md).
+
 ## Display troubleshooting
 
 Use the standard engine first. For a reported black screen, try `./start-radio
