@@ -1,0 +1,81 @@
+From: K706 NEXT Engineering <k706-engineering@localhost.invalid>
+Subject: [PATCH 10/10] hw/sd/sdhci: r11p1 SDMA waits for the DMA status enable
+
+At a buffer boundary the original SPL disables the DMA interrupt status,
+writes the next address and only then enables the status again. The next
+buffer ended inside the address write, its status was lost and SPL waited for
+ever. On the real bus 4 KiB take about 85 us, far longer than the few
+instructions in between. The transfer now goes on as soon as the address is
+written and the status is enabled: at once for U-Boot, as before, and at the
+enable write for SPL.
+
+SPDX-License-Identifier: GPL-2.0-or-later
+---
+diff --git a/hw/sd/sdhci.c b/hw/sd/sdhci.c
+--- a/hw/sd/sdhci.c
++++ b/hw/sd/sdhci.c
+@@ -2177,6 +2177,7 @@
+     uint32_t vendor[SPRD_SDHC_VENDOR_SIZE / 4];
+     uint32_t blkcnt32;
+     uint16_t hcver;
++    bool sdma_next;             /* next SDMA address written, not yet used */
+ } SPRDSDHCState;
+ 
+ typedef struct SPRDSDHCClass {
+@@ -2241,6 +2242,9 @@
+             qemu_log_mask(LOG_UNIMP, "sprd-sdhc: eMMC hardware reset (SWRST "
+                           "bit 3) does not reset the card model\n");
+         }
++        if (rst & (SDHC_RESET_ALL | SDHC_RESET_DATA)) {
++            sp->sdma_next = false;
++        }
+         if (rst & SDHC_RESET_ALL) {
+             sdhci_write(opaque, SDHC_SWRST, SDHC_RESET_ALL, 1);
+         } else {
+@@ -2280,15 +2284,25 @@
+     /*
+      * SDMA paused at a buffer boundary: the transfer functions run to
+      * completion or to the boundary, so an active SDMA seen here is paused.
+-     * It continues on the last byte of the system address.
++     * It continues on the last byte of the system address. The original SPL
++     * writes that address with the DMA status disabled and enables it a few
++     * instructions later; on the real bus the buffer takes longer than that,
++     * here it waits for the enable bit, or its interrupt would be lost.
+      */
+     hwaddr last = SDHC_ADMASYSADDR +
+                   ((s->hostctl2 & SDHC_HOSTCTL2_ADDR64_V4) ? 7 : 3);
+-    if ((s->quirks & SDHCI_QUIRK_SDMA_V4) && offset <= last &&
+-        offset + size > last && TRANSFERRING_DATA(s->prnsts) && s->blkcnt &&
+-        (s->trnmod & SDHC_TRNS_DMA) &&
+-        SDHC_DMA_TYPE(s->hostctl1) == SDHC_CTRL_SDMA) {
+-        sdhci_sdma_v4_transfer(s);
++    bool paused = (s->quirks & SDHCI_QUIRK_SDMA_V4) &&
++                  TRANSFERRING_DATA(s->prnsts) && s->blkcnt &&
++                  (s->trnmod & SDHC_TRNS_DMA) &&
++                  SDHC_DMA_TYPE(s->hostctl1) == SDHC_CTRL_SDMA;
++    if (offset <= last && offset + size > last) {
++        sp->sdma_next = paused;
++    }
++    if (sp->sdma_next && (s->norintstsen & SDHC_NISEN_DMA)) {
++        sp->sdma_next = false;
++        if (paused) {
++            sdhci_sdma_v4_transfer(s);
++        }
+     }
+ }
+ 
+@@ -2448,12 +2462,13 @@
+  */
+ static const VMStateDescription sprd_sdhc_vmstate = {
+     .name = TYPE_SPRD_SDHC_R11,
+-    .version_id = 1,
++    .version_id = 2,
+     .minimum_version_id = 1,
+     .fields = (const VMStateField[]) {
+         VMSTATE_STRUCT(parent_obj, SPRDSDHCState, 1, sdhci_vmstate, SDHCIState),
+         VMSTATE_UINT32_ARRAY(vendor, SPRDSDHCState, SPRD_SDHC_VENDOR_SIZE / 4),
+         VMSTATE_UINT32(blkcnt32, SPRDSDHCState),
++        VMSTATE_BOOL_V(sdma_next, SPRDSDHCState, 2),
+         VMSTATE_END_OF_LIST()
+     },
+ };

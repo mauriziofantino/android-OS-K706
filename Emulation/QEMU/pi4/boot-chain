@@ -1,0 +1,9 @@
+#!/bin/sh
+# Show the original K706 boot chain on the Pi bench: SPL, SML, TrustOS, U-Boot, first kernel lines.
+# It needs the private image and the binaries described in README.md. It does not touch the Android VMs.
+set -eu
+LAB="$HOME/k706-pi4-lab/Local/boot-chain"
+BIN="$HOME/caros-pi4-cm/bootchain"
+cd "$LAB"
+exec python3 -B boot_chain.py run --console --cpus 1 --quiet 300 --exe "$BIN/qemu-bootchain" \
+    --qemu-img "$BIN/qemu-img" --disk chain-disk.qcow2 --output out "$@"

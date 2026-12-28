@@ -59,6 +59,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/log.h"
 #include "qemu/units.h"
 #include "qemu/datadir.h"
 #include "qemu/error-report.h"
@@ -68,6 +69,7 @@
 #include "system/blockdev.h"
 #include "hw/core/boards.h"
 #include "hw/core/loader.h"
+#include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
 #include "hw/core/sysbus.h"
@@ -79,21 +81,31 @@
 #include "hw/display/sprd_dsi.h"
 #include "hw/intc/arm_gic.h"
 #include "hw/intc/arm_gicv3_common.h"
+#include "hw/misc/sprd_adi.h"
 #include "hw/misc/sprd_glb.h"
 #include "hw/sd/sd.h"
 #include "hw/sd/sdhci.h"
 #include "hw/timer/sprd_systimer.h"
+#include "hw/core/split-irq.h"
+#include "migration/vmstate.h"
 #include "qobject/qlist.h"
 #include "qom/object.h"
 #include "system/reset.h"
 #include "system/kvm.h"
+#include "system/qtest.h"
 #include "system/tcg.h"
 #include "target/arm/cpu.h"
 #include "target/arm/cpu-qom.h"
+#include "target/arm/arm-powerctl.h"
+#include "target/arm/cpregs.h"
 #include "target/arm/gtimer.h"
 
 #define TYPE_K706_MACHINE MACHINE_TYPE_NAME("k706")
 OBJECT_DECLARE_SIMPLE_TYPE(K706MachineState, K706_MACHINE)
+
+#define K706_MAX_CPUS           8
+#define K706_MPIDR_MT           (1ULL << 24)
+#define K706_IMP_REGS           7
 
 struct K706MachineState {
     MachineState parent_obj;
@@ -110,7 +122,13 @@ struct K706MachineState {
     bool i2c0;
     bool i2c4;
     bool spl_scratch;
+    bool pmic_reset;            /* ADI controller with the SC2730 model */
+    bool chain;                 /* original boot chain, from SPL on */
+    bool scout;                 /* chain only: log unknown MMIO, no bus errors */
+    char *scout_force;
+    uint64_t imp_regs[K706_MAX_CPUS][K706_IMP_REGS]; /* chain only */
     DeviceState *ap_controller;
+    DeviceState *aon_controller;
     bool el3;                   /* authored EL3 firmware (-bios); off for HVF/KVM */
     uint32_t gic_version;       /* 3 (default, original) or 2 (experimental) */
     uint64_t kernel_entry;      /* el3=off: PC of CPU 0 at reset */
@@ -120,6 +138,7 @@ struct K706MachineState {
 #define K706_KERNEL_ENTRY       0x80080000  /* DRAM base + text_offset */
 #define K706_DTB_ADDR           0x83000000
 
+#define K706_ONCHIP_RAM_SIZE    0x1d000         /* chain only */
 #define K706_SECURE_ROM         0x00000000
 #define K706_SECURE_ROM_SIZE    (1 * MiB)
 #define K706_SECURE_RAM         0x0e000000
@@ -161,8 +180,18 @@ struct K706MachineState {
 #define K706_UART0              0x70000000
 #define K706_UART1              0x70100000
 #define K706_UART_BRIDGE        0x70f00000      /* testbench only, see touch-bridge */
+#define K706_ADI                0x32100000      /* original: sprd,sharkl5-adi */
 #define K706_SDHC_EMMC          0x71400000
 #define K706_SDHC_VENDOR        (K706_SDHC_EMMC + 0x200)
+/* chain=on only: blocks of the secure world and of the original loaders */
+#define K706_CE                 0x71600000
+#define K706_AP_UART1_EB        BIT(15)
+#define K706_SEC_EFUSE          0x32240000
+#define K706_FIREWALL           0x32800000
+#define K706_SEC_TIMER          0x32840000
+#define K706_AON_SEC            0x32880000
+#define K706_RVBARADDR0         0x40
+#define K706_AON_TIMER          0x32050000      /* channels 0 and 1, 0x20 apart */
 #define K706_DRAM               0x80000000ULL
 #define K706_DRAM_MAX           (0x17ffff000ULL)    /* original memory node */
 
@@ -171,6 +200,8 @@ struct K706MachineState {
 #define K706_SPI_UART1          3
 #define K706_SPI_UART_BRIDGE    9               /* unused by the original device tree */
 #define K706_SPI_SDHC_EMMC      10
+#define K706_SPI_CE             22
+#define K706_SPI_AON_TIMER0     71              /* original device tree */
 #define K706_SPI_GSP            26
 #define K706_SPI_DPU            27
 #define K706_SPI_DSI0           30
@@ -178,6 +209,7 @@ struct K706MachineState {
 
 #define K706_CNTFRQ_HZ          26000000
 #define K706_EMMC_BOOT_PART     (4 * MiB)
+#define K706_EMMC_RPMB_PART     (4 * MiB)       /* EXT_CSD[168] of the original part: 0x20 */
 
 /*
  * gic-version=2 (experimental): QEMU's GICv2 (arm_gic under TCG, the in-kernel
@@ -311,6 +343,15 @@ static void k706_create_touch_bridge(K706MachineState *kms)
                        qdev_get_gpio_in(kms->gic, K706_SPI_UART_BRIDGE));
 }
 
+/* ADI controller at its original address with the SC2730 PMIC (pmic-reset=on). */
+static void k706_create_adi(void)
+{
+    DeviceState *dev = qdev_new(TYPE_SPRD_ADI);
+
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, K706_ADI);
+}
+
 /*
  * AON free-running counters. The original kernel's sprd_systimer_init maps them
  * with of_iomap even though their nodes carry no platform driver.
@@ -329,8 +370,8 @@ static void k706_create_systimer(hwaddr base, uint32_t freq_hz, bool wide)
  * Global register blocks reached through syscon regmaps; only the registers
  * with a rule have behaviour, every other register is logged storage.
  */
-static void k706_create_glb(hwaddr base, uint32_t size, const char *label,
-                            bool mm_power_domain)
+static DeviceState *k706_create_glb(hwaddr base, uint32_t size, const char *label,
+                                    bool mm_power_domain, unsigned cpu_domains)
 {
     DeviceState *dev = qdev_new(TYPE_SPRD_GLB);
 
@@ -343,8 +384,33 @@ static void k706_create_glb(hwaddr base, uint32_t size, const char *label,
         qdev_prop_set_uint32(dev, "pd-status-mask", K706_PD_MM_STATUS_MASK);
         qdev_prop_set_uint32(dev, "pd-ctrl-reset", K706_PD_MM_FORCE);
     }
+    qdev_prop_set_uint32(dev, "cpu-domains", cpu_domains);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
+    return dev;
+}
+
+/*
+ * chain=on: the PMU switches a CPU on or off. It starts in EL3 at the reset vector
+ * that SML wrote in the secure AON registers (RVBARADDRn, address / 4).
+ */
+static void k706_cpu_power(void *opaque, int n, int level)
+{
+    MachineState *machine = opaque;
+    uint64_t mpidr = K706_MPIDR_MT | (uint64_t)n << 8;
+
+    if (n >= machine->smp.cpus) {
+        qemu_log_mask(LOG_UNIMP, "k706: CPU %d does not exist here (-smp)\n", n);
+    } else if (level) {
+        uint32_t vector = address_space_ldl_le(&address_space_memory,
+                                               K706_AON_SEC + K706_RVBARADDR0 + 4 * n,
+                                               MEMTXATTRS_UNSPECIFIED, NULL);
+
+        qemu_log_mask(LOG_UNIMP, "k706: CPU %d starts at 0x%x\n", n, vector << 2);
+        arm_set_cpu_on(mpidr, (uint64_t)vector << 2, 0, 3, true);
+    } else {
+        arm_set_cpu_off(mpidr);
+    }
 }
 
 /*
@@ -363,10 +429,103 @@ static void k706_create_display(K706MachineState *kms, MemoryRegion *sysmem)
     sysbus_connect_irq(SYS_BUS_DEVICE(dpu), 0, qdev_get_gpio_in(kms->gic, K706_SPI_DPU));
     sysbus_connect_irq(SYS_BUS_DEVICE(dpu), 1, qdev_get_gpio_in(kms->gic, K706_SPI_GSP));
 
+    qdev_prop_set_bit(dsi, "link-status", kms->chain);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dsi), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(dsi), 0, K706_DSI);
     sysbus_connect_irq(SYS_BUS_DEVICE(dsi), 0, qdev_get_gpio_in(kms->gic, K706_SPI_DSI0));
     sysbus_connect_irq(SYS_BUS_DEVICE(dsi), 1, qdev_get_gpio_in(kms->gic, K706_SPI_DSI1));
+}
+
+static DeviceState *k706_create_latch(hwaddr base, uint32_t size, const char *label,
+                                      bool gated)
+{
+    DeviceState *dev = qdev_new("k706-word-latch");
+
+    qdev_prop_set_string(dev, "label", label);
+    qdev_prop_set_uint32(dev, "size", size);
+    qdev_prop_set_bit(dev, "gated", gated);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
+    return dev;
+}
+
+static DeviceState *k706_create_timer(hwaddr base, const char *label, qemu_irq irq)
+{
+    DeviceState *dev = qdev_new("sprd-timer");
+
+    qdev_prop_set_string(dev, "label", label);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
+    if (irq) {
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, irq);
+    }
+    return dev;
+}
+
+/*
+ * Secure-world devices of the original boot chain (chain=on). The interrupt of
+ * the cryptographic engine is the one TrustOS registers: INTID 54.
+ */
+static void k706_create_chain_devices(K706MachineState *kms)
+{
+    /* Configured by the original loaders; no effect here. */
+    static const struct {
+        hwaddr base;
+        uint32_t size;
+        const char *label;
+    } latches[] = {
+        { 0x20200000, 0x1000, "ap-clk" },
+        { 0x32060000, 0x1000, "aon-hw-i2c" },
+        { 0x32080000, 0x1000, "aon-clk" },
+        { 0x32310000, 0x10, "ap-intc0" },
+        { 0x32320000, 0x10, "ap-intc1" },
+        { 0x32330000, 0x10, "ap-intc2" },
+        { 0x32340000, 0x10, "ap-intc3" },
+        { 0x32350000, 0x10, "ap-intc4" },
+        { 0x32360000, 0x10, "ap-intc5" },
+        { 0x32390000, 0x1000, "analog-g0" },
+        { 0x323a0000, 0x1000, "analog-g1" },
+        { 0x323b0000, 0x1000, "analog-g2" },
+        { 0x323c0000, 0x1000, "analog-g3" },
+        { 0x323d0000, 0x1000, "analog-g4" },
+        { 0x323e0000, 0x1000, "analog-gc" },
+        { 0x323f0000, 0x1000, "analog-g10" },
+        { 0x322a0000, 0x1000, "top-dvfs" },
+        { 0x322a8000, 0x1000, "cpu-dvfs" },
+        { 0x71700000, 0x1000, "ap-dvfs" },
+    };
+    DeviceState *aon = sysbus_create_simple("k706-aon-sec", K706_AON_SEC, NULL);
+    DeviceState *timer = k706_create_timer(K706_SEC_TIMER, "secure", NULL);
+    DeviceState *timer0 = k706_create_timer(K706_AON_TIMER, "aon0",
+                                            qdev_get_gpio_in(kms->gic, K706_SPI_AON_TIMER0));
+    DeviceState *timer1 = k706_create_timer(K706_AON_TIMER + 0x20, "aon1", NULL);
+    DeviceState *gate = qdev_new(TYPE_SPLIT_IRQ);
+    DeviceState *efuse = sysbus_create_simple("sprd-sec-efuse", K706_SEC_EFUSE, NULL);
+    DeviceState *firewall = k706_create_latch(K706_FIREWALL, 0x10000, "firewall", true);
+    DeviceState *ce = qdev_new("sprd-ce");
+
+    object_property_set_link(OBJECT(ce), "efuse", OBJECT(efuse), &error_fatal);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(ce), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(ce), 0, K706_CE);
+    sysbus_connect_irq(SYS_BUS_DEVICE(ce), 0, qdev_get_gpio_in(kms->gic, K706_SPI_CE));
+    qdev_connect_gpio_out_named(aon, "gate", 0, qdev_get_gpio_in_named(firewall, "gate", 0));
+    qdev_connect_gpio_out_named(aon, "gate", 1, qdev_get_gpio_in_named(timer, "gate", 0));
+    qdev_connect_gpio_out_named(aon, "gate", 2, qdev_get_gpio_in_named(efuse, "gate", 1));
+    qdev_connect_gpio_out_named(kms->aon_controller, "efuse-gate", 0,
+                                qdev_get_gpio_in_named(efuse, "gate", 0));
+    for (int line = 0; line < 2; line++) {
+        qdev_connect_gpio_out_named(kms->ap_controller, "ce-control", line,
+                                    qdev_get_gpio_in_named(ce, "ap-control", line));
+    }
+    qdev_prop_set_uint32(gate, "num-lines", 2);
+    qdev_realize_and_unref(gate, NULL, &error_fatal);
+    qdev_connect_gpio_out(gate, 0, qdev_get_gpio_in_named(timer0, "gate", 0));
+    qdev_connect_gpio_out(gate, 1, qdev_get_gpio_in_named(timer1, "gate", 0));
+    qdev_connect_gpio_out_named(kms->aon_controller, "timer-gate", 0,
+                                qdev_get_gpio_in(gate, 0));
+    for (unsigned i = 0; i < ARRAY_SIZE(latches); i++) {
+        k706_create_latch(latches[i].base, latches[i].size, latches[i].label, false);
+    }
 }
 
 static void k706_create_emmc(K706MachineState *kms)
@@ -386,6 +545,13 @@ static void k706_create_emmc(K706MachineState *kms)
         qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(di),
                                 &error_fatal);
         qdev_prop_set_uint64(card, "boot-partition-size", K706_EMMC_BOOT_PART);
+        di = drive_get(IF_SD, 0, 1);
+        if (di) {
+            /* Optional second image: RPMB partition with its key and counter. */
+            qdev_prop_set_uint64(card, "rpmb-partition-size", K706_EMMC_RPMB_PART);
+            qdev_prop_set_drive_err(card, "rpmb-drive", blk_by_legacy_dinfo(di),
+                                    &error_fatal);
+        }
         qdev_realize_and_unref(card, qdev_get_child_bus(sdhc, "sd-bus"),
                                &error_fatal);
     }
@@ -442,6 +608,63 @@ static void k706_create_secure_devices(MemoryRegion *secure_sysmem,
 }
 
 /*
+ * Implementation-defined Cortex-A55 r2p0 registers that the original SML writes
+ * and QEMU's CPU model lacks (Arm Cortex-A55 and DSU technical reference
+ * manuals). They hold what the firmware wrote: core and cluster power-down
+ * requests, and the instruction patch registers of erratum 1221012, whose
+ * effect (a barrier added to some instructions) has no counterpart in TCG.
+ */
+static unsigned k706_imp_slot(const ARMCPRegInfo *ri)
+{
+    if (ri->crm == 8) {
+        return ri->opc2;                /* CPUPSELR, CPUPCR, CPUPOR, CPUPMR */
+    }
+    return ri->crm == 2 ? 4 : ri->opc2; /* CPUPWRCTLR, CLUSTERPWRCTLR, CLUSTERPWRDN */
+}
+
+static uint64_t *k706_imp_reg(CPUARMState *env, const ARMCPRegInfo *ri)
+{
+    K706MachineState *kms = K706_MACHINE(qdev_get_machine());
+
+    return &kms->imp_regs[env_cpu(env)->cpu_index][k706_imp_slot(ri)];
+}
+
+static uint64_t k706_imp_read(CPUARMState *env, const ARMCPRegInfo *ri)
+{
+    return *k706_imp_reg(env, ri);
+}
+
+static void k706_imp_write(CPUARMState *env, const ARMCPRegInfo *ri, uint64_t value)
+{
+    *k706_imp_reg(env, ri) = value;
+}
+
+#define K706_IMP_REG(NAME, OPC1, CRM, OPC2, ACCESS)                            \
+    { .name = NAME, .state = ARM_CP_STATE_AA64, .opc0 = 3, .opc1 = OPC1,       \
+      .crn = 15, .crm = CRM, .opc2 = OPC2, .access = ACCESS,                   \
+      .type = ARM_CP_NO_RAW, .readfn = k706_imp_read, .writefn = k706_imp_write }
+
+static const ARMCPRegInfo k706_imp_cp_reginfo[] = {
+    K706_IMP_REG("CPUPWRCTLR_EL1", 0, 2, 7, PL1_RW),
+    K706_IMP_REG("CLUSTERPWRCTLR_EL1", 0, 3, 5, PL1_RW),
+    K706_IMP_REG("CLUSTERPWRDN_EL1", 0, 3, 6, PL1_RW),
+    K706_IMP_REG("CPUPSELR_EL3", 6, 8, 0, PL3_RW),
+    K706_IMP_REG("CPUPCR_EL3", 6, 8, 1, PL3_RW),
+    K706_IMP_REG("CPUPOR_EL3", 6, 8, 2, PL3_RW),
+    K706_IMP_REG("CPUPMR_EL3", 6, 8, 3, PL3_RW),
+};
+
+static const VMStateDescription vmstate_k706_imp = {
+    .name = "k706-imp-regs",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT64_2DARRAY(imp_regs, K706MachineState, K706_MAX_CPUS, K706_IMP_REGS),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+/*
  * el3=off: CPU 0 enters the kernel as the arm64 boot protocol requires (EL1,
  * MMU off, x0 = DTB, x1-x3 = 0), the same state the authored EL3 firmware
  * leaves; the other CPUs stay powered off until PSCI CPU_ON.
@@ -465,6 +688,7 @@ static void k706_init(MachineState *machine)
     K706MachineState *kms = K706_MACHINE(machine);
     MemoryRegion *sysmem = get_system_memory();
     MemoryRegion *secure_sysmem = g_new(MemoryRegion, 1);
+    DeviceState *pmu;
     unsigned int n;
 
     if (machine->ram_size > K706_DRAM_MAX) {
@@ -481,7 +705,13 @@ static void k706_init(MachineState *machine)
         error_report("k706: v3pwm requires v3gpio=on");
         exit(1);
     }
-    if (kms->v3gpio && !kms->v3_regs) {
+    if (kms->chain) {
+        /* The original loaders use all of these blocks. */
+        kms->aon_gates = kms->apcputs0 = kms->ap_apb = true;
+        kms->i2c0 = kms->i2c4 = kms->aon_tmr2 = kms->pin_trace = true;
+        kms->v3gpio = kms->v3pwm = kms->pmic_reset = true;
+    }
+    if (kms->v3gpio && !kms->v3_regs && !kms->chain) {
         error_report("k706: v3gpio requires v3-regs=on");
         exit(1);
     }
@@ -497,15 +727,27 @@ static void k706_init(MachineState *machine)
         error_report("k706: aon-tmr2 needs aon-gates=on; no KVM");
         exit(1);
     }
-    if (kms->apcputs0 && (!kms->aon_gates || !tcg_enabled())) {
+    if (kms->apcputs0 && (!kms->aon_gates || !(tcg_enabled() || qtest_enabled()))) {
         error_report("k706: apcputs0 needs aon-gates=on and TCG");
+        exit(1);
+    }
+    if (kms->chain && (!kms->el3 || machine->firmware || kms->gic_version != 3)) {
+        error_report("k706: chain=on needs el3=on, gic-version=3 and no -bios");
+        exit(1);
+    }
+    if (kms->chain && kms->v3_regs) {
+        error_report("k706: chain=on has its own registers; no v3-regs");
+        exit(1);
+    }
+    if ((kms->scout || kms->scout_force) && !kms->chain) {
+        error_report("k706: scout needs chain=on");
         exit(1);
     }
     if (kms->spl_scratch && (kms->el3 || !tcg_enabled())) {
         error_report("k706: spl-scratch needs el3=off and TCG");
         exit(1);
     }
-    if (kms->el3 && !tcg_enabled()) {
+    if (kms->el3 && !tcg_enabled() && !qtest_enabled()) {
         error_report("k706: hardware acceleration has no EL3; use el3=off");
         exit(1);
     }
@@ -528,13 +770,15 @@ static void k706_init(MachineState *machine)
     for (n = 0; n < machine->smp.cpus; n++) {
         Object *cpuobj = object_new(machine->cpu_type);
 
-        object_property_set_int(cpuobj, "mp-affinity", (uint64_t)n << 8,
+        /* The original SML finds the core number in Aff1 only with MPIDR.MT set. */
+        object_property_set_int(cpuobj, "mp-affinity",
+                                (kms->chain ? K706_MPIDR_MT : 0) | (uint64_t)n << 8,
                                 &error_abort);
         if (object_property_find(cpuobj, "has_el3")) {
             object_property_set_bool(cpuobj, "has_el3", kms->el3, &error_fatal);
         }
         if (object_property_find(cpuobj, "has_el2")) {
-            object_property_set_bool(cpuobj, "has_el2", false, &error_fatal);
+            object_property_set_bool(cpuobj, "has_el2", kms->chain, &error_fatal);
         }
         if (tcg_enabled()) {
             object_property_set_int(cpuobj, "cntfrq", K706_CNTFRQ_HZ,
@@ -548,6 +792,13 @@ static void k706_init(MachineState *machine)
         if (kms->el3) {
             object_property_set_link(cpuobj, "secure-memory",
                                      OBJECT(secure_sysmem), &error_abort);
+            if (kms->chain) {
+                /* EL3 entry of the image that the mask ROM would start. */
+                object_property_set_int(cpuobj, "rvbar", kms->kernel_entry,
+                                        &error_abort);
+                object_property_set_bool(cpuobj, "start-powered-off", n > 0,
+                                         &error_abort);
+            }
         } else {
             object_property_set_int(cpuobj, "psci-conduit",
                                     QEMU_PSCI_CONDUIT_SMC, &error_abort);
@@ -555,11 +806,26 @@ static void k706_init(MachineState *machine)
                                      &error_abort);
         }
         qdev_realize(DEVICE(cpuobj), NULL, &error_fatal);
+        if (kms->chain) {
+            define_arm_cp_regs(ARM_CPU(cpuobj), k706_imp_cp_reginfo);
+        }
         object_unref(cpuobj);
     }
 
     memory_region_add_subregion(sysmem, K706_DRAM, machine->ram);
-    if (kms->el3) {
+    if (kms->chain) {
+        /*
+         * On-chip RAM at the reset address: SML puts the wake-up stub of the
+         * CPUs at 0, the firewall list goes to 0x2000, SPL keeps the DRAM
+         * capacity mirror at 0x3000 and runs at 0x5500 (its header says so).
+         * The size of the real memory is not known.
+         */
+        MemoryRegion *onchip = g_new0(MemoryRegion, 1);
+
+        memory_region_init_ram(onchip, NULL, "k706.onchip-ram",
+                               K706_ONCHIP_RAM_SIZE, &error_fatal);
+        memory_region_add_subregion(sysmem, 0, onchip);
+    } else if (kms->el3) {
         k706_create_secure_devices(secure_sysmem, machine->firmware);
     } else {
         qemu_register_reset(k706_el1_reset, kms);
@@ -591,7 +857,12 @@ static void k706_init(MachineState *machine)
         exit(1);
     }
     if (kms->ap_apb) {
-        kms->ap_controller = sysbus_create_simple("k706-ap-apb", 0x71000000, NULL);
+        kms->ap_controller = qdev_new("k706-ap-apb");
+        /* The original SPL prints on UART1 without opening its gate. */
+        qdev_prop_set_uint32(kms->ap_controller, "boot-eb",
+                             kms->chain ? K706_AP_UART1_EB : 0);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(kms->ap_controller), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(kms->ap_controller), 0, 0x71000000);
     }
     if (kms->i2c0) {
         DeviceState *i2c = sysbus_create_simple("k706-i2c0", 0x70300000,
@@ -613,10 +884,17 @@ static void k706_init(MachineState *machine)
         DeviceState *aon = qdev_new("k706-aon-gates");
         SysBusDevice *bus = SYS_BUS_DEVICE(aon);
 
+        kms->aon_controller = aon;
+
         qdev_prop_set_bit(aon, "v3gpio-present", kms->v3gpio);
         qdev_prop_set_bit(aon, "tmr2-present", kms->aon_tmr2);
         qdev_prop_set_bit(aon, "ts0-present", kms->apcputs0);
         qdev_prop_set_uint32(aon, "ts0-rate", K706_CNTFRQ_HZ);
+        qdev_prop_set_bit(aon, "documented-latch", kms->chain);
+        if (kms->chain) {
+            /* Open when SPL starts: SML uses the block and nobody opens it. */
+            qdev_prop_set_bit(aon, "ts0-handoff", true);
+        }
         sysbus_realize_and_unref(bus, &error_fatal);
         sysbus_mmio_map(bus, 0, 0x327d0000);
         if (kms->aon_tmr2) {
@@ -640,12 +918,20 @@ static void k706_init(MachineState *machine)
         DeviceState *regs = qdev_new("k706-v3-regs");
         sysbus_realize_and_unref(SYS_BUS_DEVICE(regs), &error_fatal);
     }
-    k706_create_glb(K706_PMU_APB, K706_PMU_APB_SIZE, "pmu-apb", true);
-    k706_create_glb(K706_MM_AHB, K706_MM_AHB_SIZE, "mm-ahb", false);
-    k706_create_glb(K706_AP_AHB, K706_AP_AHB_SIZE, "ap-ahb", false);
+    pmu = k706_create_glb(K706_PMU_APB, K706_PMU_APB_SIZE, "pmu-apb", true,
+                          kms->chain ? K706_MAX_CPUS : 0);
+    if (kms->chain) {
+        qemu_irq *cpu_power = qemu_allocate_irqs(k706_cpu_power, machine, K706_MAX_CPUS);
+
+        for (n = 0; n < K706_MAX_CPUS; n++) {
+            qdev_connect_gpio_out_named(pmu, "cpu-power", n, cpu_power[n]);
+        }
+    }
+    k706_create_glb(K706_MM_AHB, K706_MM_AHB_SIZE, "mm-ahb", false, 0);
+    k706_create_glb(K706_AP_AHB, K706_AP_AHB_SIZE, "ap-ahb", false, 0);
     if (!kms->v3pwm) {
         /* Android profiles: storage only. The V3 lab maps a checked model. */
-        k706_create_glb(K706_AON_PWM, K706_AON_PWM_SIZE, "aon-pwm", false);
+        k706_create_glb(K706_AON_PWM, K706_AON_PWM_SIZE, "aon-pwm", false, 0);
     }
     k706_create_display(kms, sysmem);
     k706_create_sprd_uart(kms, K706_UART0, K706_SPI_UART0, serial_hd(0));
@@ -655,6 +941,22 @@ static void k706_init(MachineState *machine)
     }
     if (kms->touch_bridge) {
         k706_create_touch_bridge(kms);
+    }
+    if (kms->pmic_reset) {
+        k706_create_adi();
+    }
+    if (kms->chain) {
+        k706_create_chain_devices(kms);
+        vmstate_register(NULL, 0, &vmstate_k706_imp, kms);
+    }
+    if (kms->scout) {
+        DeviceState *dev = qdev_new("k706-scout");
+
+        if (kms->scout_force) {
+            qdev_prop_set_string(dev, "force", kms->scout_force);
+        }
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, 0, -2000);
     }
     k706_create_emmc(kms);
 }
@@ -711,6 +1013,49 @@ static bool k706_get_aon_gates(Object *obj, Error **errp)
 static void k706_set_aon_gates(Object *obj, bool value, Error **errp)
 {
     K706_MACHINE(obj)->aon_gates = value;
+}
+
+static bool k706_get_chain(Object *obj, Error **errp)
+{
+    return K706_MACHINE(obj)->chain;
+}
+
+static void k706_set_chain(Object *obj, bool value, Error **errp)
+{
+    K706_MACHINE(obj)->chain = value;
+}
+
+static bool k706_get_scout(Object *obj, Error **errp)
+{
+    return K706_MACHINE(obj)->scout;
+}
+
+static void k706_set_scout(Object *obj, bool value, Error **errp)
+{
+    K706_MACHINE(obj)->scout = value;
+}
+
+static bool k706_get_pmic_reset(Object *obj, Error **errp)
+{
+    return K706_MACHINE(obj)->pmic_reset;
+}
+
+static void k706_set_pmic_reset(Object *obj, bool value, Error **errp)
+{
+    K706_MACHINE(obj)->pmic_reset = value;
+}
+
+static char *k706_get_scout_force(Object *obj, Error **errp)
+{
+    return g_strdup(K706_MACHINE(obj)->scout_force);
+}
+
+static void k706_set_scout_force(Object *obj, const char *value, Error **errp)
+{
+    K706MachineState *kms = K706_MACHINE(obj);
+
+    g_free(kms->scout_force);
+    kms->scout_force = g_strdup(value);
 }
 
 static bool k706_get_v3gpio(Object *obj, Error **errp)
@@ -867,6 +1212,20 @@ static void k706_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_bool(oc, "ap-apb", k706_get_ap_apb, k706_set_ap_apb);
     object_class_property_set_description(oc, "ap-apb",
         "AP EB/RST with UART0-2 gates and resets; synthetic all-off baseline");
+    object_class_property_add_bool(oc, "chain", k706_get_chain, k706_set_chain);
+    object_class_property_set_description(oc, "chain",
+        "Original boot chain: CPU 0 enters EL3 at kernel-entry (SPL: 0x5700)");
+    object_class_property_add_bool(oc, "scout", k706_get_scout, k706_set_scout);
+    object_class_property_set_description(oc, "scout",
+        "chain=on: log unknown MMIO as storage; results are not evidence");
+    object_class_property_add_str(oc, "scout-force", k706_get_scout_force,
+                                  k706_set_scout_force);
+    object_class_property_set_description(oc, "scout-force",
+        "scout=on: guessed read values, addr=value, addr|bits or addr^bits");
+    object_class_property_add_bool(oc, "pmic-reset", k706_get_pmic_reset,
+                                   k706_set_pmic_reset);
+    object_class_property_set_description(oc, "pmic-reset",
+        "ADI controller at 0x32100000 with the SC2730 PMIC watchdog");
     object_class_property_add_bool(oc, "v3gpio", k706_get_v3gpio, k706_set_v3gpio);
     object_class_property_set_description(oc, "v3gpio",
         "V3 lab digital GPIO banks, no external input levels");

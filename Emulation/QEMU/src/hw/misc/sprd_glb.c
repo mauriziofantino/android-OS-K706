@@ -30,6 +30,7 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "hw/misc/sprd_glb.h"
+#include "hw/misc/ums512_aon_regs.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/clock.h"
 #include "hw/core/irq.h"
@@ -63,10 +64,79 @@ static void sprd_glb_report(SPRDGlbState *s, uint32_t reg, bool write,
                   s->label, reg, write ? "write" : "read", value);
 }
 
+/*
+ * CPU power domains of the UMS512 PMU, as the original SML drives them. The names
+ * are those of the public header chip_sharkl5pro/pmu_apb.h: PD_APCPU_Cn_CFG has
+ * FORCE_SHUTDOWN and AUTO_SHUTDOWN_EN, and APCU_PWR_STATE0/1/FIG return one state
+ * byte per CPU, 0 when powered and 7 when off. The original U-Boot sets
+ * FORCE_SHUTDOWN for CPUs 1-7; SML waits for state 7 and clears both bits, and the
+ * CPU starts at its reset vector. Power-up delays are not modelled, and neither is
+ * the automatic power-down of an idle CPU.
+ */
+#define CPU_FORCE_SHUTDOWN      BIT(25)
+#define CPU_AUTO_SHUTDOWN_EN    BIT(24)
+#define PMU_APCU_PWR_STATE0     0x378
+#define PMU_APCU_PWR_STATE1     0x37c
+#define PMU_APCU_PWR_STATE_FIG  0x820
+
+static const uint16_t cpu_cfg_offset[SPRD_GLB_MAX_CPUS] = {
+    0x004, 0x008, 0x00c, 0x7d8, 0x7dc, 0x7e0, 0x814, 0x370
+};
+
+static uint32_t sprd_glb_cpu_state(SPRDGlbState *s, unsigned cpu)
+{
+    return s->cpu_off & (1u << cpu) ? SPRD_GLB_PD_OFF : 0;
+}
+
+static bool sprd_glb_cpu_value(SPRDGlbState *s, uint32_t reg, uint32_t *value)
+{
+    switch (s->cpu_domains ? reg : UINT32_MAX) {
+    case PMU_APCU_PWR_STATE0:           /* bits 7:0: the cluster itself, powered */
+        *value = sprd_glb_cpu_state(s, 0) << 8 | sprd_glb_cpu_state(s, 1) << 16 |
+                 sprd_glb_cpu_state(s, 2) << 24;
+        return true;
+    case PMU_APCU_PWR_STATE1:
+        *value = sprd_glb_cpu_state(s, 7);
+        return true;
+    case PMU_APCU_PWR_STATE_FIG:
+        *value = sprd_glb_cpu_state(s, 3) << 24 | sprd_glb_cpu_state(s, 4) << 16 |
+                 sprd_glb_cpu_state(s, 5) << 8 | sprd_glb_cpu_state(s, 6);
+        return true;
+    default:
+        return false;
+    }
+}
+
+static void sprd_glb_cpu_update(SPRDGlbState *s, uint32_t reg)
+{
+    for (unsigned cpu = 0; cpu < s->cpu_domains; cpu++) {
+        uint32_t cfg = s->regs[cpu_cfg_offset[cpu] / 4];
+        uint32_t bit = 1u << cpu;
+        bool off;
+
+        if (reg != cpu_cfg_offset[cpu]) {
+            continue;
+        }
+        /* AUTO_SHUTDOWN_EN keeps the present state: it acts on an idle CPU. */
+        off = cfg & CPU_FORCE_SHUTDOWN ||
+              ((s->cpu_off & bit) && (cfg & CPU_AUTO_SHUTDOWN_EN));
+        if (off == !!(s->cpu_off & bit)) {
+            return;
+        }
+        s->cpu_off ^= bit;
+        qemu_log_mask(LOG_UNIMP, "PMU: CPU %u power %s\n", cpu, off ? "off" : "on");
+        qemu_set_irq(s->cpu_power[cpu], !off);
+        return;
+    }
+}
+
 static uint32_t sprd_glb_value(SPRDGlbState *s, uint32_t reg)
 {
     uint32_t value = s->regs[reg / 4];
 
+    if (sprd_glb_cpu_value(s, reg, &value)) {
+        return value;
+    }
     if (sprd_glb_has_pd(s) && reg == s->pd_status) {
         bool off = s->regs[s->pd_ctrl / 4] & s->pd_force;
         uint32_t state = off ? SPRD_GLB_PD_OFF << ctz32(s->pd_status_mask) : 0;
@@ -106,6 +176,7 @@ static void sprd_glb_write(void *opaque, hwaddr offset, uint64_t data,
         s->regs[reg / 4] = value;
     }
     sprd_glb_report(s, reg, true, s->regs[reg / 4]);
+    sprd_glb_cpu_update(s, reg);
 }
 
 static const MemoryRegionOps sprd_glb_ops = {
@@ -130,6 +201,8 @@ static void sprd_glb_reset(DeviceState *dev)
     if (sprd_glb_has_pd(s)) {
         s->regs[s->pd_ctrl / 4] = s->pd_ctrl_reset;
     }
+    /* After reset only CPU 0 has power; the others wait for the firmware. */
+    s->cpu_off = s->cpu_domains ? MAKE_64BIT_MASK(0, SPRD_GLB_MAX_CPUS) & ~1u : 0;
 }
 
 static void sprd_glb_realize(DeviceState *dev, Error **errp)
@@ -150,6 +223,12 @@ static void sprd_glb_realize(DeviceState *dev, Error **errp)
         error_setg(errp, "sprd-glb %s: invalid power-domain rule", s->label);
         return;
     }
+    if (s->cpu_domains > SPRD_GLB_MAX_CPUS) {
+        error_setg(errp, "sprd-glb %s: at most %d CPU domains", s->label,
+                   SPRD_GLB_MAX_CPUS);
+        return;
+    }
+    qdev_init_gpio_out_named(dev, s->cpu_power, "cpu-power", SPRD_GLB_MAX_CPUS);
     s->nregs = s->size / 4;
     s->regs = g_new0(uint32_t, s->nregs);
     s->reported = bitmap_new(s->size / 4);
@@ -166,6 +245,22 @@ static void sprd_glb_finalize(Object *obj)
     g_free(s->reported);
 }
 
+static bool sprd_glb_cpu_needed(void *opaque)
+{
+    return SPRD_GLB(opaque)->cpu_domains;
+}
+
+static const VMStateDescription vmstate_sprd_glb_cpu = {
+    .name = "sprd-glb/cpu",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = sprd_glb_cpu_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(cpu_off, SPRDGlbState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_sprd_glb = {
     .name = TYPE_SPRD_GLB,
     .version_id = 1,
@@ -174,6 +269,10 @@ static const VMStateDescription vmstate_sprd_glb = {
         VMSTATE_UINT32_EQUAL(nregs, SPRDGlbState),
         VMSTATE_VARRAY_UINT32(regs, SPRDGlbState, nregs, 0, vmstate_info_uint32, uint32_t),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_sprd_glb_cpu,
+        NULL
     },
 };
 
@@ -185,6 +284,7 @@ static const Property sprd_glb_properties[] = {
     DEFINE_PROP_UINT32("pd-status", SPRDGlbState, pd_status, 0),
     DEFINE_PROP_UINT32("pd-status-mask", SPRDGlbState, pd_status_mask, 0),
     DEFINE_PROP_UINT32("pd-ctrl-reset", SPRDGlbState, pd_ctrl_reset, 0),
+    DEFINE_PROP_UINT32("cpu-domains", SPRDGlbState, cpu_domains, 0),
 };
 
 static void sprd_glb_class_init(ObjectClass *oc, const void *data)
@@ -290,7 +390,25 @@ struct K706AonGates {
     uint32_t tmr2_load;
     int64_t tmr2_stamp;
     int64_t tmr2_units;
+    qemu_irq efuse_gate;        /* EB1 bit 0 */
+    qemu_irq timer_gate;        /* AON timer block, as channel 2 */
+    bool documented_latch;      /* chain=on, see ums512_aon_regs.h */
+    uint32_t documented[0x1000 / 4];
+    uint32_t bond_opt0;         /* read-only package options; bit 5 selects T610 */
 };
+
+#define AON_BOND_OPT0 0x83c
+
+/* Index in ums512_aon_regs of a documented register, or -1. */
+static int aon_documented_index(hwaddr addr)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(ums512_aon_regs); i++) {
+        if (ums512_aon_regs[i].offset == (addr & 0xfff)) {
+            return i;
+        }
+    }
+    return -1;
+}
 
 static int aon_gate_index(hwaddr addr)
 {
@@ -308,6 +426,10 @@ static int aon_gate_index(hwaddr addr)
  * testbench hypotheses, not measured behavior of the shipping hardware.
  */
 #define TS0_BIT       (1U << 17)
+/* Arm generic counter frame: CNTCV and CNTFID0, written once by the original SML */
+#define TS0_COUNT_LO  0x08
+#define TS0_COUNT_HI  0x0c
+#define TS0_FREQUENCY 0x20
 #define GPIO_EB       BIT(1)
 #define TS0_EB1       0x004
 #define TS0_RST1      0x010
@@ -442,7 +564,13 @@ static MemTxResult ts0_write(void *opaque, hwaddr addr, uint64_t data,
 {
     K706AonGates *s = opaque;
 
-    if (!ts0_enabled(s) || data > 1) {
+    if (addr && s->documented_latch && ts0_enabled(s) &&
+        (addr == TS0_COUNT_LO || addr == TS0_COUNT_HI || addr == TS0_FREQUENCY)) {
+        qemu_log_mask(LOG_UNIMP, "APCPUTS0 +0x%02x = %08x (CPU counters not restarted)\n",
+                      (unsigned)addr, (unsigned)data);
+        return MEMTX_OK;
+    }
+    if (addr || !ts0_enabled(s) || data > 1) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "APCPUTS0 rejected: EB1=%08x RST1=%08x value=%08x\n",
                       s->latch[aon_gate_index(TS0_EB1)], s->rst1,
@@ -643,10 +771,65 @@ static void auto_gate3_reset(K706AonGates *s)
 #define RC100M_ENABLES    0x00000003u
 #define RC100M_PARAMS     0x1fffff80u /* DIV and RTC fields [28:7] */
 #define RC100M_CONFIG     (RC100M_ENABLES | RC100M_PARAMS)
+#define RC100M_CAL_START  BIT(5)
+#define RC100M_CAL_DONE   BIT(6)
 
 static void rc100m_reset(K706AonGates *s)
 {
     s->rc100m_cfg = s->rc100m_lab ? s->rc100m_initial & RC100M_CONFIG : 0;
+}
+
+/*
+ * Registers of the original chain that no model above claims: configuration and
+ * reset bits of co-processors and PHYs that QEMU does not have. They keep the
+ * documented bits, with the usual set and clear aliases, and cause nothing.
+ */
+static bool aon_documented_only(K706AonGates *s, hwaddr addr)
+{
+    hwaddr offset = addr & 0xfff;
+
+    if (!s->documented_latch || aon_documented_index(addr) < 0) {
+        return false;
+    }
+    return offset != TS0_RST1 && aon_gate_index(offset) < 0 &&
+           !aon_freq_reg(s, offset) && cluster_index(s, offset) < 0 &&
+           aon_matrix_index(s, offset) < 0 &&
+           !(s->auto_gate0_lab && offset == AON_AUTO_GATE_CTRL0) &&
+           !(s->auto_gate1_lab && offset == AON_AUTO_GATE_CTRL1) &&
+           !(s->auto_gate3_lab && offset == AON_AUTO_GATE_CTRL3) &&
+           !(s->rc100m_lab && offset == AON_RC100M_CFG) &&
+           !(s->top_mtx_lab && offset == TOP_MTX_CTRL) &&
+           !(s->id_lab && aon_id_offset(offset));
+}
+
+static MemTxResult aon_documented_write(K706AonGates *s, hwaddr addr, uint32_t bits)
+{
+    int index = aon_documented_index(addr);
+    uint32_t *reg = &s->documented[(addr & 0xfff) / 4];
+
+    if ((addr & 0xfff) == AON_BOND_OPT0) {
+        qemu_log_mask(LOG_GUEST_ERROR, "AON latch BOND_OPT0 is read-only\n");
+        return MEMTX_OK;
+    }
+    if (bits & ~ums512_aon_regs[index].mask) {
+        qemu_log_mask(LOG_GUEST_ERROR, "AON latch %s: undocumented bits %08x\n",
+                      ums512_aon_regs[index].name, bits & ~ums512_aon_regs[index].mask);
+        return MEMTX_ERROR;
+    }
+    if (addr >= SPRD_GLB_CLR_ALIAS) {
+        *reg &= ~bits;
+    } else if (addr >= SPRD_GLB_SET_ALIAS) {
+        *reg |= bits;
+    } else {
+        *reg = bits;
+    }
+    if ((addr & 0xfff) == AON_RC100M_CFG && (*reg & RC100M_CAL_START)) {
+        /* The original SPL starts one calibration and waits for its end. */
+        *reg |= RC100M_CAL_DONE;
+    }
+    qemu_log_mask(LOG_UNIMP, "AON latch %s +0x%04x now %08x (no effect)\n",
+                  ums512_aon_regs[index].name, (unsigned)addr, *reg);
+    return MEMTX_OK;
 }
 
 static bool aon_gate_accepts(void *opaque, hwaddr addr, unsigned size,
@@ -658,6 +841,7 @@ static bool aon_gate_accepts(void *opaque, hwaddr addr, unsigned size,
     /* Do not invent readback semantics for write aliases. */
     bool valid = size == 4 && addr < (write ? 0x3000 : 0x1000) &&
                  (rst1 || aon_gate_index(addr) >= 0 || aon_freq_reg(s, addr) ||
+                  aon_documented_only(s, addr) ||
                   cluster_index(s, addr) >= 0 ||
                   aon_matrix_index(s, addr) >= 0 ||
                   (s->auto_gate0_lab && addr == AON_AUTO_GATE_CTRL0) ||
@@ -679,6 +863,12 @@ static uint64_t aon_gate_read(void *opaque, hwaddr addr, unsigned size)
     int index = cluster_index(s, addr);
     int port = aon_matrix_index(s, addr);
 
+    if (aon_documented_only(s, addr)) {
+        qemu_log_mask(LOG_UNIMP, "AON latch %s read %08x\n",
+                      ums512_aon_regs[aon_documented_index(addr)].name,
+                      s->documented[addr / 4]);
+        return s->documented[addr / 4];
+    }
     if (s->rc100m_lab && addr == AON_RC100M_CFG) {
         qemu_log_mask(LOG_UNIMP, "RC100M read %08x\n", s->rc100m_cfg);
         return s->rc100m_cfg;
@@ -735,6 +925,9 @@ static MemTxResult aon_gate_write(void *opaque, hwaddr addr, uint64_t data,
     int index = cluster_index(s, addr);
     int port = aon_matrix_index(s, addr);
 
+    if (aon_documented_only(s, addr)) {
+        return aon_documented_write(s, addr, data);
+    }
     if (s->rc100m_lab && addr == AON_RC100M_CFG) {
         /* Reject unsupported calibration/reset and reserved bits atomically. */
         if (data & ~(uint64_t)RC100M_CONFIG) {
@@ -807,8 +1000,15 @@ static MemTxResult aon_gate_write(void *opaque, hwaddr addr, uint64_t data,
     uint32_t *reg = rst1 ? &s->rst1 : &s->latch[i];
     uint32_t rst_mask = (s->ts0_present ? TS0_BIT : 0) |
                         (s->tmr2_present ? TMR2_RST : 0) |
-                        (s->v3gpio_present ? GPIO_EB : 0);
+                        (s->v3gpio_present ? GPIO_EB : 0) |
+                        (s->documented_latch ?
+                         ums512_aon_regs[aon_documented_index(TS0_RST1)].mask : 0);
     uint32_t mask = rst1 ? rst_mask : aon_gates[i].mask;
+
+    if (s->documented_latch && !rst1) {
+        /* The header also names bits that the Linux clock driver leaves alone. */
+        mask |= ums512_aon_regs[aon_documented_index(addr)].mask;
+    }
     uint32_t old = *reg;
     uint32_t bits = data;
 
@@ -827,6 +1027,8 @@ static MemTxResult aon_gate_write(void *opaque, hwaddr addr, uint64_t data,
     } else {
         *reg = bits;
     }
+    qemu_set_irq(s->efuse_gate, s->latch[aon_gate_index(TS0_EB1)] & 1);
+    qemu_set_irq(s->timer_gate, tmr2_enabled(s));
     if (s->v3gpio_present && (s->rst1 & GPIO_EB)) {
         memset(s->v3gpio, 0, sizeof(s->v3gpio));
     }
@@ -924,11 +1126,20 @@ static MemTxResult v3gpio_write(void *opaque, hwaddr addr, uint64_t value,
     uint32_t *bank = s->v3gpio[addr / 0x80];
     uint32_t mask = (addr % 0x80) ? 0xffff : bank[1] & bank[2];
     uint32_t *reg = &bank[(addr % 0x80) / 4];
-    if (value & ~mask) {
+    if (value & ~0xffffULL) {
         qemu_log_mask(LOG_GUEST_ERROR, "V3GPIO invalid bits +%x\n", (unsigned)addr);
         return MEMTX_ERROR;
     }
-    *reg = (*reg & ~mask) | value;
+    if (value & ~mask) {
+        /*
+         * The original driver, like Linux gpio-sprd.c, changes one line by
+         * reading the whole DATA word and writing it back, input levels
+         * included. Only lines selected as outputs take the new value.
+         */
+        qemu_log_mask(LOG_UNIMP, "V3GPIO input bits ignored +%x %04x\n",
+                      (unsigned)addr, (unsigned)(value & ~mask));
+    }
+    *reg = (*reg & ~mask) | (value & mask);
     qemu_log_mask(LOG_UNIMP, "V3GPIO W %x %04x\n", (unsigned)addr, (unsigned)value);
     return MEMTX_OK;
 }
@@ -1079,7 +1290,7 @@ static void aon_gate_init(Object *obj)
     memory_region_init_io(&s->regs, obj, &aon_gate_ops, s,
                           TYPE_K706_AON_GATES, 0x10000);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->regs);
-    memory_region_init_io(&s->ts0_regs, obj, &ts0_ops, s, "apcputs0", 4);
+    memory_region_init_io(&s->ts0_regs, obj, &ts0_ops, s, "apcputs0", 0x24);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->ts0_regs);
     memory_region_init_io(&s->tmr2_regs, obj, &tmr2_ops, s, "aon-tmr2", 0x20);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->tmr2_regs);
@@ -1100,6 +1311,8 @@ static void aon_gate_init(Object *obj)
         object_property_add_uint32_ptr(obj, duty, &s->pwm_out[i][1], OBJ_PROP_FLAG_READ);
     }
     s->ts0_out = qdev_init_clock_out(DEVICE(obj), "ts0-out");
+    qdev_init_gpio_out_named(DEVICE(obj), &s->efuse_gate, "efuse-gate", 1);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->timer_gate, "timer-gate", 1);
     object_property_add_uint32_ptr(obj, "ts0-output-hz", &s->ts0_output_hz,
                                    OBJ_PROP_FLAG_READ);
 }
@@ -1107,6 +1320,9 @@ static void aon_gate_init(Object *obj)
 static void aon_gate_reset(DeviceState *dev)
 {
     K706AonGates *s = K706_AON_GATES(dev);
+
+    memset(s->documented, 0, sizeof(s->documented));
+    s->documented[AON_BOND_OPT0 / 4] = s->bond_opt0;
     /* Explicit lab baseline. The SPL handoff values are not captured. */
     memset(s->latch, 0, sizeof(s->latch));
     memset(s->v3gpio, 0, sizeof(s->v3gpio));
@@ -1222,6 +1438,22 @@ static int ts0_post_load(void *opaque, int version)
     return 0;
 }
 
+static bool aon_documented_needed(void *opaque)
+{
+    return K706_AON_GATES(opaque)->documented_latch;
+}
+
+static const VMStateDescription vmstate_aon_documented = {
+    .name = "k706-aon-gates/documented",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = aon_documented_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(documented, K706AonGates, 0x1000 / 4),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_aon_gates = {
     .name = TYPE_K706_AON_GATES,
     .post_load = ts0_post_load,
@@ -1253,9 +1485,15 @@ static const VMStateDescription vmstate_aon_gates = {
         VMSTATE_UINT32_V(rc100m_cfg, K706AonGates, 12),
         VMSTATE_END_OF_LIST()
     },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_aon_documented,
+        NULL
+    },
 };
 
 static const Property ts0_properties[] = {
+    DEFINE_PROP_BOOL("documented-latch", K706AonGates, documented_latch, false),
+    DEFINE_PROP_UINT32("bond-opt0", K706AonGates, bond_opt0, 0),
     DEFINE_PROP_BOOL("rc100m-lab", K706AonGates, rc100m_lab, false),
     DEFINE_PROP_UINT32("rc100m-initial", K706AonGates, rc100m_initial, 0),
     DEFINE_PROP_BOOL("auto-gate3-lab", K706AonGates, auto_gate3_lab, false),
@@ -1350,12 +1588,14 @@ OBJECT_DECLARE_SIMPLE_TYPE(K706ApApb, K706_AP_APB)
 struct K706ApApb {
     SysBusDevice parent_obj;
     MemoryRegion mmio;
+    uint32_t boot_eb;           /* gates that the mask ROM leaves open */
     uint32_t eb;
     uint32_t rst;
     qemu_irq uart_gate[3];
     qemu_irq uart_reset[3];
     qemu_irq i2c0_control[2];
     qemu_irq i2c4_control[2];
+    qemu_irq ce_control[2];
 };
 
 #define AP_RST_MASK 0x007fffffU
@@ -1366,6 +1606,9 @@ static void ap_apb_sync(K706ApApb *s)
     qemu_set_irq(s->i2c4_control[1], (s->rst >> 12) & 1);
     qemu_set_irq(s->i2c0_control[0], (s->eb >> 9) & 1);
     qemu_set_irq(s->i2c4_control[0], (s->eb >> 13) & 1);
+    /* CE_SEC_EB and CE_SEC_SOFT_RST */
+    qemu_set_irq(s->ce_control[1], (s->rst >> 20) & 1);
+    qemu_set_irq(s->ce_control[0], (s->eb >> 30) & 1);
     for (int port = 0; port < 3; port++) {
         qemu_set_irq(s->uart_reset[port], (s->rst >> (13 + port)) & 1);
         qemu_set_irq(s->uart_gate[port], (s->eb >> (14 + port)) & 1);
@@ -1427,7 +1670,7 @@ static const MemoryRegionOps ap_apb_ops = {
 static void ap_apb_reset(DeviceState *dev)
 {
     K706ApApb *s = K706_AP_APB(dev);
-    s->eb = 0;
+    s->eb = s->boot_eb;
     s->rst = 0;
     ap_apb_sync(s);
 }
@@ -1461,14 +1704,20 @@ static void ap_apb_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->mmio);
     qdev_init_gpio_out_named(DEVICE(obj), s->i2c0_control, "i2c0-control", 2);
     qdev_init_gpio_out_named(DEVICE(obj), s->i2c4_control, "i2c4-control", 2);
+    qdev_init_gpio_out_named(DEVICE(obj), s->ce_control, "ce-control", 2);
     qdev_init_gpio_out_named(DEVICE(obj), s->uart_gate, "uart-gate", 3);
     qdev_init_gpio_out_named(DEVICE(obj), s->uart_reset, "uart-reset", 3);
 }
+
+static const Property ap_apb_properties[] = {
+    DEFINE_PROP_UINT32("boot-eb", K706ApApb, boot_eb, 0),
+};
 
 static void ap_apb_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
     dc->vmsd = &vmstate_ap_apb;
+    device_class_set_props(dc, ap_apb_properties);
     device_class_set_legacy_reset(dc, ap_apb_reset);
 }
 

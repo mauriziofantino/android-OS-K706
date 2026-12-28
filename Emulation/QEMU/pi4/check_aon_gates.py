@@ -315,7 +315,8 @@ def test_gpio_banks():
     assert access(bases[0] + 4) == 0xffff
     access(bases[0] + 4, 2)
     assert access(bases[0]) == 0
-    access(bases[0], 1)  # masked
+    access(bases[0], 1)  # not an output: ignored, as the driver writes whole words back
+    assert access(bases[0]) == 0
     access(bases[0] + 8, 0)
     access(bases[0])  # unknown external input
     access(bases[0] + 12, 1)  # no interrupt model
@@ -1415,7 +1416,7 @@ if options.v3_stage is not None and timer_clock:
 
 if options.v3gpio == 'on' and timer_clock:
     assert errors.count('V3GPIO blocked') == 4
-    assert errors.count('V3GPIO invalid bits') == 2
+    assert errors.count('V3GPIO invalid bits') == 1
     assert 'V3GPIO unknown inputs +0 0002' in errors
     print('PASS: V3 GPIO 17 banks, gate, mask, isolation, unknown inputs and resets')
     if options.gpio_inputs:

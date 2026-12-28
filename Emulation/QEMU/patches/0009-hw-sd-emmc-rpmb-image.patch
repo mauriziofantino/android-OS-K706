@@ -1,0 +1,196 @@
+From: K706 NEXT Engineering <k706-engineering@localhost.invalid>
+Subject: [PATCH 9/10] hw/sd: RPMB partition in an image of its own
+
+The reference eMMC image holds the two boot partitions and the user area; the
+replay-protected partition of the radio cannot be read and is in no backup.
+With "rpmb-drive" that partition is a second image. Its last sector keeps the
+authentication key and the write counter, as the real part does without power:
+QEMU forgot both at exit. Without the property nothing changes.
+
+The saved-state section of the RPMB had the name of the EXT_CSD section, so a
+state with an RPMB partition could not be loaded. It now has its own name.
+
+SPDX-License-Identifier: GPL-2.0-or-later
+---
+diff --git a/hw/sd/sd.c b/hw/sd/sd.c
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -165,6 +165,7 @@
+     uint8_t spec_version;
+     uint64_t boot_part_size;
+     uint64_t rpmb_part_size;
++    BlockBackend *rpmb_blk;     /* K706 NEXT: RPMB outside the main image */
+     BlockBackend *blk;
+     uint8_t boot_config;
+ 
+@@ -872,6 +873,76 @@
+ }
+ 
+ /*
++ * K706 NEXT: with "rpmb-drive" the RPMB partition lives in an image of its own
++ * and takes no room in the main one. After the data that image holds one sector
++ * with the authentication key and the write counter, which the real part keeps
++ * without power; an all-zero sector means that no key was ever programmed.
++ */
++#define RPMB_STATE_MAGIC "K706RPMB"
++
++typedef struct QEMU_PACKED RPMBStoredState {
++    char magic[8];
++    uint32_t write_counter;
++    uint32_t key_set;
++    uint8_t key[RPMB_KEY_MAC_LEN];
++    uint8_t unused[464];
++} RPMBStoredState;
++
++QEMU_BUILD_BUG_ON(sizeof(RPMBStoredState) != 512);
++
++static uint64_t sd_rpmb_inline_size(SDState *sd)
++{
++    return sd->rpmb_blk ? 0 : sd->rpmb_part_size;
++}
++
++static void sd_rpmb_store_state(SDState *sd)
++{
++    RPMBStoredState state = {
++        .magic = RPMB_STATE_MAGIC,
++        .write_counter = cpu_to_be32(sd->rpmb.write_counter),
++        .key_set = cpu_to_be32(sd->rpmb.key_set),
++    };
++
++    if (!sd->rpmb_blk) {
++        return;
++    }
++    memcpy(state.key, sd->rpmb.key, sizeof(state.key));
++    if (blk_pwrite(sd->rpmb_blk, sd->rpmb_part_size, sizeof(state), &state, 0) < 0) {
++        error_report("sd_rpmb_store_state: write error on host side");
++    }
++}
++
++static bool sd_rpmb_load_state(SDState *sd, Error **errp)
++{
++    RPMBStoredState state;
++
++    if (!sd->rpmb_part_size ||
++        blk_getlength(sd->rpmb_blk) != sd->rpmb_part_size + sizeof(state)) {
++        error_setg(errp, "rpmb-drive needs rpmb-partition-size plus one sector");
++        return false;
++    }
++    if (blk_set_perm(sd->rpmb_blk, BLK_PERM_CONSISTENT_READ | BLK_PERM_WRITE,
++                     BLK_PERM_ALL, errp) < 0) {
++        return false;
++    }
++    if (blk_pread(sd->rpmb_blk, sd->rpmb_part_size, sizeof(state), &state, 0) < 0) {
++        error_setg(errp, "rpmb-drive cannot be read");
++        return false;
++    }
++    if (buffer_is_zero(&state, sizeof(state))) {
++        return true;
++    }
++    if (memcmp(state.magic, RPMB_STATE_MAGIC, sizeof(state.magic))) {
++        error_setg(errp, "rpmb-drive holds no RPMB state");
++        return false;
++    }
++    sd->rpmb.write_counter = be32_to_cpu(state.write_counter);
++    sd->rpmb.key_set = be32_to_cpu(state.key_set);
++    memcpy(sd->rpmb.key, state.key, sizeof(state.key));
++    return true;
++}
++
++/*
+  * This requires a disk image that has two boot partitions inserted at the
+  * beginning of it, followed by an RPMB partition. The size of the boot
+  * partitions is the "boot-partition-size" property, the one of the RPMB
+@@ -889,13 +960,13 @@
+                                  & EXT_CSD_PART_CONFIG_ACC_MASK;
+     switch (partition_access) {
+     case EXT_CSD_PART_CONFIG_ACC_DEFAULT:
+-        return sd->boot_part_size * 2 + sd->rpmb_part_size;
++        return sd->boot_part_size * 2 + sd_rpmb_inline_size(sd);
+     case EXT_CSD_PART_CONFIG_ACC_BOOT1:
+         return 0;
+     case EXT_CSD_PART_CONFIG_ACC_BOOT2:
+         return sd->boot_part_size * 1;
+     case EXT_CSD_PART_CONFIG_ACC_RPMB:
+-        return sd->boot_part_size * 2;
++        return sd->rpmb_blk ? 0 : sd->boot_part_size * 2;
+     default:
+          g_assert_not_reached();
+     }
+@@ -934,7 +1005,7 @@
+     }
+     size = sect << HWBLOCK_SHIFT;
+     if (sd_is_emmc(sd)) {
+-        size -= sd->boot_part_size * 2 + sd->rpmb_part_size;
++        size -= sd->boot_part_size * 2 + sd_rpmb_inline_size(sd);
+     }
+ 
+     sect = sd_addr_to_wpnum(size) + 1;
+@@ -1031,7 +1102,8 @@
+ }
+ 
+ static const VMStateDescription emmc_rpmb_vmstate = {
+-    .name = "sd-card/ext_csd_modes-state",
++    /* K706 NEXT: upstream repeats the name of the EXT_CSD section; loading fails. */
++    .name = "sd-card/rpmb-state",
+     .version_id = 1,
+     .minimum_version_id = 1,
+     .needed = vmstate_needed_for_rpmb,
+@@ -1297,7 +1369,7 @@
+             curr_block -= sd->multi_blk_cnt;
+         }
+         addr = curr_block * RPMB_DATA_LEN + sd_part_offset(sd);
+-        if (blk_pread(sd->blk, addr, RPMB_DATA_LEN,
++        if (blk_pread(sd->rpmb_blk ?: sd->blk, addr, RPMB_DATA_LEN,
+                       sd->rpmb.result.data, 0) < 0) {
+             error_report("sd_blk_read: read error on host side");
+             memset(sd->rpmb.result.data, 0, sizeof(sd->rpmb.result.data));
+@@ -1351,6 +1423,7 @@
+         }
+         memcpy(sd->rpmb.key, frame->key_mac, sizeof(sd->rpmb.key));
+         sd->rpmb.key_set = 1;
++        sd_rpmb_store_state(sd);
+         break;
+     case RPMB_REQ_READ_WRITE_COUNTER:
+         stl_be_p(&sd->rpmb.result.write_counter, sd->rpmb.write_counter);
+@@ -1376,11 +1449,13 @@
+         }
+         sd->rpmb.result.address = frame->address;
+         addr = lduw_be_p(&frame->address) * RPMB_DATA_LEN + sd_part_offset(sd);
+-        if (blk_pwrite(sd->blk, addr, RPMB_DATA_LEN, frame->data, 0) < 0) {
++        if (blk_pwrite(sd->rpmb_blk ?: sd->blk, addr, RPMB_DATA_LEN,
++                       frame->data, 0) < 0) {
+             error_report("sd_blk_write: write error on host side");
+             stw_be_p(&sd->rpmb.result.result, RPMB_RESULT_WRITE_FAILURE);
+         } else {
+             sd->rpmb.write_counter++;
++            sd_rpmb_store_state(sd);
+         }
+         stl_be_p(&sd->rpmb.result.write_counter, sd->rpmb.write_counter);
+         break;
+@@ -3240,7 +3315,7 @@
+ 
+         int64_t blk_size = blk_getlength(sd->blk);
+         if (blk_size >= 0) {
+-            blk_size -= sd->boot_part_size * 2 + sd->rpmb_part_size;
++            blk_size -= sd->boot_part_size * 2 + sd_rpmb_inline_size(sd);
+             if (blk_size > SDSC_MAX_CAPACITY) {
+                 if (sd_is_emmc(sd) &&
+                     !QEMU_IS_ALIGNED(blk_size, 1 << HWBLOCK_SHIFT)) {
+@@ -3292,6 +3367,9 @@
+                           "The RPMB partition size must be multiples of 128K"
+                           "and not larger than 16384K.\n");
+     }
++    if (sd->rpmb_blk && !sd_rpmb_load_state(sd, errp)) {
++        return;
++    }
+     if (sd_is_emmc(sd) && sd->preset_auth_key) {
+         if (strlen(sd->preset_auth_key) != 64) {
+             error_setg(errp,
+@@ -3338,6 +3416,7 @@
+     DEFINE_PROP_UINT8("boot-config", SDState, boot_config, 0x0),
+     DEFINE_PROP_UINT64("rpmb-partition-size", SDState, rpmb_part_size, 0),
+     DEFINE_PROP_STRING("auth-key", SDState, preset_auth_key),
++    DEFINE_PROP_DRIVE("rpmb-drive", SDState, rpmb_blk),
+ };
+ 
+ static void sdmmc_common_class_init(ObjectClass *klass, const void *data)

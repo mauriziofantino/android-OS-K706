@@ -16,6 +16,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(SPRDGlbState, SPRD_GLB)
 #define SPRD_GLB_SET_ALIAS  0x1000      /* write: register |= value  */
 #define SPRD_GLB_CLR_ALIAS  0x2000      /* write: register &= ~value */
 #define SPRD_GLB_PD_OFF     7           /* power-domain state code "off" */
+#define SPRD_GLB_MAX_CPUS   8
 
 struct SPRDGlbState {
     SysBusDevice parent_obj;
@@ -33,6 +34,11 @@ struct SPRDGlbState {
     uint32_t pd_status;         /* status register offset */
     uint32_t pd_status_mask;    /* state field in the status register */
     uint32_t pd_ctrl_reset;     /* control register value at reset */
+
+    /* UMS512 PMU only: power domains of the application CPUs (0: none). */
+    uint32_t cpu_domains;
+    uint32_t cpu_off;           /* bit n: CPU n is without power */
+    qemu_irq cpu_power[SPRD_GLB_MAX_CPUS];
 };
 
 #endif

@@ -3,9 +3,11 @@
  *
  * Two free-running counters of the UMS512 AON block, modelled only at the
  * offsets the original Linux 4.14.133 kernel reads (sprd_systimer_init, which
- * maps them with of_iomap even when their DT nodes are disabled):
+ * maps them with of_iomap even when their DT nodes are disabled) and the one
+ * that the original U-Boot reads until it gives the same value twice (0x04):
  *   "sprd,syst-timer"   0x322e0000, 1 kHz, 32 bits (wide = false):
- *                       0x0c SYST_VALUE_SHDW returns the count.
+ *                       0x04 SYST_VALUE and 0x0c SYST_VALUE_SHDW return the
+ *                       count.
  *   "sprd,sysfrt-timer" 0x32040000, 32768 Hz, 64 bits (wide = true):
  *                       0x04 returns the low word and latches the high word,
  *                       0x0c returns the latched high word.
@@ -29,7 +31,7 @@
 #include "qemu/module.h"
 #include "qemu/timer.h"
 
-#define R_VALUE_LOW     0x04    /* wide: low word, latches the high word */
+#define R_VALUE_LOW     0x04    /* 32-bit: count; wide: low word, latches the high word */
 #define R_VALUE_SHDW    0x0c    /* 32-bit: count; wide: latched high word */
 
 static uint64_t sprd_systimer_count(SPRDSysTimerState *s)
@@ -45,12 +47,9 @@ static uint64_t sprd_systimer_read(void *opaque, hwaddr offset, unsigned size)
 
     switch (offset) {
     case R_VALUE_LOW:
-        if (s->wide) {
-            count = sprd_systimer_count(s);
-            s->latched_high = count >> 32;
-            return (uint32_t)count;
-        }
-        break;
+        count = sprd_systimer_count(s);
+        s->latched_high = s->wide ? count >> 32 : 0;
+        return (uint32_t)count;
     case R_VALUE_SHDW:
         if (s->wide) {
             return s->latched_high;

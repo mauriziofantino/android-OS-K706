@@ -1,0 +1,408 @@
+#!/usr/bin/env python3
+"""Run the original K706 boot chain in QEMU: SPL, SML, TrustOS, U-Boot and the original kernel.
+
+Only the SPL is put in memory, at the address the mask ROM uses, from the boot partition of the eMMC image.
+It then loads and verifies everything else itself from that image. One part of it cannot run here: the DRAM
+training talks to a memory PHY that has no model. Its function is replaced, in the RAM copy only, by a stub
+that states the two ranks of the radio (2 GiB + 4 GiB), says so on the console and calls the original code
+that hands the DRAM table over. No image on disk is changed: every run uses a throw-away overlay.
+
+    python Emulation/QEMU/boot_chain.py run    --exe QEMU --disk EMMC_IMAGE --output FOLDER
+    python Emulation/QEMU/boot_chain.py verify --exe QEMU --disk EMMC_IMAGE --output FOLDER
+
+"verify" adds the controls: altered images must be refused by the original code, and nothing may depend on the
+laboratory levels of the unknown GPIO lines. The disk image and the output are private (firmware, serial
+numbers); without --console this program prints stages, times and program counters only.
+"""
+import argparse
+import concurrent.futures
+import difflib
+import json
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+SECTOR = 512
+USER_AREA = 8 * 1024 * 1024                 # the image starts with the two 4 MiB boot partitions
+RPMB_BYTES = 4 * 1024 * 1024 + SECTOR       # partition plus the sector with key and counter (patch 0009)
+MEMORY = '6291452K'                         # end of the original memory node
+SPARSE = ',reserve=off' if sys.platform == 'linux' else ''     # hosts with less memory, such as a Pi 4
+
+SPL_BASE, SPL_ENTRY = 0x5500, 0x5700        # image header, first instruction
+SPL_TRAILER = 0x400                         # certificate that follows the payload
+TRAINING, TRAINING_END, TRAINING_CALL = 0x8818, 0x8928, 0x6138
+PRINT, RELEASE_DRAM, WRITE_DRAM_TABLE = 0x6330, 0x7FAC, 0xD0B8
+RANK_STATE = 0x153F4                        # rank count, then the sizes at +4 and +12
+RANKS = (2 << 30, 4 << 30)
+NOTE = b'\r\nK706 LAB: DRAM training not run, 2 GiB + 4 GiB assumed\r\n\0'
+
+# Laboratory inputs. The unique key and the fuses of the real part are in no backup.
+UNIQUE_KEY = b'K706-LAB-HUK-NOT-A-DEVICE-KEY-01'
+GPIO_LEVELS = {88: 1, 124: 1, 125: 1, 50: 0, 86: 0, 46: 0, 28: 0, 54: 0}
+UNKNOWN_GPIO = (50, 86, 46, 28)
+
+STAGES = (('SPL', 'chip id :'), ('SML', 'BL31: v'), ('U-Boot', 'U-Boot 2015.07'),
+          ('verified boot', 'set_root_of_trust succeeded'), ('kernel', 'Booting Linux on physical CPU'))
+OWNERS = (('SPL', 0x5500, 0x1D000), ('SML', 0x94000000, 0x94020000), ('U-Boot', 0x9F000000, 0xA0000000),
+          ('TrustOS', 0xFFFFFFFFE0000000, 0xFFFFFFFFF0000000), ('kernel', 0xFFFFFF8000000000, 0xFFFFFFC000000000))
+
+
+class ChainError(Exception):
+    """The inputs are not the ones this program was written for."""
+
+
+def branch_link(site, target):
+    """AArch64 BL instruction."""
+    return 0x94000000 | (target - site) >> 2 & 0x03FFFFFF
+
+
+def training_stub(base=TRAINING):
+    """Body of the replacement function: say it, state the ranks, call the original hand-off code."""
+    program = [
+        0xA9BF7BFD, 0x910003FD,             # stp x29, x30, [sp, #-16]!; mov x29, sp
+        ('note', 0), ('call', PRINT),       # adr x0, NOTE; bl
+        ('load', 0, RANK_STATE),            # ldr x0, =RANK_STATE
+        0x52800041, 0xB9000001,             # mov w1, #2; str w1, [x0]
+        ('load', 1, RANKS[0]), 0xF8004001,  # ldr x1, =size; stur x1, [x0, #4]
+        ('load', 1, RANKS[1]), 0xF800C001,  # ldr x1, =size; stur x1, [x0, #12]
+        ('call', WRITE_DRAM_TABLE), ('call', RELEASE_DRAM),
+        0xA8C17BFD, 0xD65F03C0, 0xD503201F,  # ldp x29, x30, [sp], #16; ret; nop
+    ]
+    pool = [item[2] for item in program if isinstance(item, tuple) and item[0] == 'load']
+    pool_at = 4 * len(program)
+    note_at = pool_at + 8 * len(pool)
+    words = []
+    for index, item in enumerate(program):
+        here = 4 * index
+        if isinstance(item, int):
+            word = item
+        elif item[0] == 'call':
+            word = branch_link(base + here, item[1])
+        elif item[0] == 'note':
+            word = 0x10000000 | (note_at - here & 3) << 29 | (note_at - here >> 2) << 5 | item[1]
+        else:
+            word = 0x58000000 | (pool_at + 8 * pool.index(item[2]) - here >> 2) << 5 | item[1]
+        words.append(word)
+    return struct.pack(f'<{len(words)}I{len(pool)}Q', *words, *pool) + NOTE
+
+
+def prepare_spl(boot_partition):
+    """RAM copy of the original SPL with the DRAM training replaced. Refuses any other SPL."""
+    if boot_partition[:4] != b'DHTB':
+        raise ChainError('the boot partition does not start with an SPL image')
+    size = struct.unpack_from('<I', boot_partition, 0x30)[0]
+    image = bytearray(boot_partition[:SECTOR + size + SPL_TRAILER])
+    calls = {TRAINING_CALL: TRAINING, TRAINING + 0x14: PRINT, TRAINING + 0xE4: RELEASE_DRAM,
+             TRAINING + 0xE8: WRITE_DRAM_TABLE}
+    for site, target in calls.items():
+        offset = site - SPL_BASE
+        if offset + 4 > len(image) or struct.unpack_from('<I', image, offset)[0] != branch_link(site, target):
+            raise ChainError(f'unknown SPL: no call to {target:#x} at {site:#x}')
+    stub = training_stub()
+    if len(stub) > TRAINING_END - TRAINING:
+        raise ChainError('the replacement does not fit in the original function')
+    image[TRAINING - SPL_BASE:TRAINING - SPL_BASE + len(stub)] = stub
+    return bytes(image)
+
+
+class Disk:
+    """Read-only reference image, seen through qemu-img and the emulator's own block layer."""
+
+    def __init__(self, path, exe, qemu_img):
+        self.path, self.exe, self.qemu_img = Path(path).resolve(), exe, qemu_img
+        information = json.loads(self.tool('info', '--output=json', self.path))
+        self.format = information['format']
+        self.partitions = {}
+
+    def tool(self, *arguments):
+        child = subprocess.run([str(self.qemu_img), *map(str, arguments)], capture_output=True, text=True)
+        if child.returncode:
+            raise ChainError(f'qemu-img {arguments[0]} failed: {child.stderr.strip()[-300:]}')
+        return child.stdout
+
+    def read(self, offset, length, scratch):
+        first, last = offset // SECTOR, (offset + length + SECTOR - 1) // SECTOR
+        target = scratch / 'read.bin'
+        target.unlink(missing_ok=True)
+        self.tool('dd', '-f', self.format, '-O', 'raw', f'bs={SECTOR}', f'skip={first}', f'count={last}',
+                  f'if={self.path}', f'of={target}')
+        data = target.read_bytes()[offset - first * SECTOR:][:length]
+        target.unlink()
+        return data
+
+    def find_partitions(self, scratch):
+        header = self.read(USER_AREA + SECTOR, SECTOR, scratch)
+        if header[:8] != b'EFI PART':
+            raise ChainError('no partition table 8 MiB into the image: two boot partitions must come first')
+        table, count, size = struct.unpack_from('<Q', header, 72)[0], *struct.unpack_from('<II', header, 80)
+        entries = self.read(USER_AREA + table * SECTOR, count * size, scratch)
+        for index in range(count):
+            entry = entries[index * size:(index + 1) * size]
+            first, last = struct.unpack_from('<QQ', entry, 32)
+            if first:
+                name = entry[56:128].decode('utf-16-le').rstrip('\0')
+                self.partitions[name] = (USER_AREA + first * SECTOR, (last - first + 1) * SECTOR)
+
+    def overlay(self, folder, changes=()):
+        """New overlay, with one bit flipped at each (partition, offset) of changes."""
+        target = folder / 'disk.qcow2'
+        self.tool('create', '-q', '-f', 'qcow2', '-F', self.format, '-b', self.path, target)
+        commands = ['']                     # the first line only wakes the monitor up
+        for name, offset in changes:
+            if name not in self.partitions or offset >= self.partitions[name][1]:
+                raise ChainError(f'no partition {name} with an offset {offset:#x}')
+            position = self.partitions[name][0] + offset
+            value = self.read(position, 1, folder)[0] ^ 1
+            commands.append(f'qemu-io disk "write -P {value:#x} {position} 1"')
+        if changes:
+            child = subprocess.run(
+                [str(self.exe), '-M', 'none', '-nodefaults', '-display', 'none', '-S', '-monitor', 'stdio',
+                 '-drive', f'if=none,id=disk,format=qcow2,file={target}'],
+                input='\n'.join([*commands, 'quit', '']), capture_output=True, text=True, timeout=60)
+            if child.stdout.count('wrote 1/1 bytes') != len(changes):
+                raise ChainError('the overlay could not be altered')
+        return target
+
+
+class Run:
+    """One start of the chain in its own folder."""
+
+    def __init__(self, folder, options, disk, spl, cpus=1, changes=(), unique_key=UNIQUE_KEY, gpio=GPIO_LEVELS):
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir(parents=True)
+        self.folder, self.quiet, self.limit = folder, options.quiet, options.seconds
+        self.echo = options.console and options.action == 'run'
+        (folder / 'spl.bin').write_bytes(spl)
+        (folder / 'rpmb.img').write_bytes(bytes(RPMB_BYTES))
+        fuses = {1: 0xFFFF0000}
+        fuses.update({24 + index: word for index, word in enumerate(struct.unpack('>8I', unique_key or bytes(32)))})
+        listener = socket.create_server(('127.0.0.1', 0))
+        listener.settimeout(60)
+        settings = [
+            'k706-aon-gates.id-lab=on', 'k706-aon-gates.id-low=0x6b4c0000', 'k706-aon-gates.id-high=0x53686172',
+            'k706-aon-gates.id-version=3', 'k706-aon-gates.bond-opt0=0x20', 'sprd-adi.clk32kless-status=0x8000',
+            'sprd-adi.efs-lab=on', 'sprd-adi.pwr-prot-lab=on', 'emmc.boot-config=8',
+            'sprd-sec-efuse.blocks=' + ':'.join(f'{block}={word:#x}' for block, word in fuses.items()),
+            'k706-aon-gates.gpio-inputs=' + ':'.join(f'{line}={level}' for line, level in gpio.items()),
+        ]
+        self.command = [
+            str(options.exe), '-object', f'memory-backend-ram,id=ddr,size={MEMORY}' + SPARSE,
+            '-machine', f'k706,el3=on,chain=on,kernel-entry={SPL_ENTRY:#x},memory-backend=ddr',
+            '-accel', f'tcg,thread={options.thread}', '-cpu', 'cortex-a55', '-smp', str(cpus),
+            '-nodefaults', '-no-user-config', '-display', 'none', '-nic', 'none', '-no-reboot',
+            '-serial', 'null', '-serial', f'file:{folder / "uart1.txt"}',
+            '-qmp', f'tcp:127.0.0.1:{listener.getsockname()[1]}', '-d', 'guest_errors,unimp', '-D', str(folder / 'qemu.log'),
+            '-device', f'loader,file={folder / "spl.bin"},addr={SPL_BASE:#x},force-raw=on',
+            '-drive', f'if=sd,index=0,format=qcow2,file={disk.overlay(folder, changes)}',
+            '-drive', f'if=sd,index=1,format=raw,file={folder / "rpmb.img"}',
+        ]
+        for setting in settings:
+            self.command += ['-global', setting]
+        (folder / 'command.txt').write_text('\n'.join(self.command), encoding='utf-8')
+        self.messages = open(folder / 'messages.txt', 'wb')
+        self.process = subprocess.Popen(self.command, stdin=subprocess.DEVNULL, stdout=self.messages, stderr=self.messages)
+        self.started = time.monotonic()
+        try:
+            self.link, _ = listener.accept()
+        except TimeoutError:
+            self.process.kill()
+            raise ChainError(f'QEMU did not start, see {folder / "messages.txt"}') from None
+        finally:
+            listener.close()
+        self.stream = self.link.makefile('rw', encoding='utf-8', newline='\n')
+        self.stream.readline()
+        self.qmp('qmp_capabilities')
+
+    def qmp(self, command, **arguments):
+        self.stream.write(json.dumps({'execute': command, 'arguments': arguments}) + '\n')
+        self.stream.flush()
+        for line in self.stream:
+            answer = json.loads(line)
+            if 'return' in answer:
+                return answer['return']
+            if 'error' in answer:
+                raise ChainError(answer['error']['desc'])
+        raise ChainError('QEMU ended')
+
+    def console(self):
+        path = self.folder / 'uart1.txt'
+        return path.read_bytes().decode(errors='replace') if path.exists() else ''
+
+    def wait(self, last_stage='kernel', settle=0):
+        """Follow the console up to one stage, or until it stays silent; then stop the machine."""
+        reached, size, changed, final = {}, -1, self.started, None
+        while self.process.poll() is None:
+            now, text = time.monotonic(), self.console()
+            if len(text) != size:
+                if self.echo:
+                    print(text[max(size, 0):].replace('\r', ''), end='', flush=True)
+                size, changed = len(text), now
+            for name, mark in STAGES:
+                if mark in text:
+                    reached.setdefault(name, round(now - self.started, 1))
+            if last_stage in reached:
+                final = final or now
+                if now - final >= settle:
+                    break
+            elif now - changed > self.quiet or now - self.started > self.limit:
+                break
+            time.sleep(0.25)
+        counters = []
+        if self.process.poll() is None:
+            self.qmp('stop')
+            registers = self.qmp('human-monitor-command', **{'command-line': 'info registers -a'})
+            (self.folder / 'registers.txt').write_text(registers, encoding='utf-8')
+            counters = [int(value, 16) for value in re.findall(r'PC=([0-9a-f]+)', registers)]
+        return {'reached': reached, 'pc': counters, 'in': owner(counters[0]) if counters else 'QEMU ended'}
+
+    def close(self):
+        if self.process.poll() is None:
+            try:
+                self.qmp('quit')
+            except (ChainError, OSError):
+                pass
+        try:
+            self.process.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+        self.link.close()
+        self.messages.close()
+        for name in ('disk.qcow2', 'spl.bin'):
+            (self.folder / name).unlink(missing_ok=True)
+
+
+def owner(counter):
+    for name, first, last in OWNERS:
+        if first <= counter < last:
+            return name
+    return 'unknown'
+
+
+def controls(eight):
+    """name: (settings of the run, last stage expected, code that must hold the CPU when it is refused)."""
+    high = {line: 1 if line in UNKNOWN_GPIO else level for line, level in GPIO_LEVELS.items()}
+    trustos, trustos_backup = ('trustos', 0x100000), ('trustos_bak', 0x100000)
+    return {
+        'original images': ({}, 'kernel', None),
+        'original images, repeated': ({}, 'kernel', None),
+        f'original images, {eight} CPUs': ({'cpus': eight}, 'kernel', None),
+        'unknown GPIO levels inverted': ({'gpio': high}, 'kernel', None),
+        'TrustOS altered, backup intact': ({'changes': [trustos]}, 'kernel', None),
+        'TrustOS and its backup altered': ({'changes': [trustos, trustos_backup]}, 'SPL', 'SPL'),
+        'SML and its backup altered': ({'changes': [('sml', 0x4000), ('sml_bak', 0x4000)]}, 'SPL', 'SPL'),
+        'boot image altered': ({'changes': [('boot', 0x200000)]}, 'U-Boot', 'TrustOS'),
+        'no unique key in the fuses': ({'unique_key': None}, 'U-Boot', 'TrustOS'),
+    }
+
+
+def comparable(text):
+    """Loader text without the times that it measures."""
+    return re.sub(r'(time:? ?|consume:)\d+', r'\1-', text.split(STAGES[-1][1])[0])
+
+
+def console_lines(text):
+    """Loader lines without the time stamps and prefixes that differ between the console and the stored copy."""
+    text = re.sub(r'\[\d{8}\] ?', '', text[text.find('U-Boot 2015.07'):].split(STAGES[-1][1])[0])
+    lines = [re.sub(r'^(I2C|DRAM|In|Out|Err): +', '', line.strip()) for line in text.replace('\r', '').splitlines()]
+    return [line for line in lines if line and not re.fullmatch(r'\[ *\d+\.\d+\] c\d+', line)]
+
+
+def compare_with_radio(disk, scratch, console):
+    """The radio keeps the U-Boot text of its last boots in 'uboot_log'. Numbers are masked: some are private."""
+    if 'uboot_log' not in disk.partitions:
+        return 'the image has no uboot_log partition'
+    data = disk.read(*disk.partitions['uboot_log'], scratch).decode('utf-8', errors='replace')
+    banner = re.search(r'U-Boot 2015\.07 \([^)]*\)', console)
+    stored = [part for part in re.findall(r'U-Boot 2015\.07 [^\0]*', data) if banner and part.startswith(banner[0])]
+    if not stored:
+        return 'the image holds no boot text of this U-Boot'
+    boots = r'on (\d+) times bootup'
+    newest = max(stored, key=lambda part: int((re.findall(boots, part) or ['0'])[-1]))
+    radio, bench = console_lines(newest), console_lines(console)
+    report, same = [], 0
+    for kind, first, last, start, end in difflib.SequenceMatcher(None, radio, bench, autojunk=False).get_opcodes():
+        if kind == 'equal':
+            same += last - first
+            continue
+        for side, lines in (('radio', radio[first:last]), ('bench', bench[start:end])):
+            report += [f'     {side} | ' + re.sub(r'0x[0-9a-fA-F]+|\b[0-9a-fA-F]{8}\b|\d+', '#', line)[:140] for line in lines]
+    return '\n'.join([f'{same} of the {len(radio)} U-Boot lines stored by the radio are identical here; the others:', *report])
+
+
+def show(name, result, verdict=''):
+    stages = ', '.join(f'{stage} {seconds} s' for stage, seconds in result['reached'].items()) or 'none'
+    counter = f'{result["pc"][0]:#x}' if result['pc'] else '-'
+    print(f'{verdict:5}{name}\n     stages: {stages}\n     stopped in {result["in"]} at {counter}', flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('action', choices=('run', 'verify'))
+    parser.add_argument('--exe', required=True, type=Path, help='qemu-system-aarch64 built with the K706 patches')
+    parser.add_argument('--qemu-img', type=Path, help='default: the qemu-img found in PATH or next to --exe')
+    parser.add_argument('--disk', required=True, type=Path, help='private eMMC image, both boot partitions first')
+    parser.add_argument('--output', required=True, type=Path, help='private folder for console, log and registers')
+    parser.add_argument('--cpus', type=int, default=8, choices=range(1, 9))
+    parser.add_argument('--thread', choices=('single', 'multi'), default='single', help='TCG threads')
+    parser.add_argument('--seconds', type=float, default=600, help='longest run (host time)')
+    parser.add_argument('--quiet', type=float, default=45, help='give up after this many seconds without console output')
+    parser.add_argument('--settle', type=float, default=0, help='run: seconds to continue inside the kernel')
+    parser.add_argument('--console', action='store_true', help='run: show the console text, which holds private numbers')
+    parser.add_argument('--compare', action='store_true', help='run: compare with the U-Boot text stored by the radio')
+    parser.add_argument('--jobs', type=int, default=3, help='verify: runs at the same time')
+    options = parser.parse_args()
+    options.exe = options.exe.resolve()
+    beside = next(options.exe.parent.glob('qemu-img*'), None)
+    options.qemu_img = options.qemu_img or shutil.which('qemu-img') or beside
+    if not options.qemu_img:
+        parser.error('--qemu-img is needed')
+    output = options.output.resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    disk = Disk(options.disk, options.exe, options.qemu_img)
+    disk.find_partitions(output)
+    spl = prepare_spl(disk.read(0, 256 * 1024, output))
+
+    def one(name, last_stage='kernel', settle=0, **settings):
+        run = Run(output / re.sub(r'[^a-z0-9]+', '-', name.lower()), options, disk, spl, **settings)
+        try:
+            result = run.wait(last_stage, settle)
+            result['console'] = comparable(run.console())
+        finally:
+            run.close()
+        return result
+
+    if options.action == 'run':
+        result = one('run', settle=options.settle, cpus=options.cpus)
+        show(f'original boot chain, {options.cpus} CPUs', result)
+        if options.compare:
+            print(compare_with_radio(disk, output, result['console']))
+        return 0 if 'kernel' in result['reached'] else 1
+
+    failures, results = 0, {}
+    cases = controls(options.cpus)
+    with concurrent.futures.ThreadPoolExecutor(options.jobs) as pool:
+        jobs = {pool.submit(one, name, **settings): name for name, (settings, _, _) in cases.items()}
+        for job in concurrent.futures.as_completed(jobs):
+            name = jobs[job]
+            _, expected, holder = cases[name]
+            result = results[name] = job.result()
+            good = list(result['reached'])[-1:] == [expected] and holder in (None, result['in'])
+            failures += not good
+            show(name, result, 'PASS' if good else 'FAIL')
+    same = results['original images']['console'] == results['original images, repeated']['console']
+    failures += not same
+    print(f'{"PASS" if same else "FAIL":5}two runs print the same console text')
+    print(f'{len(cases) + 1 - failures} of {len(cases) + 1} checks passed')
+    return 1 if failures else 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except ChainError as error:
+        sys.exit(f'boot_chain: {error}')

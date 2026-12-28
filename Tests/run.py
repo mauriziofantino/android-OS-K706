@@ -3344,12 +3344,100 @@ class Pi4GicV2LabTests(unittest.TestCase):
         self.assertNotEqual(0, done.returncode)
 
 
+class BootChainTests(unittest.TestCase):
+    """Original boot chain of -machine k706,chain=on. Public: the runner's own code and the sources, no firmware."""
+
+    def setUp(self):
+        import importlib.util
+        location = DEV / 'Emulation/QEMU/boot_chain.py'
+        spec = importlib.util.spec_from_file_location('k706_boot_chain', location)
+        self.chain = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.chain)
+
+    def synthetic_spl(self):
+        """An SPL-shaped image: header, zero code and the four calls by which the runner knows the original."""
+        chain = self.chain
+        image = bytearray(0x10000)
+        struct.pack_into('<4sI', image, 0, b'DHTB', 1)
+        struct.pack_into('<I', image, 0x30, 0xF000)
+        for site, target in ((chain.TRAINING_CALL, chain.TRAINING), (chain.TRAINING + 0x14, chain.PRINT),
+                             (chain.TRAINING + 0xE4, chain.RELEASE_DRAM), (chain.TRAINING + 0xE8, chain.WRITE_DRAM_TABLE)):
+            struct.pack_into('<I', image, site - chain.SPL_BASE, chain.branch_link(site, target))
+        return image
+
+    def test_training_stub_calls_the_original_hand_off_code(self):
+        chain = self.chain
+        stub = chain.training_stub()
+        self.assertLessEqual(len(stub), chain.TRAINING_END - chain.TRAINING)
+        words = struct.unpack_from('<16I', stub)
+        calls = []
+        for index, word in enumerate(words):
+            if word >> 26 == 0x25:
+                distance = (word & 0x03FFFFFF) - (word >> 25 & 1) * 0x04000000
+                calls.append(chain.TRAINING + 4 * index + 4 * distance)
+        self.assertEqual([chain.PRINT, chain.WRITE_DRAM_TABLE, chain.RELEASE_DRAM], calls)
+        self.assertEqual((chain.RANK_STATE, 2 << 30, 4 << 30), struct.unpack_from('<3Q', stub, 64))
+        self.assertTrue(stub.endswith(chain.NOTE))
+        self.assertIn(b'training not run', stub)                                    # the console says what is missing
+
+    def test_only_the_known_spl_is_changed_and_only_in_one_function(self):
+        chain = self.chain
+        original = self.synthetic_spl()
+        prepared = chain.prepare_spl(bytes(original))
+        self.assertEqual(0x200 + 0xF000 + chain.SPL_TRAILER, len(prepared))
+        changed = [index for index, pair in enumerate(zip(original, prepared)) if pair[0] != pair[1]]
+        self.assertGreaterEqual(min(changed), chain.TRAINING - chain.SPL_BASE)
+        self.assertLess(max(changed), chain.TRAINING_END - chain.SPL_BASE)
+        for damage in (0, chain.TRAINING_CALL - chain.SPL_BASE, chain.TRAINING + 0xE8 - chain.SPL_BASE):
+            other = bytearray(original)
+            other[damage] ^= 1
+            with self.assertRaises(chain.ChainError):
+                chain.prepare_spl(bytes(other))
+
+    def test_report_helpers(self):
+        chain = self.chain
+        for counter, name in ((0xEF84, 'SPL'), (0x94000100, 'SML'), (0x9F038804, 'U-Boot'), (0xFFFFFFFFE00352A0, 'TrustOS'),
+                              (0xFFFFFF8008A0412C, 'kernel'), (0x200, 'unknown')):
+            self.assertEqual(name, chain.owner(counter))
+        self.assertEqual(chain.comparable('mmc_init: 0, time 52\nlcd init consume:39ms, backlight on time:81ms\n'),
+                         chain.comparable('mmc_init: 0, time 114\nlcd init consume:40ms, backlight on time:79ms\n'))
+        self.assertNotEqual(chain.comparable('freq=100000'), chain.comparable('freq=400000'))
+        cases = chain.controls(8)
+        refused = {name for name, (_, last, holder) in cases.items() if holder}
+        self.assertEqual({'TrustOS and its backup altered', 'SML and its backup altered', 'boot image altered',
+                          'no unique key in the fuses'}, refused)
+        self.assertNotIn('kernel', {cases[name][1] for name in refused})
+
+    def test_sources_contract(self):
+        qemu = DEV / 'Emulation/QEMU'
+        machine = (qemu / 'src/hw/arm/k706.c').read_text(encoding='utf-8')
+        self.assertIn('error_report("k706: chain=on needs el3=on, gic-version=3 and no -bios");', machine)
+        self.assertIn('error_report("k706: scout needs chain=on");', machine)
+        self.assertNotIn('kms->chain = true', machine)                              # never a default
+        for name in ('sprd_adi.c', 'sprd_ce.c', 'sprd_i2c.c', 'sprd_secure.c'):
+            source = (qemu / 'src/hw/misc' / name).read_text(encoding='utf-8')
+            self.assertIn('dc->vmsd = &', source, name)
+            self.assertNotIn('unmigratable', source, name)
+        scout = (qemu / 'src/hw/misc/k706_scout.c').read_text(encoding='utf-8')
+        self.assertIn('.unmigratable = 1', scout)                                   # a survey is never a saved state
+        engine = (qemu / 'src/hw/misc/sprd_ce.c').read_text(encoding='utf-8')
+        self.assertIn('not supported, command not completed', engine)               # unknown work is never "done"
+        build = (qemu / 'patches/0008-hw-misc-adi-and-boot-chain-scout-build.patch').read_text(encoding='utf-8')
+        for name in ('k706_scout.c', 'sprd_adi.c', 'sprd_ce.c', 'sprd_secure.c'):
+            self.assertIn(f"'{name}'", build)
+        rpmb = (qemu / 'patches/0009-hw-sd-emmc-rpmb-image.patch').read_text(encoding='utf-8')
+        self.assertIn('+    DEFINE_PROP_DRIVE("rpmb-drive", SDState, rpmb_blk),', rpmb)
+        self.assertIn('+    .name = "sd-card/rpmb-state",', rpmb)
+        sdma = (qemu / 'patches/0010-hw-sd-sdhci-r11p1-sdma-masked-status.patch').read_text(encoding='utf-8')
+        self.assertIn('+    if (sp->sdma_next && (s->norintstsen & SDHC_NISEN_DMA)) {', sdma)
+
+
 def public_suite():
     """Explicit allowlist: no MCU, reference archives, browser, VM or downloaded tools."""
     loader = unittest.defaultTestLoader
     suite = unittest.TestSuite()
     for group in (ProtocolTests, ModelTests, StockToolTests, GraphicsToolTests, AdaptationToolTests,
-                  Pi4GicV2SourceTests):
+                  Pi4GicV2SourceTests, BootChainTests):
         suite.addTests(loader.loadTestsFromTestCase(group))
     for name in ('test_physical_mode_unavailable', 'test_panel_packet_validation',
                  'test_static_source_filter'):

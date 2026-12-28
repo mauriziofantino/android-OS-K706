@@ -297,10 +297,29 @@ static void i2c0_finalize(Object *obj)
     fifo8_destroy(&s->tx);
 }
 
-/* No snapshot support until bus ownership and in-flight bytes can be restored. */
+/* The bus saves its own current address; both FIFOs and the byte timer are here. */
 static const VMStateDescription i2c0_vmstate = {
     .name = TYPE_K706_I2C,
-    .unmigratable = true,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_FIFO8(tx, K706I2C),
+        VMSTATE_FIFO8(rx, K706I2C),
+        VMSTATE_TIMER_PTR(tick, K706I2C),
+        VMSTATE_UINT32(ctl, K706I2C),
+        VMSTATE_UINT32(addr, K706I2C),
+        VMSTATE_UINT32(count, K706I2C),
+        VMSTATE_UINT32(dvd0, K706I2C),
+        VMSTATE_UINT32(dvd1, K706I2C),
+        VMSTATE_UINT32(sta0, K706I2C),
+        VMSTATE_UINT32(flags, K706I2C),
+        VMSTATE_UINT32(left, K706I2C),
+        VMSTATE_BOOL(gated, K706I2C),
+        VMSTATE_BOOL(reset, K706I2C),
+        VMSTATE_BOOL(addressing, K706I2C),
+        VMSTATE_BOOL(held, K706I2C),
+        VMSTATE_END_OF_LIST()
+    }
 };
 
 static void i2c0_class_init(ObjectClass *oc, const void *data)

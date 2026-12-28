@@ -1,0 +1,591 @@
+#!/usr/bin/env python3
+"""Register-level checks of the devices that -machine k706,chain=on adds.
+
+No firmware is needed and none is read: QEMU runs with -accel qtest, so no guest instruction is executed,
+and every expected value comes from a public standard, from Python's own library or from the model's
+documented rules. A pass says that the models follow those rules, not that the radio's hardware does.
+
+    python Emulation/QEMU/check_boot_chain.py --exe PATH_TO_QEMU
+"""
+import argparse
+import hashlib
+import hmac
+import os
+import random
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+RAM = 0x90000000
+AON_APB = 0x327D0000
+AP_APB = 0x71000000
+AON_SEC = 0x32880000
+FIREWALL = 0x32800000
+SEC_TIMER = 0x32840000
+AON_TIMER = 0x32050000
+EFUSE = 0x32240000
+PMU = 0x327E0000
+CE = 0x71600000
+DSI = 0x20400000
+ADI = 0x32100000
+SDHC = 0x71400000
+SET, CLEAR = 0x1000, 0x2000
+
+UNIQUE_KEY = bytes(range(0x40, 0x60))
+EXE = None
+
+
+class Machine:
+    """One QEMU with the qtest accelerator; it connects back to this process over a local socket."""
+
+    def __init__(self, *extra, cpus=2, blocks=None):
+        fuses = {1: 0xFFFF0000}
+        fuses.update({24 + index: word for index, word in enumerate(struct.unpack('>8I', UNIQUE_KEY))})
+        fuses.update(blocks or {})
+        self.log = tempfile.TemporaryFile()
+        with socket.create_server(('127.0.0.1', 0)) as server:
+            server.settimeout(30)
+            port = server.getsockname()[1]
+            argv = [str(EXE), '-machine', 'k706,el3=on,chain=on,kernel-entry=0x5700', '-accel', 'qtest',
+                    '-cpu', 'cortex-a55', '-smp', str(cpus), '-m', '2048', '-nodefaults', '-no-user-config',
+                    '-display', 'none', '-nic', 'none', '-qtest', f'tcp:127.0.0.1:{port}', '-qtest-log', os.devnull,
+                    '-d', 'guest_errors', '-global',
+                    'sprd-sec-efuse.blocks=' + ':'.join(f'{block}={word:#x}' for block, word in fuses.items()),
+                    *map(str, extra)]
+            self.process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log)
+            try:
+                self.link, _ = server.accept()
+            except TimeoutError:
+                self.process.kill()
+                raise RuntimeError('QEMU did not start: ' + self.errors()) from None
+        self.link.settimeout(30)
+        self.replies = self.link.makefile('rb')
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.link.close()
+        self.process.terminate()
+        self.process.wait(timeout=20)
+        self.log.close()
+
+    def errors(self):
+        self.log.seek(0)
+        return self.log.read().decode(errors='replace')
+
+    def ask(self, line):
+        self.link.sendall((line + '\n').encode())
+        for reply in self.replies:
+            if reply.startswith(b'OK'):
+                return reply.split()[1:]
+            if reply.startswith((b'FAIL', b'ERR')):
+                raise RuntimeError(reply)
+        raise RuntimeError('QEMU closed: ' + self.errors()[-800:])
+
+    def read(self, address, size='l'):
+        return int(self.ask(f'read{size} {address:#x}')[0], 16)
+
+    def write(self, address, value, size='l'):
+        self.ask(f'write{size} {address:#x} {value:#x}')
+
+    def load(self, address, length):
+        return bytes.fromhex(self.ask(f'read {address:#x} {length:#x}')[0].decode()[2:])
+
+    def store(self, address, data):
+        self.ask(f'write {address:#x} {len(data):#x} 0x{data.hex()}')
+
+    def step(self, nanoseconds):
+        self.ask(f'clock_step {nanoseconds}')
+
+    # ------------------------------------------------ cryptographic engine
+    def engine_on(self):
+        self.write(AP_APB + SET, 1 << 30)
+
+    def engine(self, unit, *words):
+        """Queue one command and return (finished commands, interrupt status), then clear the status."""
+        for word in words:
+            self.write(CE + 0x500 + 0x100 * unit, word)
+        finished = self.read(CE + 0x514 + 0x100 * unit)
+        status = self.read(CE + 0x20)
+        self.write(CE + 0x24, 0xFFFFFFFF)
+        return finished, status
+
+    def engine_data(self, source, target, length):
+        for register, value in ((0x48, length), (0x4C, length), (0x50, source), (0x54, target)):
+            self.write(CE + register, value)
+
+    def engine_words(self, register, data):
+        for index, (word,) in enumerate(struct.iter_unpack('>I', data)):
+            self.write(CE + register + 4 * index, word)
+
+    def digest(self, mode, message, parts=1):
+        """Hash one message, in one command or in two that pass their state through memory."""
+        length = {2: 20, 3: 28, 4: 32, 5: 48, 6: 64}[mode]
+        split = 128 if parts == 2 else 0
+        self.store(RAM, message or b'\0')
+        self.store(RAM + 0x20000, b'\xEE' * 80)
+        if split:
+            self.engine_data(RAM, RAM + 0x20000, split)
+            result = self.engine(0, 0x20200000, 1 | mode << 4, 0x00300002, 0, RAM + 0x21000)
+            assert result == (1, 1), result
+        self.engine_data(RAM + split, RAM + 0x20000, len(message) - split)
+        config = 0x00300014 | (0 if split else 2)
+        result = self.engine(0, 0x20200000, 1 | mode << 4, config, RAM + 0x21000, 0)
+        assert result == (1, 1), result
+        output = self.load(RAM + 0x20000, length + 4)
+        assert output[length:] == b'\xEE' * 4, 'written past the digest'
+        return output[:length]
+
+    def cipher(self, mode, data, key=None, iv=b'', key2=b'', decrypt=False, output=None):
+        """One AES command. Without a key the engine takes the unique key from the fuses."""
+        size = {16: 0, 24: 1, 32: 2}[len(key) if key else 32]
+        self.store(RAM, data or b'\0')
+        self.engine_data(RAM, RAM + 0x20000, len(data))
+        self.engine_words(0x70, iv)
+        self.engine_words(0x80, key or b'')
+        self.engine_words(0xA0, key2)
+        config = 0x00300016
+        if not key:
+            self.write(CE + 0x340, 32 << 21 | 4 * 24 << 1)
+            config |= 1 << 9
+        result = self.engine(0, 0x20000000, 1 | decrypt << 4 | mode << 8 | size << 12, config, 0, 0)
+        assert result[0] == 1, result
+        return result[1], self.load(RAM + 0x20000, output or len(data))
+
+
+class SecureControl(unittest.TestCase):
+    def test_aliases_and_gates(self):
+        with Machine() as machine:
+            machine.write(AON_SEC + 0x40, 0x10)
+            machine.write(AON_SEC + SET + 0x40, 0x03)
+            self.assertEqual(0x13, machine.read(AON_SEC + 0x40))
+            machine.write(AON_SEC + CLEAR + 0x40, 0x11)
+            self.assertEqual(0x02, machine.read(AON_SEC + 0x40))
+
+            # The firewall answers at reset and keeps its words; behind a closed gate it does not answer.
+            machine.write(FIREWALL + 0x9000, 0x12345678)
+            self.assertEqual(0x12345678, machine.read(FIREWALL + 0x9000))
+            machine.write(AON_SEC + CLEAR + 0x10, 1)
+            machine.write(FIREWALL + 0x9000, 0)
+            machine.read(FIREWALL + 0x9000)
+            machine.write(AON_SEC + SET + 0x10, 1)
+            self.assertEqual(0x12345678, machine.read(FIREWALL + 0x9000))
+            self.assertIn('firewall: write 0x9000 refused, gate=0', machine.errors())
+
+    def test_state_left_by_the_mask_rom(self):
+        with Machine() as machine:
+            self.assertEqual(1 << 15, machine.read(AP_APB))             # UART1 only
+            self.assertEqual(1 << 17, machine.read(AON_APB + 4))        # APCPU_TS0 only
+
+    def test_calibration_ends_only_when_started(self):
+        with Machine() as machine:
+            machine.write(AON_APB + 0x134, 1)
+            self.assertEqual(1, machine.read(AON_APB + 0x134))
+            machine.write(AON_APB + 0x134, 0x21)
+            self.assertEqual(0x61, machine.read(AON_APB + 0x134))
+
+    def test_cpu_power_state_follows_the_shutdown_bit(self):
+        with Machine(cpus=2) as machine:
+            self.assertEqual(7 << 16 | 7 << 24, machine.read(PMU + 0x378))
+            machine.write(AON_SEC + 0x44, 0x80000000 >> 2)
+            machine.write(PMU + 0x008, 1 << 25)
+            self.assertEqual(7, machine.read(PMU + 0x378) >> 16 & 0xFF)
+            machine.write(PMU + 0x008, 0)
+            self.assertEqual(0, machine.read(PMU + 0x378) >> 16 & 0xFF)
+            machine.write(PMU + 0x008, 1 << 25)
+            self.assertEqual(7, machine.read(PMU + 0x378) >> 16 & 0xFF)
+
+    def test_pmic_model_number_is_read_only(self):
+        with Machine() as machine:
+            machine.write(ADI + 0x21804, 0)
+            machine.write(ADI + 0x28, 0x32121804)
+            self.assertEqual(0x2730, machine.read(ADI + 0x2C) & 0xFFFF)
+
+
+class Timers(unittest.TestCase):
+    def test_one_shot_and_periodic(self):
+        with Machine() as machine:
+            machine.write(AON_SEC + SET + 0x10, 6)
+            machine.write(SEC_TIMER + 0x00, 32768)
+            machine.write(SEC_TIMER + 0x04, 0)
+            machine.write(SEC_TIMER + 0x14, 1)
+            machine.write(SEC_TIMER + 0x10, 2)
+            machine.step(500_000_000)
+            self.assertAlmostEqual(16384, machine.read(SEC_TIMER + 0x08), delta=1)
+            self.assertEqual(1, machine.read(SEC_TIMER + 0x14))
+            machine.step(510_000_000)
+            self.assertEqual(0, machine.read(SEC_TIMER + 0x08))
+            self.assertEqual(7, machine.read(SEC_TIMER + 0x14))         # enabled, raw and masked status
+            machine.write(SEC_TIMER + 0x14, 9)
+            self.assertEqual(1, machine.read(SEC_TIMER + 0x14))
+
+            machine.write(SEC_TIMER + 0x10, 0)
+            machine.write(SEC_TIMER + 0x00, 327)
+            machine.write(SEC_TIMER + 0x10, 3)
+            for _ in range(3):
+                machine.step(11_000_000)
+                self.assertEqual(7, machine.read(SEC_TIMER + 0x14))
+                machine.write(SEC_TIMER + 0x14, 9)
+
+    def test_64_bit_clock_of_trustos(self):
+        with Machine() as machine:
+            machine.write(AON_SEC + SET + 0x10, 6)
+            machine.write(SEC_TIMER + 0x00, 0)
+            machine.write(SEC_TIMER + 0x04, 0xFFFF)
+            machine.write(SEC_TIMER + 0x10, 1 << 16 | 3)
+            machine.step(2_000_000_000)
+            self.assertAlmostEqual(0xFFFF00000000 - 65536, machine.read(SEC_TIMER + 0x08, 'q'), delta=2)
+
+    def test_gates(self):
+        with Machine() as machine:
+            machine.write(SEC_TIMER, 5)
+            machine.write(AON_SEC + SET + 0x10, 6)
+            self.assertEqual(0, machine.read(SEC_TIMER))
+            machine.write(AON_TIMER, 5)
+            machine.write(AON_APB + SET + 0x04, 1 << 6)
+            machine.write(AON_APB + SET + 0x18, 1 << 4)
+            self.assertEqual(0, machine.read(AON_TIMER))
+            machine.write(AON_TIMER + 0x20, 7)
+            self.assertEqual(7, machine.read(AON_TIMER + 0x20))
+            self.assertEqual(0, machine.read(AON_TIMER))
+
+
+class Fuses(unittest.TestCase):
+    def test_reading_needs_clock_and_power_and_hides_the_unique_key(self):
+        with Machine(blocks={7: 0x1234}) as machine:
+            machine.read(EFUSE + 0x1000 + 4 * 7)
+            machine.write(AON_APB + SET + 0x04, 1)
+            self.assertEqual(0, machine.read(EFUSE + 0x1000 + 4 * 7))
+            machine.write(EFUSE + 0x20, 1)
+            self.assertEqual(0x1234, machine.read(EFUSE + 0x1000 + 4 * 7))
+            for block in range(24, 32):
+                self.assertEqual(0, machine.read(EFUSE + 0x1000 + 4 * block))
+            errors = machine.errors()
+            self.assertIn('refused, gates=0/0', errors)
+            self.assertIn('read without power', errors)
+            self.assertIn('unique key block 31 is not readable', errors)
+
+    def test_programming_must_be_armed_and_only_adds_ones(self):
+        with Machine(blocks={7: 0x10}) as machine:
+            machine.write(AON_SEC + SET + 0x1C, 1)
+            machine.write(EFUSE + 0x40, 1)
+            machine.write(EFUSE + 0x1000 + 4 * 7, 0x01)
+            self.assertEqual(0x10, machine.read(EFUSE + 0x1000 + 4 * 7))
+            machine.write(EFUSE + 0x54, 5)
+            machine.write(EFUSE + 0x4C, 0x8810)
+            machine.write(EFUSE + 0x1000 + 4 * 7, 0x01)
+            machine.write(EFUSE + 0x1000 + 4 * 7, 0x00)
+            self.assertEqual(0x11, machine.read(EFUSE + 0x1000 + 4 * 7))
+
+
+class Engine(unittest.TestCase):
+    def test_clock_and_reset(self):
+        with Machine() as machine:
+            machine.write(CE + 0x80, 5)
+            machine.engine_on()
+            self.assertEqual(0, machine.read(CE + 0x80))
+            machine.write(CE + 0x80, 5)
+            self.assertEqual(5, machine.read(CE + 0x80))
+            machine.write(AP_APB + SET + 4, 1 << 20)
+            machine.write(AP_APB + CLEAR + 4, 1 << 20)
+            self.assertEqual(0, machine.read(CE + 0x80))
+
+    def test_digests_match_hashlib(self):
+        rng = random.Random(706)
+        with Machine() as machine:
+            machine.engine_on()
+            for mode, name in ((2, 'sha1'), (3, 'sha224'), (4, 'sha256'), (5, 'sha384'), (6, 'sha512')):
+                for length in (0, 3, 55, 56, 64, 111, 112, 128, 1000):
+                    message = rng.randbytes(length)
+                    self.assertEqual(hashlib.new(name, message).digest(), machine.digest(mode, message), (name, length))
+                message = rng.randbytes(700)
+                self.assertEqual(hashlib.new(name, message).digest(), machine.digest(mode, message, parts=2), name)
+
+    def test_aes_standard_vectors(self):
+        key = bytes.fromhex('2b7e151628aed2a6abf7158809cf4f3c')
+        plain = bytes.fromhex('6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51')
+        iv = bytes(range(16))
+        counter = bytes(range(0xF0, 0x100))
+        long_key = bytes.fromhex('603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4')
+        # NIST SP 800-38A F.1.1, F.1.5, F.2.1, F.5.1; IEEE 1619-2007 vector 1.
+        cases = [
+            (0, key, b'', b'', plain, '3ad77bb40d7a3660a89ecaf32466ef97f5d3d58503b9699de785895a96fdbaaf'),
+            (0, long_key, b'', b'', plain, 'f3eed1bdb5d2a03c064b5a7e3db181f8591ccb10d410ed26dc5ba74a31362870'),
+            (1, key, iv, b'', plain, '7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b2'),
+            (2, key, counter, b'', plain, '874d6191b620e3261bef6864990db6ce9806f66b7970fdff8617187bb9fffdff'),
+            (3, bytes(16), bytes(16), bytes(16), bytes(32),
+             '917cf69ebd68b2ec9b9fe9a3eadda692cd43d2f59598ed858c02c2652fbf922e'),
+        ]
+        with Machine() as machine:
+            machine.engine_on()
+            for mode, this_key, this_iv, key2, data, expected in cases:
+                encrypted = machine.cipher(mode, data, this_key, this_iv, key2)
+                self.assertEqual((1, bytes.fromhex(expected)), encrypted, mode)
+                restored = machine.cipher(mode, encrypted[1], this_key, this_iv, key2, decrypt=True)
+                self.assertEqual((1, data), restored, mode)
+
+    def test_cmac_rfc4493(self):
+        key = bytes.fromhex('2b7e151628aed2a6abf7158809cf4f3c')
+        message = bytes.fromhex('6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51'
+                                '30c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710')
+        with Machine() as machine:
+            machine.engine_on()
+            for length, expected in ((0, 'bb1d6929e95937287fa37d129b756746'), (16, '070a16b46b4d4144f79bdd9dd04a287c'),
+                                     (40, 'dfa66747de9ae63030ca32611497c827'), (64, '51f0bebf7e3b9d92fc49741779363cfe')):
+                self.assertEqual((1, bytes.fromhex(expected)), machine.cipher(4, message[:length], key, output=16), length)
+
+    def test_unique_key_is_used_but_never_shown(self):
+        data = bytes(range(32))
+        with Machine() as machine:
+            machine.engine_on()
+            self.assertEqual(machine.cipher(0, data, UNIQUE_KEY), machine.cipher(0, data))
+        with Machine(blocks={block: 0 for block in range(24, 32)}) as machine:
+            machine.engine_on()
+            self.assertEqual(1 << 10, machine.cipher(0, data)[0])        # no key: an error, not a result
+
+    def test_partial_blocks_are_refused(self):
+        with Machine() as machine:
+            machine.engine_on()
+            self.assertEqual(1 << 4, machine.cipher(1, bytes(20), bytes(16), bytes(16))[0])
+
+    def test_modular_exponentiation_matches_python(self):
+        rng = random.Random(1706)
+
+        def command(operation, register, address=0, a=0, b=0):
+            return operation << 27 | register << 18 | (1 << 17 | address & 0x1FFFF if address else a << 12 | b << 6)
+
+        with Machine() as machine:
+            machine.engine_on()
+            for length, exponent in ((32, None), (256, 65537), (512, 65537), (256, None)):
+                modulus = rng.getrandbits(8 * length) | 1 | 1 << (8 * length - 1)
+                base = rng.getrandbits(8 * length)
+                power = exponent or rng.getrandbits(8 * length)
+                for index, number in enumerate((modulus, base, power)):
+                    machine.store(RAM + 0x400 * index, number.to_bytes(length, 'big'))
+                program = [command(0x16, index, RAM + 0x400 * index) for index in range(3)]
+                program += [command(0x0B, 4, a=1, b=2), command(0x17, 4, RAM + 0x1000), 0xFFFFFFFF]
+                machine.store(RAM + 0x2000, struct.pack(f'<{len(program)}I', *program))
+                machine.write(CE + 0xD0, length)
+                machine.write(CE + 0x60C, RAM >> 17)
+                machine.write(CE + 0x610, RAM >> 17)
+                self.assertEqual((1, 1 << 13), machine.engine(1, 0x20500000, 0x03000003, RAM + 0x2000))
+                self.assertEqual(pow(base, power, modulus), int.from_bytes(machine.load(RAM + 0x1000, length), 'big'))
+
+    def test_unknown_work_is_never_reported_as_done(self):
+        with Machine() as machine:
+            machine.engine_on()
+            machine.engine_data(RAM, RAM + 0x1000, 64)
+            self.assertEqual((0, 0), machine.engine(0, 0x20200000, 1 | 9 << 4, 0x00300016, 0, 0))    # unknown hash
+            self.assertEqual((0, 0), machine.engine(0, 0x20300000, 1, 0x00300016, 0, 0))             # unknown algorithm
+            self.assertEqual((0, 0), machine.engine(0, 0x20200000, 0x41, 0x00300017, 0, 0))          # link mode
+
+
+class DisplayLink(unittest.TestCase):
+    def phy(self, machine, register, value):
+        machine.write(DSI + 0xF4, 1 << 16 | register)
+        machine.write(DSI + 0xF0, 2)
+        machine.write(DSI + 0xF0, 0)
+        machine.write(DSI + 0xF4, value)
+        machine.write(DSI + 0xF0, 2)
+        machine.write(DSI + 0xF0, 0)
+
+    def test_the_pll_locks_only_when_programmed(self):
+        with Machine() as machine:
+            self.assertEqual(0x301, machine.read(DSI))
+            machine.write(DSI + 0x78, 7)
+            self.assertEqual(0, machine.read(DSI + 0x9C) & 2)
+            # 26 MHz * 63 = 1638 MHz, low band, output divider 1
+            for register, value in ((0x06, 63), (0x08, 0), (0x09, 0), (0x0A, 0), (0x0B, 1)):
+                self.phy(machine, register, value)
+            self.assertEqual(2, machine.read(DSI + 0x9C) & 2)
+            machine.write(DSI + 0x78, 3)
+            self.assertEqual(0, machine.read(DSI + 0x9C) & 2)
+
+    def test_no_panel_answers_a_read(self):
+        with Machine() as machine:
+            machine.write(DSI + 0x6C, 0x05)
+            self.assertEqual(0, machine.read(DSI + 0x98) & 1)
+            machine.write(DSI + 0x6C, 0x06)
+            self.assertEqual(1, machine.read(DSI + 0x98) & 1)
+
+
+class Storage(unittest.TestCase):
+    """eMMC paths used by the original loaders: SDMA with a masked status and the replay-protected partition."""
+
+    BLOCKS = 32
+    USER = 8 * 1024 * 1024
+
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.disk = Path(self.folder.name) / 'disk.img'
+        self.rpmb = Path(self.folder.name) / 'rpmb.img'
+        self.content = b''.join(bytes([block + 1]) * 512 for block in range(self.BLOCKS))
+        with open(self.disk, 'wb') as stream:
+            stream.seek(self.USER)
+            stream.write(self.content)
+            stream.truncate(self.USER + (4 << 30))
+        self.rpmb.write_bytes(bytes(4 * 1024 * 1024 + 512))
+
+    def tearDown(self):
+        self.folder.cleanup()
+
+    def machine(self):
+        return Machine('-drive', f'if=sd,index=0,format=raw,file={self.disk}',
+                       '-drive', f'if=sd,index=1,format=raw,file={self.rpmb}')
+
+    @staticmethod
+    def send(machine, index, argument, flags, transfer=0):
+        machine.write(SDHC + 0x30, 0xFFFFFFFF)
+        machine.write(SDHC + 0x08, argument)
+        machine.write(SDHC + 0x0C, transfer | (index << 8 | flags) << 16)
+        return machine.read(SDHC + 0x30)
+
+    def start_card(self, machine):
+        machine.write(SDHC + 0x34, 0x02FF003B)
+        machine.write(SDHC + 0x29, 0x0B, 'b')
+        machine.write(SDHC + 0x2C, 1, 'w')
+        machine.write(SDHC + 0x2C, 5, 'w')
+        machine.write(SDHC + 0x3C, 1 << 29)
+        self.send(machine, 0, 0, 0)
+        self.send(machine, 1, 0x40FF8080, 0x02)
+        self.assertTrue(machine.read(SDHC + 0x10) & 1 << 31, 'card not ready')
+        self.send(machine, 2, 0, 0x09)
+        self.send(machine, 3, 0x00010000, 0x1A)
+        self.send(machine, 7, 0x00010000, 0x1B)
+
+    def transfer(self, machine, index, address, blocks, mode, argument=0):
+        machine.write(SDHC + 0x28, 0, 'b')
+        machine.write(SDHC + 0x58, address)
+        machine.write(SDHC + 0x5C, 0)
+        machine.write(SDHC + 0x04, 7 << 12 | 512, 'w')
+        machine.write(SDHC + 0x00, blocks)
+        return self.send(machine, index, argument, 0x3A, mode)
+
+    def test_the_next_buffer_waits_for_its_status_bit(self):
+        with self.machine() as machine:
+            self.start_card(machine)
+            machine.write(SDHC + 0x58, RAM)
+            machine.write(SDHC + 0x5C, 0)
+            machine.write(SDHC + 0x04, 512, 'w')                        # 4 KiB buffers, as in the original SPL
+            machine.write(SDHC + 0x00, 24)
+            self.send(machine, 18, 0, 0x3A, 0x33)
+            for step in (1, 2):
+                self.assertEqual(8, machine.read(SDHC + 0x30) & 0x800A)
+                enabled = machine.read(SDHC + 0x34)
+                machine.write(SDHC + 0x34, enabled & ~8)
+                machine.write(SDHC + 0x30, 8)
+                machine.write(SDHC + 0x58, RAM + 0x1000 * step)
+                machine.write(SDHC + 0x5C, 0)
+                self.assertEqual(24 - 8 * step, machine.read(SDHC + 0x00))
+                self.assertEqual(0, machine.read(SDHC + 0x30) & 0x800A)
+                machine.write(SDHC + 0x34, enabled)
+            self.assertEqual(2, machine.read(SDHC + 0x30) & 0x800A)
+            self.assertEqual(self.content[:24 * 512], machine.load(RAM, 24 * 512))
+
+    KEY = bytes(range(1, 33))
+
+    def frame(self, request, data=b'', address=0, counter=0, nonce=b'', key=None):
+        body = data.ljust(256, b'\0') + nonce.ljust(16, b'\0') + struct.pack('>IHHHH', counter, address, bool(data), 0, request)
+        code = hmac.new(key, body, hashlib.sha256).digest() if key else b''
+        return bytes(196) + code.ljust(32, b'\0') + body
+
+    def rpmb_write(self, machine, frame, reliable=True):
+        machine.store(RAM, frame)
+        self.send(machine, 23, int(reliable) << 31 | 1, 0x1A)
+        status = self.transfer(machine, 25, RAM, 1, 0x23)
+        self.assertEqual(2, status & 0x8002)
+
+    def rpmb_read(self, machine):
+        self.send(machine, 23, 1, 0x1A)
+        status = self.transfer(machine, 18, RAM + 0x1000, 1, 0x33)
+        self.assertEqual(2, status & 0x8002)
+        answer = machine.load(RAM + 0x1000, 512)
+        counter, address, _, result, kind = struct.unpack('>IHHHH', answer[500:])
+        return {'mac': answer[196:228], 'data': answer[228:484], 'body': answer[228:], 'counter': counter,
+                'address': address, 'result': result, 'kind': kind}
+
+    def test_replay_protected_partition_survives_a_restart(self):
+        block = b'K706 laboratory block'.ljust(256, b'.')
+        with self.machine() as machine:
+            self.start_card(machine)
+            self.send(machine, 6, 0x03B30300, 0x1B)
+            self.rpmb_write(machine, self.frame(2), reliable=False)
+            self.assertEqual(7, self.rpmb_read(machine)['result'])      # no key was ever programmed
+            programming = bytes(196) + self.KEY + bytes(282) + struct.pack('>H', 1)
+            self.rpmb_write(machine, programming)
+            self.rpmb_write(machine, self.frame(5), reliable=False)
+            answer = self.rpmb_read(machine)
+            self.assertEqual((0x0100, 0), (answer['kind'], answer['result']))
+            self.rpmb_write(machine, self.frame(3, block, address=9, counter=0, key=self.KEY))
+            self.rpmb_write(machine, self.frame(5), reliable=False)
+            answer = self.rpmb_read(machine)
+            self.assertEqual((0x0300, 0, 1), (answer['kind'], answer['result'], answer['counter']))
+        with self.machine() as machine:
+            self.start_card(machine)
+            self.send(machine, 6, 0x03B30300, 0x1B)
+            self.rpmb_write(machine, self.frame(2, nonce=b'restart'), reliable=False)
+            answer = self.rpmb_read(machine)
+            self.assertEqual((0x0200, 0, 1), (answer['kind'], answer['result'], answer['counter']))
+            self.assertEqual(hmac.new(self.KEY, answer['body'], hashlib.sha256).digest(), answer['mac'])
+            self.rpmb_write(machine, self.frame(3, block, address=9, counter=0, key=self.KEY))
+            self.rpmb_write(machine, self.frame(5), reliable=False)
+            self.assertEqual(3, self.rpmb_read(machine)['result'])      # an old counter is a replay
+            self.rpmb_write(machine, self.frame(4, address=9), reliable=False)
+            self.assertEqual(block, self.rpmb_read(machine)['data'])
+        with open(self.disk, 'rb') as stream:
+            stream.seek(self.USER)
+            self.assertEqual(self.content, stream.read(len(self.content)))
+
+
+class SavedState(unittest.TestCase):
+    def test_devices_move_to_a_second_process(self):
+        with socket.create_server(('127.0.0.1', 0)) as probe:
+            incoming = f'tcp:127.0.0.1:{probe.getsockname()[1]}'
+        with socket.create_server(('127.0.0.1', 0)) as server:
+            server.settimeout(30)
+            monitor = f'tcp:127.0.0.1:{server.getsockname()[1]}'
+            with Machine('-incoming', incoming) as target, Machine('-monitor', monitor) as source:
+                link, _ = server.accept()
+                source.write(AON_SEC + 0x44, 0x24000000)
+                source.write(FIREWALL + 0x40, 0xA5A5)
+                source.write(AON_APB + 0x134, 0x21)
+                source.write(PMU + 0x7E0, 1 << 25)
+                source.write(AP_APB + SET, 1 << 30 | 1 << 9)            # engine and I2C0 clocks
+                source.write(0x70300020, 0x00100020)                    # I2C0 clock divider
+                source.engine_on()
+                message = bytes(range(200))
+                source.store(RAM, message)
+                source.engine_data(RAM, 0, 128)
+                self.assertEqual((1, 1), source.engine(0, 0x20200000, 0x41, 0x00300002, 0, RAM + 0x21000))
+                source.engine_data(RAM + 128, RAM + 0x20000, 72)
+                with link:
+                    link.settimeout(30)
+                    link.sendall(f'migrate {incoming}\n'.encode())
+                    answer = b''
+                    while b'completed' not in answer:
+                        self.assertNotIn(b'failed', answer)
+                        link.sendall(b'info migrate\n')
+                        answer = link.recv(65536)
+                for address, value in ((AON_SEC + 0x44, 0x24000000), (FIREWALL + 0x40, 0xA5A5), (AON_APB + 0x134, 0x61),
+                                       (PMU + 0x7E0, 1 << 25), (0x70300020, 0x00100020)):
+                    self.assertEqual(value, target.read(address), hex(address))
+                self.assertEqual((1, 1), target.engine(0, 0x20200000, 0x41, 0x00300014, RAM + 0x21000, 0))
+                self.assertEqual(hashlib.sha256(message).digest(), target.load(RAM + 0x20000, 32))
+
+
+def main():
+    global EXE
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--exe', required=True, type=Path, help='qemu-system-aarch64 built with the K706 patches')
+    options, rest = parser.parse_known_args()
+    EXE = options.exe.resolve()
+    unittest.main(argv=[sys.argv[0], *rest])
+
+
+if __name__ == '__main__':
+    main()
