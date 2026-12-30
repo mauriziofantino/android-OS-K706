@@ -1307,6 +1307,7 @@ them: UART1, the CPU timestamp generator and the firewall registers.
 The kernel stops 1 to 2 seconds later in `amba_device_try_add`, on the CoreSight
 block at 0x3c002000, which has no model. A survey run suggests GPIO register
 +0x28 as the following one. These belong to the peripheral work, not to this step.
+Passed on 30 December, see section P2.06.
 
 ### Reproduction
 
@@ -1484,6 +1485,83 @@ A damaged SPL cannot be judged, because the mask ROM that loads it is not availa
 predates patch 0012, but it only erases ranges and writes single bytes, which that fault does not touch. It describes
 the bench, not the physical radio, and it is not a list of partitions that are safe to write. Private evidence:
 `Local/tmp/point2/damage2/damage/damage-map.json` in the development root.
+
+## Original kernel to its partitions, Android's init and the recovery program | 2026-12-30 · P2.06
+
+**The original chain no longer ends at the first line of the kernel.** With the original SPL, SML, TrustOS, U-Boot,
+device tree and kernel, on eight CPUs, the kernel now finds the eMMC, reads the original partition table and starts
+Android's init from the original `system` partition. The recovery start reaches the original recovery program, which
+runs and then asks for a reboot by itself. A register without a model is a bus error and stops the original kernel, so
+nothing unknown was answered on the way. This closes the last step of plan point 2 on the bench.
+
+| Stage | Evidence in the kernel's own messages | Host time, PC, TCG |
+|---|---|---|
+| kernel | first line of the console | 30 to 40 s |
+| partitions | `mmcblk0: p1 p2 p3 ... p46`, HS200 | 38 to 51 s |
+| init | `system`, `vendor` and `product` mounted from `super`, SELinux policy loaded, `init second stage started!` | 55 to 76 s |
+| recovery | `starting service 'recovery'` | 72 to 86 s |
+
+### Comparison with the radio
+
+The `cache` partition holds six kernel logs that the radio saved in recovery. Order and numbers left out, **2,557 of the
+2,640 kernel messages of the bench are in those logs too**, and init starts the same services in the same order. The
+kernels differ in build date: the logs come from a later firmware. In the other direction 111 messages are in all six
+logs and not on the bench. Almost all of them belong to the Wi-Fi, Bluetooth and GNSS chip, which has no model; the
+others to the two Cortex-A75, to HS400 and the audio processor.
+
+The kernel also prints the log of the secure system. **Its 139 lines are the same on the bench and in all six logs**,
+numbers apart: TrustOS sets up memory, firewall and its services here as on the radio.
+
+### Controls
+
+`boot_chain.py verify` 16 of 16. New cases: Android to its init, the same with every unknown GPIO level inverted, the
+recovery system to its program, and a negative one: with the table of the logical partitions erased the kernel still
+reads the partition table and init never starts. `check_kernel_devices.py` 24 of 24, `check_boot_chain.py` 40 of 40,
+`check_hw_i2c5.py` 14 of 14.
+
+### What was added
+
+Only `chain=on` uses these blocks. Every one follows the way the public Linux 4.14 driver uses it.
+
+| Block | Behaviour | Limit |
+|---|---|---|
+| Idle CPUs in the PMU, patch 0016 | the original SML switches an idle CPU off with WFI; an interrupt starts it again at its reset vector | of the three values that SML accepts as "ready" the model shows 2, a laboratory choice |
+| I2C0 to I2C4 | 16-byte queue and interrupts | no DMA |
+| GPIO, external interrupts | level interrupts on lines with a declared level | an unknown input is an error, not a guess |
+| DMA controller | memory copies and transmit requests | a device never sends anything |
+| Mailbox, hardware locks | messages for the other processors wait | power, modem, audio and sensor processors do not run |
+| Temperature, watchdog | constant 40 degrees; the watchdog warns and resets | no alarm |
+| Trace components, touch GT911, delay line of the eMMC controller | identification as in the logs of the radio | no trace, no finger, no electrical timing |
+| PLL words | the rates printed in all six logs | not read from a radio |
+| GPU | declared as missing: registers read zero, the original driver gives up | no graphics in this chain |
+
+### Mistakes corrected on the way
+
+- The first reading of the stopped CPUs was wrong: a register picture taken at the start of the kernel was read as the
+  end of the run.
+- An interrupt that arrived while a CPU was switching off was lost, and that CPU never woke again.
+- The calibration of the temperature sensors was put in fuse blocks 10 to 16. The SPL copies blocks 72 to 95 for the
+  kernel, so every sensor read 72 degrees. Found when the messages of the bench were read again; now blocks 82 to 88.
+- GPIO and PWM registers were missing from the saved state of the machine. The new test found it.
+- The firewall kept the whole address of a protected register. TrustOS expects to read back the low bits only, reported
+  an error and gave up that rule; the radio has no such line. The code of TrustOS also shows the reset values.
+
+### Differences that remain
+
+- Eight Cortex-A55 instead of six A55 and two A75. HS200, the logs show HS400.
+- Start voltages and ADC of the PMIC, calibration of the PMIC fuses and both audio amplifiers are not modelled: the
+  drivers print an error and go on, on the radio they do not.
+- Without the GPU nothing is drawn. In a longer start of 230 s init launched 77 services and nothing stopped the
+  kernel, but Android does not finish: `userdata` is in no backup, `/data` cannot be mounted, and this firmware does not
+  format an empty `userdata` by itself.
+
+### Reproduction
+
+```text
+python Emulation/QEMU/boot_chain.py run --until init --thread multi --exe QEMU --disk EMMC_IMAGE --output PRIVATE_FOLDER
+python Emulation/QEMU/boot_chain.py run --recovery --until recovery --thread multi --kernel-log RADIO_LOG ... (same options)
+python Emulation/QEMU/check_kernel_devices.py --exe QEMU
+```
 
 ## K6.01 — 29 December 2026 — Kernel 6.12 build and handoff check (local)
 
