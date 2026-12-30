@@ -3403,6 +3403,19 @@ class BootChainTests(unittest.TestCase):
         self.assertTrue(stub.endswith(chain.NOTE))
         self.assertIn(b'training not run', stub)                                    # the console says what is missing
 
+    def test_kernel_logs_are_compared_without_order_and_numbers(self):
+        logs = []
+        with tempfile.TemporaryDirectory() as folder:
+            for number, lines in enumerate((['mmc0: 116 GiB', 'psci: CPU3', 'radio only', 'one log only'],
+                                            ['radio only', 'psci: CPU5', 'mmc0: 58 GiB'])):
+                logs.append(Path(folder) / f'boot{number}.txt')
+                logs[-1].write_text('\n'.join(f'<6>[    1.{index}] c{index} {line}' for index, line in enumerate(lines)),
+                                    encoding='utf-8')
+            report = self.chain.compare_kernel(logs, ['psci: CPU1', 'bench only 0x1234', 'mmc0: 7 GiB', '']).splitlines()
+        self.assertEqual(['2 of the 3 kernel messages of this start are in the saved logs too',
+                          '     only here | bench only #',
+                          '1 messages are in all 2 saved logs and not here', '     radio | radio only'], report)
+
     def test_only_the_known_spl_is_changed_and_only_in_one_function(self):
         chain = self.chain
         original = self.synthetic_spl()

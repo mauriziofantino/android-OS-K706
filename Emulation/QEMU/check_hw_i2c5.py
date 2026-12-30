@@ -58,14 +58,11 @@ class HwI2C5(unittest.TestCase):
                 self.assertNotEqual(m.read(DVD0), 0x30005)
                 self.assertFalse(interrupt(m))
 
-    def test_chain_latch_not_replaced(self):
+    def test_original_chain_has_the_same_controller(self):
         with bench.Machine() as m:
-            m.write(DVD0, 0x12345678)
-            self.assertEqual(m.read(DVD0), 0x12345678)
-            m.write(RD_CMD, command(0x60, 3))
-            m.step(100_000)
-            self.assertNotEqual(m.read(RD_DATA), 14)
-            self.assertFalse(interrupt(m))
+            self.assertNotEqual(read_id(m, 3), 14)          # not set up yet
+            configure(m)
+            self.assertEqual([read_id(m, 3), read_id(m, 4)], [14, 1])
 
     def test_reject_wrong_machine(self):
         for extra in ('el3=on', 'el3=on,chain=on', 'el3=off,gic-version=2',

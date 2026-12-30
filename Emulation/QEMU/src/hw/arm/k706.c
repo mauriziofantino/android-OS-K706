@@ -86,6 +86,7 @@
 #include "hw/intc/arm_gicv3_common.h"
 #include "hw/misc/sprd_adi.h"
 #include "hw/misc/sprd_glb.h"
+#include "hw/misc/unimp.h"
 #include "hw/sd/sd.h"
 #include "hw/sd/sdhci.h"
 #include "hw/timer/sprd_systimer.h"
@@ -133,6 +134,7 @@ struct K706MachineState {
     bool tee_guard;             /* no chain: close the DRAM of SML and TrustOS */
     char *scout_force;
     uint64_t imp_regs[K706_MAX_CPUS][K706_IMP_REGS]; /* chain only */
+    DeviceState *pmu;           /* chain only: it owns the power of the CPUs */
     DeviceState *ap_controller;
     DeviceState *ap_clocks;
     DeviceState *aon_controller;
@@ -203,6 +205,21 @@ struct K706MachineState {
 #define K706_RVBARADDR0         0x40
 #define K706_HW_I2C5            0x32060000
 #define K706_AON_TIMER          0x32050000      /* channels 0 and 1, 0x20 apart */
+#define K706_I2C0               0x70300000      /* ports 0 to 4, 1 MiB apart */
+#define K706_SDHC_CARD          0x71100000      /* removable card, empty here */
+#define K706_SDHC_WLAN          0x71200000      /* radio module, absent here */
+#define K706_MAILBOX            0x320a0000
+#define K706_HWSPINLOCK         0x327f0000
+#define K706_DMA                0x20000000
+#define K706_GPU                0x60000000
+#define K706_GPU_SIZE           0x100000
+#define K706_PM_RAM             0x00800000      /* memory of the power-management CPU */
+#define K706_PM_RAM_SIZE        0x4e000
+#define K706_THERMAL            0x32200000      /* three blocks, 64 KiB apart */
+#define K706_WATCHDOG           0x322f0000
+#define K706_EIC_CARD_DETECT    19              /* synchronous line, low with a card */
+#define K706_EMMC_DLL_COUNT     21              /* radio log: "dll count 42", 5 starts of 6 */
+#define K706_WLAN_DLL_COUNT     18              /* radio log: "dll count 36", all six */
 #define K706_DRAM               0x80000000ULL
 #define K706_DRAM_MAX           (0x17ffff000ULL)    /* original memory node */
 
@@ -211,7 +228,15 @@ struct K706MachineState {
 #define K706_SPI_UART1          3
 #define K706_SPI_UART_BRIDGE    9               /* unused by the original device tree */
 #define K706_SPI_SDHC_EMMC      10
+#define K706_SPI_I2C0           11
+#define K706_SPI_SDHC_CARD      19
+#define K706_SPI_SDHC_WLAN      20
 #define K706_SPI_CE             22
+#define K706_SPI_GPIO           61
+#define K706_SPI_MAILBOX        82              /* inbox, outbox, sensor outbox */
+#define K706_SPI_WATCHDOG       79
+#define K706_SPI_EIC            72
+#define K706_SPI_DMA            24
 #define K706_SPI_HW_I2C5        68              /* INTID 100, level high */
 #define K706_SPI_AON_TIMER0     71              /* original device tree */
 #define K706_SPI_GSP            26
@@ -413,17 +438,18 @@ static DeviceState *k706_create_glb(hwaddr base, uint32_t size, const char *labe
  */
 static void k706_cpu_power(void *opaque, int n, int level)
 {
-    MachineState *machine = opaque;
+    K706MachineState *kms = opaque;
     uint64_t mpidr = K706_MPIDR_MT | (uint64_t)n << 8;
 
-    if (n >= machine->smp.cpus) {
+    if (n >= MACHINE(kms)->smp.cpus) {
         qemu_log_mask(LOG_UNIMP, "k706: CPU %d does not exist here (-smp)\n", n);
     } else if (level) {
         uint32_t vector = address_space_ldl_le(&address_space_memory,
                                                K706_AON_SEC + K706_RVBARADDR0 + 4 * n,
                                                MEMTXATTRS_UNSPECIFIED, NULL);
 
-        qemu_log_mask(LOG_UNIMP, "k706: CPU %d starts at 0x%x\n", n, vector << 2);
+        /* The core comes out of reset, its power-down request with it. */
+        memset(kms->imp_regs[n], 0, sizeof(kms->imp_regs[n]));
         arm_set_cpu_on(mpidr, (uint64_t)vector << 2, 0, 3, true);
     } else {
         arm_set_cpu_off(mpidr);
@@ -453,17 +479,145 @@ static void k706_create_display(K706MachineState *kms, MemoryRegion *sysmem)
     sysbus_connect_irq(SYS_BUS_DEVICE(dsi), 1, qdev_get_gpio_in(kms->gic, K706_SPI_DSI1));
 }
 
-static DeviceState *k706_create_latch(hwaddr base, uint32_t size, const char *label,
-                                      bool gated)
+/* Registers that only keep their value. */
+typedef struct K706Latch {
+    hwaddr base;
+    uint32_t size;
+    const char *label;
+    uint32_t alias_step;        /* set and clear aliases, one and two steps away */
+    const char *handoff;        /* words that are not zero when SPL starts */
+    bool bytes;                 /* accesses of 8 and 16 bits */
+} K706Latch;
+
+static void k706_create_latch(const K706Latch *latch)
 {
     DeviceState *dev = qdev_new("k706-word-latch");
 
-    qdev_prop_set_string(dev, "label", label);
-    qdev_prop_set_uint32(dev, "size", size);
-    qdev_prop_set_bit(dev, "gated", gated);
+    qdev_prop_set_string(dev, "label", latch->label);
+    qdev_prop_set_uint32(dev, "size", latch->size);
+    qdev_prop_set_uint32(dev, "alias-step", latch->alias_step);
+    qdev_prop_set_bit(dev, "bytes", latch->bytes);
+    if (latch->handoff) {
+        qdev_prop_set_string(dev, "handoff", latch->handoff);
+    }
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
-    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
-    return dev;
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, latch->base);
+}
+
+/* One AP I2C port with its clock gate and reset; returns its bus. */
+static I2CBus *k706_create_i2c(K706MachineState *kms, unsigned port)
+{
+    g_autofree char *type = g_strdup_printf("k706-i2c%u", port);
+    g_autofree char *control = g_strdup_printf("i2c%u-control", port);
+    DeviceState *dev = sysbus_create_simple(type, K706_I2C0 + port * MiB,
+                                            qdev_get_gpio_in(kms->gic, K706_SPI_I2C0 + port));
+
+    for (int line = 0; line < 2; line++) {
+        qdev_connect_gpio_out_named(kms->ap_controller, control, line,
+                                    qdev_get_gpio_in_named(dev, "ap-control", line));
+    }
+    return I2C_BUS(qdev_get_child_bus(dev, type));
+}
+
+/* Trace components listed by the original device tree, Arm part numbers. */
+static void k706_create_coresight(void)
+{
+    enum { FUNNEL = 0x908, TRACE_MEMORY = 0x961, ETM_A55 = 0xd05, ETM_A75 = 0xd0a };
+    static const struct {
+        hwaddr base;
+        uint32_t part;
+        uint32_t device_id;     /* trace memory: 0 buffer (ETB), 0x80 FIFO (ETF) */
+    } components[] = {
+        { 0x3c002000, FUNNEL }, { 0x3c003000, TRACE_MEMORY, 0 },
+        { 0x3e001000, FUNNEL }, { 0x3e002000, TRACE_MEMORY, 0x80 },
+        { 0x3e003000, TRACE_MEMORY, 0x80 },
+        { 0x3e004000, FUNNEL }, { 0x3e005000, FUNNEL },
+        { 0x3f040000, ETM_A55 }, { 0x3f140000, ETM_A55 }, { 0x3f240000, ETM_A55 },
+        { 0x3f340000, ETM_A55 }, { 0x3f440000, ETM_A55 }, { 0x3f540000, ETM_A55 },
+        { 0x3f640000, ETM_A75 }, { 0x3f740000, ETM_A75 },
+    };
+
+    for (unsigned i = 0; i < ARRAY_SIZE(components); i++) {
+        DeviceState *dev = qdev_new("k706-coresight");
+
+        qdev_prop_set_uint32(dev, "part", components[i].part);
+        qdev_prop_set_uint32(dev, "device-id", components[i].device_id);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, components[i].base);
+    }
+}
+
+/*
+ * What the original kernel uses on its way to the eMMC and the loaders do not: the
+ * other I2C ports, the mailbox, the temperature sensors, the watchdog, the trace
+ * components and two empty card slots.
+ */
+static void k706_create_kernel_devices(K706MachineState *kms)
+{
+    static const struct {
+        hwaddr base;
+        int spi;
+        uint8_t dll_count;
+    } slots[] = {
+        { K706_SDHC_CARD, K706_SPI_SDHC_CARD, 0 },
+        { K706_SDHC_WLAN, K706_SPI_SDHC_WLAN, K706_WLAN_DLL_COUNT },
+    };
+    static const hwaddr eic_banks[] = { 0x32020000, 0x32030000, 0x32230000, 0x32270000 };
+    DeviceState *eic = qdev_new("sprd-eic");
+    DeviceState *hw_i2c = qdev_new("k706-hw-i2c5");
+    MemoryRegion *pm_ram = g_new0(MemoryRegion, 1);
+    I2CBus *touch_bus;
+
+    /* Android loads the firmware of that processor here. Nothing executes it. */
+    memory_region_init_ram(pm_ram, NULL, "k706.pm-ram", K706_PM_RAM_SIZE, &error_fatal);
+    memory_region_add_subregion(get_system_memory(), K706_PM_RAM, pm_ram);
+    sysbus_create_simple("sprd-dma", K706_DMA, qdev_get_gpio_in(kms->gic, K706_SPI_DMA));
+
+    k706_create_i2c(kms, 1);
+    k706_create_i2c(kms, 2);
+    touch_bus = k706_create_i2c(kms, 3);
+    i2c_slave_create_simple(touch_bus, "k706-gt911", 0x5d);
+
+    qdev_prop_set_bit(hw_i2c, "channels", true);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(hw_i2c), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(hw_i2c), 0, K706_HW_I2C5);
+    sysbus_connect_irq(SYS_BUS_DEVICE(hw_i2c), 0,
+                       qdev_get_gpio_in(kms->gic, K706_SPI_HW_I2C5));
+    i2c_slave_create_simple(I2C_BUS(qdev_get_child_bus(hw_i2c, "k706-i2c5")),
+                            "k706-i2c5-id", 0x60);
+
+    sysbus_create_varargs("sprd-mailbox", K706_MAILBOX,
+                          qdev_get_gpio_in(kms->gic, K706_SPI_MAILBOX),
+                          qdev_get_gpio_in(kms->gic, K706_SPI_MAILBOX + 1),
+                          qdev_get_gpio_in(kms->gic, K706_SPI_MAILBOX + 2), NULL);
+    sysbus_create_simple("sprd-hwspinlock", K706_HWSPINLOCK, NULL);
+    qdev_connect_gpio_out_named(kms->aon_controller, "gpio-irq", 0,
+                                qdev_get_gpio_in(kms->gic, K706_SPI_GPIO));
+    /* No memory card in the slot: its detect line is active low in the device tree. */
+    qdev_prop_set_uint32(eic, "known-sync", BIT(K706_EIC_CARD_DETECT));
+    qdev_prop_set_uint32(eic, "high-sync", BIT(K706_EIC_CARD_DETECT));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(eic), &error_fatal);
+    for (unsigned i = 0; i < ARRAY_SIZE(eic_banks); i++) {
+        sysbus_mmio_map(SYS_BUS_DEVICE(eic), i, eic_banks[i]);
+    }
+    sysbus_connect_irq(SYS_BUS_DEVICE(eic), 0, qdev_get_gpio_in(kms->gic, K706_SPI_EIC));
+
+    for (unsigned i = 0; i < 3; i++) {
+        sysbus_create_simple("sprd-thermal", K706_THERMAL + i * 0x10000, NULL);
+    }
+    sysbus_create_simple("sprd-wdt", K706_WATCHDOG,
+                         qdev_get_gpio_in(kms->gic, K706_SPI_WATCHDOG));
+    k706_create_coresight();
+    for (unsigned i = 0; i < ARRAY_SIZE(slots); i++) {
+        DeviceState *sdhc = qdev_new(TYPE_SPRD_SDHC_R11);
+        SysBusDevice *bus = SYS_BUS_DEVICE(sdhc);
+
+        qdev_prop_set_uint8(sdhc, "dll-count", slots[i].dll_count);
+        sysbus_realize_and_unref(bus, &error_fatal);
+        sysbus_mmio_map(bus, 0, slots[i].base);
+        sysbus_mmio_map(bus, 1, slots[i].base + 0x200);
+        sysbus_connect_irq(bus, 0, qdev_get_gpio_in(kms->gic, slots[i].spi));
+    }
 }
 
 /*
@@ -509,31 +663,43 @@ static DeviceState *k706_create_timer(hwaddr base, const char *label, qemu_irq i
  */
 static void k706_create_chain_devices(K706MachineState *kms, MemoryRegion *secure_sysmem)
 {
-    /* Configured by the original loaders; no effect here. */
-    static const struct {
-        hwaddr base;
-        uint32_t size;
-        const char *label;
-    } latches[] = {
+    /*
+     * Configured by the original loaders and kernel; no effect here. The PLL words
+     * are not in any backup. These give the rates that all six kernel logs of the
+     * radio print (256, 307.2 and 384 MHz from TWPLL, 409.6 MHz from LPLL, 390 MHz
+     * from RPLL), in the encoding of the public driver drivers/clk/sprd/pll.c. The
+     * other PLLs have left no trace in the logs and read zero.
+     *
+     * The USB controller is here too: with nothing connected the driver only sets it
+     * up and puts it to sleep.
+     */
+    static const K706Latch latches[] = {
         { 0x20200000, 0x1000, "ap-clk" },
-        { 0x32060000, 0x1000, "aon-hw-i2c" },
         { 0x32080000, 0x1000, "aon-clk" },
-        { 0x32310000, 0x10, "ap-intc0" },
-        { 0x32320000, 0x10, "ap-intc1" },
-        { 0x32330000, 0x10, "ap-intc2" },
-        { 0x32340000, 0x10, "ap-intc3" },
-        { 0x32350000, 0x10, "ap-intc4" },
-        { 0x32360000, 0x10, "ap-intc5" },
-        { 0x32390000, 0x1000, "analog-g0" },
-        { 0x323a0000, 0x1000, "analog-g1" },
-        { 0x323b0000, 0x1000, "analog-g2" },
-        { 0x323c0000, 0x1000, "analog-g3" },
-        { 0x323d0000, 0x1000, "analog-g4" },
-        { 0x323e0000, 0x1000, "analog-gc" },
-        { 0x323f0000, 0x1000, "analog-g10" },
-        { 0x322a0000, 0x1000, "top-dvfs" },
+        { 0x62100000, 0x1000, "mm-clk" },
+        { 0x60100000, 0x1000, "gpu-apb", 0x1000 },
+        { 0x60110000, 0x1000, "gpu-dvfs", 0x1000 },
+        { 0x32310000, 0x10, "ap-intc0", 0x1000 },
+        { 0x32320000, 0x10, "ap-intc1", 0x1000 },
+        { 0x32330000, 0x10, "ap-intc2", 0x1000 },
+        { 0x32340000, 0x10, "ap-intc3", 0x1000 },
+        { 0x32350000, 0x10, "ap-intc4", 0x1000 },
+        { 0x32360000, 0x10, "ap-intc5", 0x1000 },
+        { 0x32390000, 0x1000, "analog-g0", 0x1000 },
+        { 0x323a0000, 0x1000, "analog-g1", 0x1000 },
+        { 0x323b0000, 0x1000, "analog-g2", 0x1000 },
+        { 0x323c0000, 0x1000, "analog-g3", 0x1000, "0x00=3:0x04=0x0f000000:0x08=0x2000" },
+        { 0x323d0000, 0x1000, "analog-g4", 0x1000 },
+        { 0x323e0000, 0x1000, "analog-gc", 0x1000,
+          "0x00=3:0x04=0x1d89d89e:0x18=3:0x1c=0x17a17a18" },
+        { 0x323f0000, 0x1000, "analog-g10", 0x1000 },
+        { 0x322a0000, 0x1000, "top-dvfs", 0x1000 },
         { 0x322a8000, 0x1000, "cpu-dvfs" },
         { 0x71700000, 0x1000, "ap-dvfs" },
+        { 0x3350d000, 0x100, "audio-apb", 0x100 },
+        { 0x335e0000, 0x100, "audio-ahb", 0x100 },
+        { 0x33750000, 0x1000, "audio-codec" },
+        { 0x5fff0000, 0x2000, "usb", .bytes = true },   /* no cable, no device */
     };
     DeviceState *aon = sysbus_create_simple("k706-aon-sec", K706_AON_SEC, NULL);
     DeviceState *timer = k706_create_timer(K706_SEC_TIMER, "secure", NULL);
@@ -567,8 +733,14 @@ static void k706_create_chain_devices(K706MachineState *kms, MemoryRegion *secur
     qdev_connect_gpio_out_named(kms->aon_controller, "timer-gate", 0,
                                 qdev_get_gpio_in(gate, 0));
     for (unsigned i = 0; i < ARRAY_SIZE(latches); i++) {
-        k706_create_latch(latches[i].base, latches[i].size, latches[i].label, false);
+        k706_create_latch(&latches[i]);
     }
+    /*
+     * The Mali-G52 has no model. Its registers read zero, so the original driver finds
+     * no GPU that it knows and gives up instead of stopping the kernel.
+     */
+    create_unimplemented_device("mali-g52", K706_GPU, K706_GPU_SIZE);
+    k706_create_kernel_devices(kms);
 }
 
 static void k706_create_emmc(K706MachineState *kms, MemoryRegion *secure_sysmem)
@@ -587,6 +759,7 @@ static void k706_create_emmc(K706MachineState *kms, MemoryRegion *secure_sysmem)
          * the memory to non-secure masters, so on the radio it is a secure master.
          */
         object_property_set_link(OBJECT(sdhc), "dma", OBJECT(secure_sysmem), &error_fatal);
+        qdev_prop_set_uint8(sdhc, "dll-count", K706_EMMC_DLL_COUNT);
     }
     sysbus_realize_and_unref(bus, &error_fatal);
     sysbus_mmio_map(bus, 0, K706_SDHC_EMMC);
@@ -671,6 +844,9 @@ static void k706_create_secure_devices(MemoryRegion *secure_sysmem,
  * requests, and the instruction patch registers of erratum 1221012, whose
  * effect (a barrier added to some instructions) has no counterpart in TCG.
  */
+#define K706_CPUPWRCTLR         4       /* slot below */
+#define K706_CORE_PWRDN_EN      BIT(0)
+
 static unsigned k706_imp_slot(const ARMCPRegInfo *ri)
 {
     if (ri->crm == 8) {
@@ -709,7 +885,24 @@ static const ARMCPRegInfo k706_imp_cp_reginfo[] = {
     K706_IMP_REG("CPUPCR_EL3", 6, 8, 1, PL3_RW),
     K706_IMP_REG("CPUPOR_EL3", 6, 8, 2, PL3_RW),
     K706_IMP_REG("CPUPMR_EL3", 6, 8, 3, PL3_RW),
+    /*
+     * Architectural, but missing in QEMU 11.1.4: a debugger asks here that the core
+     * keeps its power. SML clears it before a power-down; there is no debugger.
+     */
+    { .name = "DBGPRCR_EL1", .state = ARM_CP_STATE_AA64, .opc0 = 2, .opc1 = 0,
+      .crn = 1, .crm = 4, .opc2 = 4, .access = PL1_RW, .type = ARM_CP_CONST,
+      .resetvalue = 0 },
 };
+
+/* A core that has asked for it loses its power in WFI, if the PMU is prepared. */
+static bool k706_wfi(ARMCPU *cpu)
+{
+    K706MachineState *kms = K706_MACHINE(qdev_get_machine());
+    int n = CPU(cpu)->cpu_index;
+
+    return (kms->imp_regs[n][K706_CPUPWRCTLR] & K706_CORE_PWRDN_EN) &&
+           sprd_glb_cpu_sleep(SPRD_GLB(kms->pmu), n);
+}
 
 static const VMStateDescription vmstate_k706_imp = {
     .name = "k706-imp-regs",
@@ -888,6 +1081,7 @@ static void k706_init(MachineState *machine)
         qdev_realize(DEVICE(cpuobj), NULL, &error_fatal);
         if (kms->chain) {
             define_arm_cp_regs(ARM_CPU(cpuobj), k706_imp_cp_reginfo);
+            ARM_CPU(cpuobj)->wfi_hook = k706_wfi;
         }
         object_unref(cpuobj);
     }
@@ -964,20 +1158,10 @@ static void k706_init(MachineState *machine)
         i2c_slave_create_simple(bus, "k706-i2c5-id", 0x60);
     }
     if (kms->i2c0) {
-        DeviceState *i2c = sysbus_create_simple("k706-i2c0", 0x70300000,
-                                               qdev_get_gpio_in(kms->gic, 11));
-        for (int line = 0; line < 2; line++) {
-            qdev_connect_gpio_out_named(kms->ap_controller, "i2c0-control", line,
-                                        qdev_get_gpio_in_named(i2c, "ap-control", line));
-        }
+        k706_create_i2c(kms, 0);
     }
     if (kms->i2c4) {
-        DeviceState *i2c = sysbus_create_simple("k706-i2c4", 0x70700000,
-                                               qdev_get_gpio_in(kms->gic, 15));
-        for (int line = 0; line < 2; line++) {
-            qdev_connect_gpio_out_named(kms->ap_controller, "i2c4-control", line,
-                                        qdev_get_gpio_in_named(i2c, "ap-control", line));
-        }
+        k706_create_i2c(kms, 4);
     }
     if (kms->aon_gates) {
         DeviceState *aon = qdev_new("k706-aon-gates");
@@ -1020,10 +1204,15 @@ static void k706_init(MachineState *machine)
     pmu = k706_create_glb(K706_PMU_APB, K706_PMU_APB_SIZE, "pmu-apb", true,
                           kms->chain ? K706_MAX_CPUS : 0);
     if (kms->chain) {
-        qemu_irq *cpu_power = qemu_allocate_irqs(k706_cpu_power, machine, K706_MAX_CPUS);
+        qemu_irq *cpu_power = qemu_allocate_irqs(k706_cpu_power, kms, K706_MAX_CPUS);
 
+        kms->pmu = pmu;
         for (n = 0; n < K706_MAX_CPUS; n++) {
             qdev_connect_gpio_out_named(pmu, "cpu-power", n, cpu_power[n]);
+        }
+        for (n = 0; n < machine->smp.cpus; n++) {
+            qdev_connect_gpio_out_named(kms->gic, "wake-request", n,
+                                        qdev_get_gpio_in_named(pmu, "cpu-wake", n));
         }
     }
     k706_create_glb(K706_MM_AHB, K706_MM_AHB_SIZE, "mm-ahb", false, 0);

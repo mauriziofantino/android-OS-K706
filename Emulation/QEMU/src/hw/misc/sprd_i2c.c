@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* K706 SharkL5Pro I2C0 and I2C4: R8P0 polling master, not a DMA or wire model.
- * Register contract: U-Boot sprd_i2c_v3.c and Linux i2c-sprd.c.
+/* K706 SharkL5Pro AP I2C0 to I2C4: R8P0 FIFO master, not a DMA or wire model.
+ * Register contract: U-Boot sprd_i2c_v3.c (polling) and Linux i2c-sprd.c
+ * (interrupts at the end of a message and at the two FIFO thresholds).
+ * The FIFO holds 16 bytes: Linux adds 12 when 4 are left.
  * No built-in responder: address and data ACKs come from QEMU I2CBus.
  */
 #include "qemu/osdep.h"
@@ -13,16 +15,16 @@
 #include "qemu/timer.h"
 #include "migration/vmstate.h"
 
-#define TYPE_K706_I2C "k706-i2c0"
-#define TYPE_K706_I2C4 "k706-i2c4"
+#define TYPE_K706_I2C "k706-i2c0"    /* the others are k706-i2c1 to k706-i2c4 */
 OBJECT_DECLARE_SIMPLE_TYPE(K706I2C, K706_I2C)
 
 enum {
     CTL = 0x00, ADDR = 0x04, COUNT = 0x08, RX = 0x0c, TX = 0x10,
     STATUS = 0x14, DVD0 = 0x20, DVD1 = 0x24, STA0 = 0x28, RST = 0x2c,
     START = BIT(0), INT_EN = BIT(1), ENABLE = BIT(2), READ_MODE = BIT(3),
+    EMPTY_INT_EN = BIT(9), FULL_INT_EN = BIT(10), EMPTY_LEVEL = 12, FULL_LEVEL = 16,
     HOLD = BIT(20), BUSY = BIT(0), NACK = BIT(1), DONE = BIT(2),
-    EMPTY = BIT(3), FULL = BIT(4), DEPTH = 15,
+    EMPTY = BIT(3), FULL = BIT(4), DEPTH = 16,
 };
 
 struct K706I2C {
@@ -37,10 +39,24 @@ struct K706I2C {
     bool gated, reset, addressing, held;
 };
 
+/* The driver must take bytes from the FIFO, or give more, to go on. */
+static bool fifo_wants_service(K706I2C *s)
+{
+    if (!(s->flags & BUSY)) {
+        return false;
+    }
+    if (s->ctl & READ_MODE) {
+        return (s->ctl & FULL_INT_EN) &&
+               fifo8_num_used(&s->rx) >= extract32(s->ctl, FULL_LEVEL, 4);
+    }
+    return (s->ctl & EMPTY_INT_EN) && fifo8_num_used(&s->tx) < s->left &&
+           fifo8_num_used(&s->tx) <= extract32(s->ctl, EMPTY_LEVEL, 4);
+}
+
 static void update_irq(K706I2C *s)
 {
-    qemu_set_irq(s->irq, !s->gated && !s->reset &&
-                 (s->ctl & INT_EN) && (s->flags & DONE));
+    qemu_set_irq(s->irq, !s->gated && !s->reset && (s->ctl & INT_EN) &&
+                 ((s->flags & DONE) || fifo_wants_service(s)));
 }
 
 static void release_bus(K706I2C *s)
@@ -153,6 +169,7 @@ static void byte_tick(void *opaque)
         finish(s, false);
     } else {
         schedule_byte(s);
+        update_irq(s);
     }
 }
 
@@ -160,7 +177,9 @@ static bool accepts(void *opaque, hwaddr reg, unsigned size,
                     bool write, MemTxAttrs attrs)
 {
     K706I2C *s = opaque;
-    bool valid = !s->gated && !s->reset && size == 4 && !(reg & 3) &&
+    /* Linux moves the data with byte accesses, U-Boot with words. */
+    bool width = size == 4 || (size == 1 && reg == (write ? TX : RX));
+    bool valid = !s->gated && !s->reset && width && !(reg & 3) &&
                  (reg <= STATUS || (reg >= DVD0 && reg <= RST)) &&
                  !(write && reg == RX) && !(!write && (reg == TX || reg == RST));
     if (!valid) {
@@ -198,6 +217,7 @@ static MemTxResult read_reg(void *opaque, hwaddr reg, uint64_t *value,
         if ((s->flags & BUSY) && (s->ctl & READ_MODE)) {
             schedule_byte(s);
         }
+        update_irq(s);
         break;
     default: return MEMTX_ERROR;
     }
@@ -209,14 +229,20 @@ static MemTxResult write_reg(void *opaque, hwaddr reg, uint64_t value,
 {
     K706I2C *s = opaque;
     uint32_t v = value;
+    /* While a message runs CTL can stop it or change what raises an interrupt. */
+    bool ctl_ok = !(v & START) ||
+                  !((v ^ s->ctl) & ~(INT_EN | EMPTY_INT_EN | FULL_INT_EN));
+
     if ((s->flags & BUSY) && reg != TX && reg != STATUS && reg != RST &&
-        !(reg == CTL && !(v & START))) {
+        !(reg == CTL && ctl_ok)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "I2C%u write +0x%02x during a message\n", s->port,
+                      (unsigned)reg);
         return MEMTX_ERROR;
     }
     switch (reg) {
     case CTL:
-        /* Standard polling only. Never report completion for DMA or HS. */
-        if ((v & ~0x1ff1cfU) || ((v & START) && !(v & ENABLE))) {
+        /* Never report completion for DMA or high-speed mode. */
+        if ((v & ~0x1ff7cfU) || ((v & START) && !(v & ENABLE))) {
             qemu_log_mask(LOG_GUEST_ERROR, "I2C%u unsupported CTL %08x\n", s->port, v);
             return MEMTX_ERROR;
         }
@@ -270,14 +296,16 @@ static const MemoryRegionOps i2c0_ops = {
     .read_with_attrs = read_reg,
     .write_with_attrs = write_reg,
     .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid = { .min_access_size = 4, .max_access_size = 4, .accepts = accepts },
+    .valid = { .min_access_size = 1, .max_access_size = 4, .accepts = accepts },
     .impl = { .min_access_size = 4, .max_access_size = 4 },
 };
 
 static void i2c0_init(Object *obj)
 {
     K706I2C *s = K706_I2C(obj);
-    s->port = object_dynamic_cast(obj, TYPE_K706_I2C4) ? 4 : 0;
+    const char *name = object_get_typename(obj);
+
+    s->port = name[strlen(name) - 1] - '0';
     s->gated = true;
     memory_region_init_io(&s->mmio, obj, &i2c0_ops, s, object_get_typename(obj), 0x100);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->mmio);
@@ -338,16 +366,18 @@ static const TypeInfo i2c0_info = {
     .class_init = i2c0_class_init,
 };
 
-/* Same polling engine, independent bus, IRQ, FIFOs and virtual timer. */
-static const TypeInfo i2c4_info = {
-    .name = TYPE_K706_I2C4,
-    .parent = TYPE_K706_I2C,
+/* The same engine, each with its own bus, interrupt, FIFOs and virtual timer. */
+static const TypeInfo other_ports[] = {
+    { .name = "k706-i2c1", .parent = TYPE_K706_I2C },
+    { .name = "k706-i2c2", .parent = TYPE_K706_I2C },
+    { .name = "k706-i2c3", .parent = TYPE_K706_I2C },
+    { .name = "k706-i2c4", .parent = TYPE_K706_I2C },
 };
 
 static void i2c0_register(void)
 {
     type_register_static(&i2c0_info);
-    type_register_static(&i2c4_info);
+    type_register_static_array(other_ports, ARRAY_SIZE(other_ports));
 }
 
 type_init(i2c0_register)

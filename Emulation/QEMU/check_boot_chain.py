@@ -251,6 +251,18 @@ class MemoryFirewall(unittest.TestCase):
             self.assertEqual(5, machine.read(self.TRUSTOS))
             self.assertIn('open to some masters: not enforced', machine.errors())
 
+    def test_register_segments_keep_the_low_address_bits(self):
+        """TrustOS takes all ones as free and compares only the low bits of the address that it reads back."""
+        with Machine() as machine:
+            for address, bits, kept in ((0x4030, 0x4070, 0xFFFF), (0x5058, 0x5098, 0xFFFF), (0x6030, 0x6070, 0x3FFF),
+                                        (0x9008, 0x9048, 0xFFFF), (0xA010, 0xA050, 0xFFFF)):
+                for segment in (0, 15):
+                    words = FIREWALL + address + 4 * segment, FIREWALL + bits + 4 * segment
+                    self.assertEqual([kept, 0xFFFFFFFF], [machine.read(word) for word in words])
+                    machine.write(words[0], 0x7100C004)
+                    machine.write(words[1], 0x40000000)
+                    self.assertEqual([0xC004 & kept, 0x40000000], [machine.read(word) for word in words])
+
     def test_a_direct_start_can_close_the_same_memory(self):
         with Machine(machine='k706,el3=off,tee-guard=on') as machine:
             self.check_closed(machine)

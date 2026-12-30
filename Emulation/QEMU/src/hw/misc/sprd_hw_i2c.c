@@ -4,6 +4,8 @@
  * Register contract: SPRD Linux 4.14 i2c-sprd-hw.c, also used by K6.04C.
  * Timing, IRQ and unobserved bits are model assumptions, see the boot audit.
  * No autonomous DVFS, regulator programming or connection to a host bus.
+ * "channels=on": the original loaders set up the hardware channels of voltage
+ * scaling (0x060 to 0x130). Those words are kept and never start a transfer.
  */
 #include "qemu/osdep.h"
 #include "hw/core/irq.h"
@@ -119,6 +121,7 @@ enum {
 };
 
 #define RD_NOT_READY (1U << 31)
+#define CHANNEL_WORDS ((ARM_CMD_WR - CHNL_EN0) / 4)
 #define COMMAND_MASK 0x1fffcU  /* bits [16:10] 7-bit address, [9:2] selector */
 
 /* At most one outstanding transfer. ACK/NAK is evaluated at each byte. */
@@ -139,6 +142,8 @@ struct K706HwI2C5 {
     uint32_t wr_cmd, rd_cmd, rd_data;
     uint8_t wr_data, phase;
     bool reading, armed, hold_bus;
+    bool channels;
+    uint32_t channel[CHANNEL_WORDS];
 };
 
 static void update_irq(K706HwI2C5 *s)
@@ -170,6 +175,7 @@ static void reset_regs(DeviceState *dev)
 
     s->ctl = s->dvd0 = s->dvd1 = s->sta0 = 0;
     s->hw_ctl = s->priority = 0;
+    memset(s->channel, 0, sizeof(s->channel));
     cancel_transfer(s);
 }
 
@@ -307,6 +313,10 @@ static MemTxResult read_reg(void *opaque, hwaddr reg, uint64_t *value,
 
     advance(s);
     *value = 0;
+    if (s->channels && reg >= CHNL_EN0 && reg < ARM_CMD_WR) {
+        *value = s->channel[(reg - CHNL_EN0) / 4];
+        return MEMTX_OK;
+    }
     switch (reg) {
     case CTL:          *value = s->ctl; break;
     case STATUS:       *value = s->status; break;
@@ -347,6 +357,12 @@ static MemTxResult write_reg(void *opaque, hwaddr reg, uint64_t value,
     advance(s);
     if (s->phase != IDLE && reg != FIFO_RST && reg != STATUS && reg != CTL) {
         return bad_access(reg, true);
+    }
+    if (s->channels && reg >= CHNL_EN0 && reg < ARM_CMD_WR) {
+        s->channel[(reg - CHNL_EN0) / 4] = v;
+        qemu_log_mask(LOG_UNIMP, "K706 I2C5 channel +0x%03x = %08x (stored, no "
+                      "transfer)\n", (unsigned)reg, v);
+        return MEMTX_OK;
     }
     switch (reg) {
     case CTL:
@@ -487,6 +503,22 @@ static int hw_i2c_post_load(void *opaque, int version_id)
     return 0;
 }
 
+static bool channels_needed(void *opaque)
+{
+    return K706_HW_I2C5(opaque)->channels;
+}
+
+static const VMStateDescription channel_state = {
+    .name = TYPE_K706_HW_I2C5 "/channels",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = channels_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(channel, K706HwI2C5, CHANNEL_WORDS),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 /* The I2CBus restores the addressed slave; keep the in-flight byte phase. */
 static const VMStateDescription hw_i2c_state = {
     .name = TYPE_K706_HW_I2C5,
@@ -511,12 +543,17 @@ static const VMStateDescription hw_i2c_state = {
         VMSTATE_BOOL(reading, K706HwI2C5),
         VMSTATE_BOOL(armed, K706HwI2C5),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &channel_state,
+        NULL
     }
 };
 
 static const Property hw_i2c_properties[] = {
     /* Independent fault injection: never deliver a clock edge until reset. */
     DEFINE_PROP_BOOL("hold-bus", K706HwI2C5, hold_bus, false),
+    DEFINE_PROP_BOOL("channels", K706HwI2C5, channels, false),
 };
 
 static void hw_i2c_class_init(ObjectClass *oc, const void *data)

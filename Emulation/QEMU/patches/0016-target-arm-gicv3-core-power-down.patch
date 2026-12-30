@@ -1,0 +1,98 @@
+From: K706 NEXT Engineering <k706-engineering@localhost.invalid>
+Subject: [PATCH 16/16] target/arm, hw/intc: let a board remove the power of an idle core
+
+The original firmware of the K706 puts an idle core to sleep by asking for the
+removal of its power (CPUPWRCTLR_EL1.CORE_PWRDN_EN) and executing WFI. The power
+controller then switches the core off, and an interrupt that reaches the sleeping
+redistributor switches it on again at its reset vector. Two signals were missing:
+
+ - ARMCPU.wfi_hook, called with the BQL held when a core is about to halt in WFI;
+   if it returns true the core is off, as after PSCI CPU_OFF;
+ - "wake-request", one output of the emulated GICv3 per CPU, high while
+   GICR_WAKER.ProcessorSleep is set and an interrupt for that CPU is pending
+   (the WakeRequest signal of the architecture).
+
+Machines that connect neither behave as before.
+
+SPDX-License-Identifier: GPL-2.0-or-later
+---
+diff --git a/target/arm/cpu.h b/target/arm/cpu.h
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -998,6 +998,12 @@
+     /* Current power state, access guarded by BQL */
+     ARMPSCIState power_state;
+ 
++    /*
++     * Optional, set by the board: the CPU is about to halt in WFI. Called on its
++     * own thread with the BQL held; true if the board has switched the CPU off.
++     */
++    bool (*wfi_hook)(ARMCPU *cpu);
++
+     /* CPU has virtualization extension */
+     bool has_el2;
+     /* CPU has security extension */
+diff --git a/target/arm/tcg/op_helper.c b/target/arm/tcg/op_helper.c
+--- a/target/arm/tcg/op_helper.c
++++ b/target/arm/tcg/op_helper.c
+@@ -404,6 +404,12 @@
+     }
+ 
+     env->halt_reason = HALT_WFI;
++    if (env_archcpu(env)->wfi_hook) {
++        BQL_LOCK_GUARD();
++        if (env_archcpu(env)->wfi_hook(env_archcpu(env))) {
++            arm_set_cpu_power_state(env_archcpu(env), PSCI_OFF);
++        }
++    }
+     cs->exception_index = EXCP_HLT;
+     cs->halted = 1;
+     cpu_loop_exit(cs);
+diff --git a/include/hw/intc/arm_gicv3_common.h b/include/hw/intc/arm_gicv3_common.h
+--- a/include/hw/intc/arm_gicv3_common.h
++++ b/include/hw/intc/arm_gicv3_common.h
+@@ -274,6 +274,7 @@
+     uint32_t gicd_nsacr[DIV_ROUND_UP(GICV3_MAXIRQ, 16)];
+ 
+     GICv3CPUState *cpu;
++    qemu_irq *wake_request;     /* one line per CPU */
+     /* List of all ITSes connected to this GIC */
+     GPtrArray *itslist;
+ 
+diff --git a/hw/intc/arm_gicv3_common.c b/hw/intc/arm_gicv3_common.c
+--- a/hw/intc/arm_gicv3_common.c
++++ b/hw/intc/arm_gicv3_common.c
+@@ -346,6 +346,8 @@
+     for (i = 0; i < s->num_cpu; i++) {
+         sysbus_init_irq(sbd, &s->cpu[i].parent_vnmi);
+     }
++    s->wake_request = g_new0(qemu_irq, s->num_cpu);
++    qdev_init_gpio_out_named(DEVICE(s), s->wake_request, "wake-request", s->num_cpu);
+ 
+     memory_region_init_io(&s->iomem_dist, OBJECT(s), ops, s,
+                           "gicv3_dist", 0x10000);
+diff --git a/hw/intc/arm_gicv3_cpuif.c b/hw/intc/arm_gicv3_cpuif.c
+--- a/hw/intc/arm_gicv3_cpuif.c
++++ b/hw/intc/arm_gicv3_cpuif.c
+@@ -1057,6 +1057,10 @@
+ 
+     trace_gicv3_cpuif_update(gicv3_redist_affid(cs), cs->hppi.irq,
+                              cs->hppi.grp, cs->hppi.prio);
++
++    /* WakeRequest: an interrupt waits for a PE whose interface is asleep. */
++    qemu_set_irq(cs->gic->wake_request[cs - cs->gic->cpu],
++                 (cs->gicr_waker & GICR_WAKER_ProcessorSleep) && cs->hppi.prio != 0xff);
+ 
+     if (cs->hppi.grp == GICV3_G1 && !arm_feature(env, ARM_FEATURE_EL3)) {
+         /* If a Security-enabled GIC sends a G1S interrupt to a
+diff --git a/hw/intc/arm_gicv3_redist.c b/hw/intc/arm_gicv3_redist.c
+--- a/hw/intc/arm_gicv3_redist.c
++++ b/hw/intc/arm_gicv3_redist.c
+@@ -523,6 +523,7 @@
+             value |= GICR_WAKER_ChildrenAsleep;
+         }
+         cs->gicr_waker = value;
++        gicv3_cpuif_update(cs);     /* the wake request depends on it */
+         return MEMTX_OK;
+     case GICR_PROPBASER:
+         cs->gicr_propbaser = deposit64(cs->gicr_propbaser, 0, 32, value);

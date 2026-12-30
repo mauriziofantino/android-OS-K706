@@ -1,0 +1,36 @@
+From: K706 NEXT Engineering <k706-engineering@localhost.invalid>
+Subject: [PATCH 15/17] hw/misc: build the blocks that the original kernel needs
+
+Adds the mailbox and hardware locks, the DMA and external interrupt controllers,
+the temperature sensors, the application watchdog, the identification registers of
+the CoreSight components and the touch controller identity to the K706 machine.
+They are created with chain=on only: the kernel started by the original loaders
+probes the original device tree, not a reduced one. Two parts of QEMU that the
+machine uses are now selected by name. Applies on top of patch 0014, which adds
+the line above.
+
+SPDX-License-Identifier: GPL-2.0-or-later
+---
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -98,6 +98,7 @@
+ system_ss.add(when: 'CONFIG_SLAVIO', if_true: files('slavio_misc.c'))
+ system_ss.add(when: 'CONFIG_K706', if_true: files('sprd_glb.c', 'sprd_i2c.c', 'k706_emmc_clock.c'))
+ system_ss.add(when: 'CONFIG_K706', if_true: files('sprd_hw_i2c.c'))
++system_ss.add(when: 'CONFIG_K706', if_true: files('k706_coresight.c', 'k706_gt911.c', 'sprd_dma.c', 'sprd_eic.c', 'sprd_mailbox.c', 'sprd_monitor.c'))
+ system_ss.add(when: 'CONFIG_K706', if_true: files('k706_scout.c', 'sprd_adi.c', 'sprd_ce.c', 'sprd_secure.c'))
+ system_ss.add(when: 'CONFIG_ZYNQ', if_true: files('zynq_slcr.c'))
+ system_ss.add(when: 'CONFIG_XLNX_ZYNQ_DDRC', if_true: files('xlnx-zynq-ddrc.c'))
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -184,6 +184,8 @@
+     select SD
+     select SPRD_UART
+     select SPRD_SYSTIMER
++    select SPLIT_IRQ
++    select UNIMP
+ 
+ config SBSA_REF
+     bool

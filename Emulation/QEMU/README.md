@@ -49,10 +49,16 @@ tree (~30 min on the lab PC); a source change rebuilds one file and relinks (~30
 | `src/hw/display/sprd_dsi.c` | MIPI DSI host r3p1 and D-PHY window at `0x20400000`, GIC SPI 30/31 | Storage and first-access logging only (8-byte accesses split as for the DPU); interrupts never raised (the original kernel does not program DSI on the first enable) |
 | `src/hw/misc/sprd_glb.c` | UNISOC global register block (`sprd-glb`): PMU APB `0x327e0000` with the MM power-domain rule, MM AHB `0x62200000` | 32-bit storage with SET (+0x1000) and CLR (+0x2000) aliases; a power-domain state field follows its force-shutdown bit; first access to any other register is logged (`LOG_UNIMP`, `mmio.log`); the register file is migrated |
 | `src/hw/misc/sprd_adi.c` | ADI controller at `0x32100000` with the SC2730 PMIC: watchdog and reboot mode, polled eFuse, write protection, crystal straps, model number (`pmic-reset=on` or `chain=on`) | Other PMIC registers are storage; no regulators, ADC, RTC or fuel gauge |
-| `src/hw/misc/sprd_i2c.c` | I2C0 and I2C4, polling master (`i2c0=on`, `i2c4=on`) | No DMA, no electrical behaviour; devices answer only if they are modelled |
+| `src/hw/misc/sprd_i2c.c` | I2C0 and I2C4 (`i2c0=on`, `i2c4=on`), with `chain=on` also I2C1 to I2C3: 16-byte queue, interrupts at the end of a message and at its two levels | No DMA, no electrical behaviour; devices answer only if they are modelled |
 | `src/hw/misc/sprd_ce.c`, `sprd_secure.c` | `chain=on` only: cryptographic engine, secure fuses, secure AON registers, timers, firewall and clock registers used by the original SPL, SML and TrustOS. `tee-guard=on` closes the same DRAM for a direct kernel start | Results are calculated; unknown commands are never reported as done. The DRAM segment of the firewall is enforced (a refused access is a bus error, an assumption); its other rules and the clocks only keep what was written. A blown fuse is logged as `PERMANENT` |
 | `src/hw/misc/k706_emmc_clock.c` | `emmc-clocks=on`, direct Linux laboratory only: RPLL, eMMC clock selector and UART dividers | Rates follow the public driver; the lock delay is an assumption and no electrical clock exists |
-| `src/hw/misc/sprd_hw_i2c.c` | `hw-i2c5=on`, direct Linux laboratory only: always-on hardware I2C channel 5 | One target, which only gives the two identification nibbles seen in the radio's logs; no voltage control |
+| `src/hw/misc/sprd_hw_i2c.c` | `hw-i2c5=on` or `chain=on`: always-on hardware I2C channel 5 | One target, which only gives the two identification nibbles seen in the radio's logs; no voltage control. The channels of automatic voltage scaling keep their words and never start a transfer |
+| `src/hw/misc/sprd_dma.c` | `chain=on` only: DMA controller at `0x20000000` | Memory copies and transmit requests; no receive request ever comes. Link lists and wrapping are reported, never shown as done |
+| `src/hw/misc/sprd_mailbox.c` | `chain=on` only: mailbox between the processors of the chip, and the 32 hardware locks | Modem, power, audio and sensor processors do not run: messages wait in their queues and nobody answers |
+| `src/hw/misc/sprd_eic.c` | `chain=on` only: external interrupt controller, four banks | Constant levels. Only the detect line of the memory card is known: the slot is empty |
+| `src/hw/misc/sprd_monitor.c` | `chain=on` only: temperature sensors and watchdog of the application processors | One constant temperature, about 40 degrees; no alarm |
+| `src/hw/misc/k706_coresight.c` | `chain=on` only: identification registers of the 15 trace components | No trace. Funnel and trace-memory part numbers are assumed |
+| `src/hw/misc/k706_gt911.c` | `chain=on` only: touch controller GT911 behind I2C3 | Name and version seen in the radio's logs; its configuration is unknown and no finger touches it |
 | `src/hw/misc/k706_scout.c` | `chain=on,scout=on`: logs unknown accesses instead of faulting | Survey tool; its runs are not evidence |
 | `tools/k706-windres.py` | Build helper for `windres` below paths with spaces | Build only |
 | `patches/0000-…` | configure: venv interpreter and meson in 8.3 mixed form | Build only |
@@ -70,6 +76,9 @@ tree (~30 min on the lab PC); a source change rebuilds one file and relinks (~30
 | `patches/0012-…` | `qemu-io write -s` reads its file as binary | Host tool on Windows: before it, some damage and update tests wrote other bytes than intended |
 | `patches/0013-…` | `hw/sd/sdhci.c`: optional clock input of the SDHC r11p1 | Used only with `emmc-clocks=on` |
 | `patches/0014-…` | Builds `sprd_hw_i2c.c` | Build only |
+| `patches/0015-…` | Builds the six files of `src/hw/misc` that only `chain=on` uses, and names two parts of QEMU that the machine needs | Build only |
+| `patches/0016-…` | `target/arm`, `hw/intc`: a hook that lets a board switch off a CPU which executes WFI with its power-down request set, and an output that says when an interrupt waits for a sleeping redistributor | Used only with `chain=on`, where the original SML switches idle CPUs off; other machines see no change |
+| `patches/0017-…` | `hw/sd/sdhci.c`: length of the delay line of the SDHC r11p1 (`dll-count`) | The value of the radio's logs with `chain=on`, zero otherwise. No electrical timing: every phase works, on the radio a few do not |
 
 Every device of the `k706` machine has migration state, so a running guest can be saved and resumed
 (`stock.py --demo-snapshot`, `Emulation/demo.py`). QEMU 11.1's `file:` migration URI fails on a Windows host
@@ -94,8 +103,11 @@ python Emulation/QEMU/boot_chain.py run    --exe QEMU --disk EMMC_IMAGE --output
 python Emulation/QEMU/boot_chain.py verify --exe QEMU --disk EMMC_IMAGE --output PRIVATE_FOLDER
 ```
 
-`run --recovery` starts the recovery system as Android asks for it, and `--kernel-log FILE` compares the kernel with a
-log saved by the radio. A start that would change something for ever on the radio (fuses, RPMB key, one-time card
+`run --until init` goes on to the second stage of Android's init, which runs from the original system partition, and
+`run --recovery --until recovery` to the program of the recovery system; `--thread multi` makes both faster. A
+register without a model is a bus error, which stops the original kernel: such a stage says that no unknown block was
+used on the way. The GPU is declared as missing. `--kernel-log FILE ...` compares the kernel messages with logs saved
+by the radio. A start that would change something for ever on the radio (fuses, RPMB key, one-time card
 settings) is reported with the words `NEVER repeat this start on the radio`. `damage_map.py` damages one partition at
 a time, or stops an update halfway, and tells whether the normal and the recovery start still reach the kernel; every
 case uses a throw-away overlay.
@@ -105,10 +117,11 @@ differences is in [the audit](../../Documentation/BOOT_CHAIN_AUDIT.md), section 
 
 ## Tests
 
-`check_boot_chain.py --exe QEMU` checks the devices of `chain=on` and the eMMC clocks with QTest, without firmware: 39
+`check_boot_chain.py --exe QEMU` checks the devices of `chain=on` and the eMMC clocks with QTest, without firmware: 40
 tests with standard vectors and Python's own library as the reference, including a saved state, the closed memory, the
-`PERMANENT` reports and an RPMB that survives a restart. `check_hw_i2c5.py --exe QEMU` does the same for I2C channel 5
-(14 tests). `probe_hw_i2c5.py` runs the laboratory Linux 6.12 with that channel and needs a private probe folder;
+`PERMANENT` reports and an RPMB that survives a restart. `check_kernel_devices.py --exe QEMU` does the same for the
+blocks that the original kernel needs on the way to its partitions (24 tests), and `check_hw_i2c5.py --exe QEMU` for
+I2C channel 5 (14 tests). `probe_hw_i2c5.py` runs the laboratory Linux 6.12 with that channel and needs a private probe folder;
 `pi4/watch-k605` shows its selected messages in a terminal of the Pi.
 
 `k706qemu.py test` checks the machine and device list, then:

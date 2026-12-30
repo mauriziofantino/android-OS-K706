@@ -10,6 +10,11 @@ that hands the DRAM table over. No image on disk is changed: every run uses a th
     python Emulation/QEMU/boot_chain.py run    --exe QEMU --disk EMMC_IMAGE --output FOLDER
     python Emulation/QEMU/boot_chain.py verify --exe QEMU --disk EMMC_IMAGE --output FOLDER
 
+"run" stops at the first message of the kernel. --until goes on to the partitions of the eMMC, to the second stage
+of Android's init, which runs from the original system partition, or to the program of the recovery system. A
+register that no model has is a bus error, as on the bus of a real chip, so a stage is reached without any answer
+made up for an unknown block; the GPU is declared as missing.
+
 "verify" adds the controls: altered images must be refused by the original code, and nothing may depend on the
 laboratory levels of the unknown GPIO lines. The disk image and the output are private (firmware, serial
 numbers); without --console this program prints stages, times and program counters only.
@@ -49,8 +54,16 @@ NOTE = b'\r\nK706 LAB: DRAM training not run, 2 GiB + 4 GiB assumed\r\n\0'
 
 # Laboratory inputs. The unique key and the fuses of the real part are in no backup.
 UNIQUE_KEY = b'K706-LAB-HUK-NOT-A-DEVICE-KEY-01'
-GPIO_LEVELS = {88: 1, 124: 1, 125: 1, 50: 0, 86: 0, 46: 0, 28: 0, 54: 0}
-UNKNOWN_GPIO = (50, 86, 46, 28)
+# Neutral calibration of the 12 temperature sensors: 0x80 in each of their bytes. The device tree gives their place
+# in the copy that the SPL makes of the fuse blocks 72 to 95 at 0x15c04.
+THERMAL_FUSES = {72 + 10: 0x80008080, 72 + 11: 0x80800000, 72 + 14: 0x00008000, 72 + 15: 0x80008000,
+                 72 + 16: 0x80808080}
+# Lines 8 (reverse gear), 134 and 135 (side cameras) raise an active-high interrupt in the original kernel, so
+# they idle low, like line 24 from the wireless chip, which has no power yet. Lines 144 and 145 are the interrupt
+# and the reset of the touch controller, both active low. Nothing is known about lines 16, 32 and 55.
+GPIO_LEVELS = {88: 1, 124: 1, 125: 1, 50: 0, 86: 0, 46: 0, 28: 0, 54: 0,
+               8: 0, 134: 0, 135: 0, 24: 0, 144: 1, 145: 1, 16: 0, 32: 0, 55: 0}
+UNKNOWN_GPIO = (50, 86, 46, 28, 16, 32, 55)
 OLD_CONTENTS = 64 << 20                     # real DRAM is not zero when the SPL starts: noise put there on request
 OLD_CONTENTS_AT = (*range(0x80000000, 0xA0000000, OLD_CONTENTS), 0xFC000000)    # loaders, display, kernel log
 
@@ -58,6 +71,10 @@ KERNEL_AT = 0x80080000                      # U-Boot puts the kernel there and d
 
 STAGES = (('SPL', 'chip id :'), ('SML', 'BL31: v'), ('U-Boot', 'U-Boot 2015.07'),
           ('verified boot', 'set_root_of_trust succeeded'), ('kernel', 'Booting Linux on physical CPU'))
+# The kernel says little on the console: these are looked up in its message buffer, every few seconds.
+KERNEL_STAGES = (('partitions', ' mmcblk0: p1 p2 p3 '), ('init', 'init: init second stage started!'),
+                 ('recovery', "init: starting service 'recovery'"))
+KERNEL_LOOK = 4
 OWNERS = (('SPL', 0x5500, 0x1D000), ('SML', 0x94000000, 0x94020000), ('U-Boot', 0x9F000000, 0xA0000000),
           ('TrustOS', 0xFFFFFFFFE0000000, 0xFFFFFFFFF0000000), ('kernel', 0xFFFFFF8000000000, 0xFFFFFFC000000000))
 
@@ -201,14 +218,14 @@ class Run:
     """One start of the chain in its own folder."""
 
     def __init__(self, folder, options, disk, spl, cpus=1, changes=(), unique_key=UNIQUE_KEY, gpio=GPIO_LEVELS,
-                 used_memory=False):
+                 used_memory=False, thread=None):
         shutil.rmtree(folder, ignore_errors=True)
         folder.mkdir(parents=True)
         self.folder, self.quiet, self.limit = folder, options.quiet, options.seconds
         self.echo = options.console and options.action == 'run'
         (folder / 'spl.bin').write_bytes(spl)
         (folder / 'rpmb.img').write_bytes(bytes(RPMB_BYTES))
-        fuses = {1: 0xFFFF0000}
+        fuses = {1: 0xFFFF0000, **THERMAL_FUSES}
         fuses.update({24 + index: word for index, word in enumerate(struct.unpack('>8I', unique_key or bytes(32)))})
         listener = socket.create_server(('127.0.0.1', 0))
         listener.settimeout(60)
@@ -222,7 +239,7 @@ class Run:
         self.command = [
             str(options.exe), '-object', f'memory-backend-ram,id=ddr,size={MEMORY}' + SPARSE,
             '-machine', f'k706,el3=on,chain=on,kernel-entry={SPL_ENTRY:#x},memory-backend=ddr',
-            '-accel', f'tcg,thread={options.thread}', '-cpu', 'cortex-a55', '-smp', str(cpus),
+            '-accel', f'tcg,thread={thread or options.thread}', '-cpu', 'cortex-a55', '-smp', str(cpus),
             '-nodefaults', '-no-user-config', '-display', 'none', '-nic', 'none', '-no-reboot',
             '-serial', 'null', '-serial', f'file:{folder / "uart1.txt"}',
             '-qmp', f'tcp:127.0.0.1:{listener.getsockname()[1]}', '-d', 'guest_errors,unimp', '-D', str(folder / 'qemu.log'),
@@ -266,9 +283,10 @@ class Run:
         path = self.folder / 'uart1.txt'
         return path.read_bytes().decode(errors='replace') if path.exists() else ''
 
-    def wait(self, last_stage='kernel', settle=0):
-        """Follow the console up to one stage, or until it stays silent; then stop the machine."""
+    def wait(self, last_stage='kernel', settle=0, kernel=None):
+        """Follow console and kernel messages up to one stage, or until nothing new is said; then stop the machine."""
         reached, size, changed, final = {}, -1, self.started, None
+        messages, look = [], self.started
         while self.process.poll() is None:
             now, text = time.monotonic(), self.console()
             if len(text) != size:
@@ -278,6 +296,19 @@ class Run:
             for name, mark in STAGES:
                 if mark in text:
                     reached.setdefault(name, round(now - self.started, 1))
+            if kernel and 'kernel' in reached and last_stage not in dict(STAGES) and now >= look:
+                try:
+                    self.qmp('stop')
+                    newest = kernel.messages(self)
+                    self.qmp('cont')
+                except (ChainError, OSError):       # the machine has reset itself: -no-reboot ends QEMU
+                    break
+                if newest != messages:
+                    messages, changed = newest, now
+                for name, mark in KERNEL_STAGES:
+                    if any(mark in line for line in messages):
+                        reached.setdefault(name, round(now - self.started, 1))
+                look = time.monotonic() + KERNEL_LOOK
             if last_stage in reached:
                 final = final or now
                 if now - final >= settle:
@@ -291,8 +322,10 @@ class Run:
             registers = self.qmp('human-monitor-command', **{'command-line': 'info registers -a'})
             (self.folder / 'registers.txt').write_text(registers, encoding='utf-8')
             counters = [int(value, 16) for value in re.findall(r'PC=([0-9a-f]+)', registers)]
+            if kernel and 'kernel' in reached:
+                messages = kernel.messages(self)
         return {'reached': reached, 'pc': counters, 'in': owner(counters[0]) if counters else 'QEMU ended',
-                'permanent': self.permanent_changes()}
+                'permanent': self.permanent_changes(), 'messages': messages}
 
     def permanent_changes(self):
         """What this start did to fuses, card settings or RPMB key and could not be undone on the radio."""
@@ -326,6 +359,7 @@ def controls(eight):
     """name: (settings of the run, last stage expected, code that must hold the CPU when it is refused)."""
     high = {line: 1 if line in UNKNOWN_GPIO else level for line, level in GPIO_LEVELS.items()}
     trustos, trustos_backup = ('trustos', 0x100000), ('trustos_bak', 0x100000)
+    android = {'cpus': eight, 'thread': 'multi', 'until': 'init'}
     return {
         'original images': ({}, 'kernel', None),
         'original images, repeated': ({}, 'kernel', None),
@@ -337,6 +371,10 @@ def controls(eight):
         'SML and its backup altered': ({'changes': [('sml', 0x4000), ('sml_bak', 0x4000)]}, 'SPL', 'SPL'),
         'boot image altered': ({'changes': [('boot', 0x200000)]}, 'U-Boot', 'TrustOS'),
         'no unique key in the fuses': ({'unique_key': None}, 'U-Boot', 'TrustOS'),
+        f'original Android to its init, {eight} CPUs': (android, 'init', None),
+        'the same, unknown GPIO levels inverted': ({**android, 'gpio': high}, 'init', None),
+        'original recovery system to its program': ({**android, 'recovery': True, 'until': 'recovery'}, 'recovery', None),
+        'table of the logical partitions erased': ({**android, 'changes': [('super', 0, 1 << 20)]}, 'partitions', None),
     }
 
 
@@ -389,31 +427,44 @@ def recovery_request():
     return b'boot-recovery'.ljust(64, b'\0') + b'recovery\n'
 
 
-def kernel_messages(run, image):
-    """Messages of the stopped kernel, read from its memory; image: the boot image that was started."""
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from Kernel.kallsyms import Kallsyms, printk_records
-    size, page = struct.unpack_from('<I', image, 8)[0], struct.unpack_from('<I', image, 36)[0]
-    symbols = Kallsyms.from_image(image[page:page + size])
+class KernelLog:
+    """Message buffer of the kernel in one boot image, read from the memory of the stopped machine."""
 
-    def read(name, length=4):
+    def __init__(self, image):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from Kernel.kallsyms import Kallsyms, printk_records
+        size, page = struct.unpack_from('<I', image, 8)[0], struct.unpack_from('<I', image, 36)[0]
+        self.symbols, self.records = Kallsyms.from_image(image[page:page + size]), printk_records
+
+    def read(self, run, name, length=4):
         target = run.folder / 'memory.bin'
-        run.qmp('pmemsave', val=KERNEL_AT + symbols.lookup(name), size=length, filename=target.as_posix())
+        run.qmp('pmemsave', val=KERNEL_AT + self.symbols.lookup(name), size=length, filename=target.as_posix())
         data = target.read_bytes()
         target.unlink()
         return data if length > 4 else struct.unpack('<I', data)[0]
 
-    ring = read('__log_buf', read('log_buf_len'))
-    return [record.text.rstrip() for record in printk_records(ring, read('log_first_idx'), read('log_next_idx'))]
+    def messages(self, run):
+        ring = self.read(run, '__log_buf', self.read(run, 'log_buf_len'))
+        records = self.records(ring, self.read(run, 'log_first_idx'), self.read(run, 'log_next_idx'))
+        return [record.text.rstrip() for record in records]
 
 
-def compare_kernel(saved_log, bench):
-    """Kernel messages of this start against a kernel log saved by the radio."""
-    lines = saved_log.read_text(encoding='utf-8', errors='replace').splitlines()
-    radio = [re.sub(r'^<\d+>\[ *\d+\.\d+\] (c\d+ ?)?', '', line).rstrip() for line in lines]
-    same, others = compare_lines(radio, bench)
-    return '\n'.join([f'{same} of the {len(bench)} kernel messages of this start are identical on the radio; the others:',
-                      *others])
+def compare_kernel(saved_logs, bench):
+    """Kernel messages of this start against logs saved by the radio. Order and numbers are left out: eight CPUs
+    never write in the same order, and times, addresses and process numbers differ at every start."""
+    radio = []
+    for path in saved_logs:
+        lines = path.read_text(encoding='utf-8', errors='replace').splitlines()
+        lines = [re.sub(r'^<\d+>\[ *\d+\.\d+\] (c\d+ ?)?', '', line).strip() for line in lines]
+        radio.append(dict.fromkeys(without_numbers(line) for line in lines if line))
+    here = [without_numbers(line.strip()) for line in bench if line.strip()]
+    only_here = [line for line in here if not any(line in log for log in radio)]
+    only_there = [line for line in radio[0] if all(line in log for log in radio) and line not in here]
+    return '\n'.join([
+        f'{len(here) - len(only_here)} of the {len(here)} kernel messages of this start are in the saved logs too',
+        *(f'     only here | {line}' for line in dict.fromkeys(only_here)),
+        f'{len(only_there)} messages are in all {len(radio)} saved logs and not here',
+        *(f'     radio | {line}' for line in only_there)])
 
 
 def show(name, result, verdict=''):
@@ -435,11 +486,12 @@ def main():
     parser.add_argument('--thread', choices=('single', 'multi'), default='single', help='TCG threads')
     parser.add_argument('--seconds', type=float, default=600, help='longest run (host time)')
     parser.add_argument('--quiet', type=float, default=45, help='give up after this many seconds without console output')
-    parser.add_argument('--settle', type=float, default=0, help='run: seconds to continue inside the kernel')
+    parser.add_argument('--until', choices=('kernel', *dict(KERNEL_STAGES)), default='kernel', help='run: last stage')
+    parser.add_argument('--settle', type=float, default=0, help='run: seconds to continue after that stage')
     parser.add_argument('--console', action='store_true', help='run: show the console text, which holds private numbers')
     parser.add_argument('--compare', action='store_true', help='run: compare with the U-Boot text stored by the radio')
     parser.add_argument('--recovery', action='store_true', help='run: start the recovery system, as Android asks for it')
-    parser.add_argument('--kernel-log', type=Path, metavar='FILE', help='run: compare the kernel with a saved log')
+    parser.add_argument('--kernel-log', type=Path, nargs='+', metavar='FILE', help='run: compare with saved kernel logs')
     parser.add_argument('--jobs', type=int, default=3, help='verify: runs at the same time')
     options = parser.parse_args()
     options.exe = options.exe.resolve()
@@ -453,27 +505,28 @@ def main():
     disk.find_partitions(output)
     spl = prepare_spl(disk.read(0, 256 * 1024, output))
 
-    def one(name, last_stage='kernel', settle=0, **settings):
+    wanted = ('boot', 'recovery') if options.action == 'verify' else ('recovery',) if options.recovery else ('boot',)
+    kernels = {name: KernelLog(disk.read(*disk.partitions[name], output)) for name in wanted}
+
+    def one(name, until='kernel', settle=0, recovery=False, **settings):
+        if recovery:
+            settings['changes'] = [*settings.get('changes', ()), ('misc', 0, recovery_request())]
         run = Run(output / re.sub(r'[^a-z0-9]+', '-', name.lower()), options, disk, spl, **settings)
         try:
-            result = run.wait(last_stage, settle)
+            result = run.wait(until, settle, kernels['recovery' if recovery else 'boot'])
             result['console'] = comparable(run.console())
-            if options.kernel_log and 'kernel' in result['reached']:
-                source = 'recovery' if options.recovery else 'boot'
-                result['messages'] = kernel_messages(run, disk.read(*disk.partitions[source], output))
         finally:
             run.close()
         return result
 
     if options.action == 'run':
-        request = [('misc', 0, recovery_request())] if options.recovery else []
-        result = one('run', settle=options.settle, cpus=options.cpus, changes=request)
+        result = one('run', options.until, options.settle, options.recovery, cpus=options.cpus)
         show(f'original boot chain, {options.cpus} CPUs', result)
         if options.compare:
             print(compare_with_radio(disk, output, result['console']))
-        if 'messages' in result:
+        if options.kernel_log and 'kernel' in result['reached']:
             print(compare_kernel(options.kernel_log, result['messages']))
-        return 0 if 'kernel' in result['reached'] else 1
+        return 0 if options.until in result['reached'] else 1
 
     failures, results = 0, {}
     cases = controls(options.cpus)
@@ -489,7 +542,8 @@ def main():
     same = results['original images']['console'] == results['original images, repeated']['console']
     failures += not same
     print(f'{"PASS" if same else "FAIL":5}two runs print the same console text')
-    lasting = [name for name, result in results.items() if cases[name][1] == 'kernel' and result['permanent']]
+    lasting = [name for name, result in results.items()
+               if cases[name][1] == cases[name][0].get('until', 'kernel') and result['permanent']]
     failures += bool(lasting)
     print(f'{"FAIL" if lasting else "PASS":5}no good start changes fuses, card settings or RPMB key for ever')
     print(f'{len(cases) + 2 - failures} of {len(cases) + 2} checks passed')

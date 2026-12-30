@@ -40,6 +40,7 @@
 #include "qemu/cutils.h"
 #include "qemu/host-utils.h"
 #include "qemu/log.h"
+#include "qemu/main-loop.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
 
@@ -70,18 +71,50 @@ static void sprd_glb_report(SPRDGlbState *s, uint32_t reg, bool write,
  * FORCE_SHUTDOWN and AUTO_SHUTDOWN_EN, and APCU_PWR_STATE0/1/FIG return one state
  * byte per CPU, 0 when powered and 7 when off. The original U-Boot sets
  * FORCE_SHUTDOWN for CPUs 1-7; SML waits for state 7 and clears both bits, and the
- * CPU starts at its reset vector. Power-up delays are not modelled, and neither is
- * the automatic power-down of an idle CPU.
+ * CPU starts at its reset vector.
+ *
+ * Idle CPU, idle state "core_pd" of the device tree: SML sets WAKEUP_EN, DSLP_ENA
+ * and AUTO_SHUTDOWN_EN for the CPU, asks the core to give up its power
+ * (CPUPWRCTLR_EL1), waits until LOW_POWER_STATE is 2, 6 or 15 and executes WFI. The
+ * CPU is then off until an interrupt reaches its sleeping redistributor, and starts
+ * at its reset vector. Which of the three values the hardware shows is not known:
+ * the model gives 2 while the CPU is prepared and 0 otherwise. Delays are not
+ * modelled, and the cluster never loses its power.
  */
 #define CPU_FORCE_SHUTDOWN      BIT(25)
 #define CPU_AUTO_SHUTDOWN_EN    BIT(24)
+#define PMU_CORE_WAKEUP_EN      0x174
 #define PMU_APCU_PWR_STATE0     0x378
 #define PMU_APCU_PWR_STATE1     0x37c
 #define PMU_APCU_PWR_STATE_FIG  0x820
+#define PMU_APCU_MODE_STATE0    0x3d8
+#define PMU_APCU_MODE_STATE1    0x3dc
+#define PMU_APCU_MODE_STATE_FIG 0x840
+#define LOW_POWER_PREPARED      2
 
 static const uint16_t cpu_cfg_offset[SPRD_GLB_MAX_CPUS] = {
     0x004, 0x008, 0x00c, 0x7d8, 0x7dc, 0x7e0, 0x814, 0x370
 };
+
+static const uint16_t cpu_dslp_offset[SPRD_GLB_MAX_CPUS] = {
+    0x348, 0x34c, 0x350, 0x808, 0x80c, 0x810, 0x800, 0x1e8
+};
+
+static bool sprd_glb_cpu_prepared(SPRDGlbState *s, unsigned cpu)
+{
+    return (s->regs[cpu_cfg_offset[cpu] / 4] & CPU_AUTO_SHUTDOWN_EN) &&
+           (s->regs[cpu_dslp_offset[cpu] / 4] & 1);
+}
+
+static uint32_t sprd_glb_cpu_mode(SPRDGlbState *s, unsigned cpu)
+{
+    return sprd_glb_cpu_prepared(s, cpu) ? LOW_POWER_PREPARED : 0;
+}
+
+static bool sprd_glb_cpu_wanted(SPRDGlbState *s, unsigned cpu)
+{
+    return s->cpu_wake & s->regs[PMU_CORE_WAKEUP_EN / 4] & (1u << cpu);
+}
 
 static uint32_t sprd_glb_cpu_state(SPRDGlbState *s, unsigned cpu)
 {
@@ -102,8 +135,62 @@ static bool sprd_glb_cpu_value(SPRDGlbState *s, uint32_t reg, uint32_t *value)
         *value = sprd_glb_cpu_state(s, 3) << 24 | sprd_glb_cpu_state(s, 4) << 16 |
                  sprd_glb_cpu_state(s, 5) << 8 | sprd_glb_cpu_state(s, 6);
         return true;
+    case PMU_APCU_MODE_STATE0:
+        *value = sprd_glb_cpu_mode(s, 0) | sprd_glb_cpu_mode(s, 1) << 8 |
+                 sprd_glb_cpu_mode(s, 2) << 16;
+        return true;
+    case PMU_APCU_MODE_STATE1:          /* bits 15:8: the cluster */
+        *value = sprd_glb_cpu_mode(s, 7);
+        return true;
+    case PMU_APCU_MODE_STATE_FIG:
+        *value = sprd_glb_cpu_mode(s, 3) | sprd_glb_cpu_mode(s, 4) << 8 |
+                 sprd_glb_cpu_mode(s, 5) << 16 | sprd_glb_cpu_mode(s, 6) << 24;
+        return true;
     default:
         return false;
+    }
+}
+
+bool sprd_glb_cpu_sleep(SPRDGlbState *s, unsigned cpu)
+{
+    uint32_t bit = 1u << cpu;
+
+    if (cpu >= s->cpu_domains || !sprd_glb_cpu_prepared(s, cpu)) {
+        qemu_log_mask(LOG_UNIMP, "PMU: CPU %u asks to lose its power, not prepared\n", cpu);
+        return false;
+    }
+    s->cpu_off |= bit;
+    s->cpu_idle |= bit;
+    if (sprd_glb_cpu_wanted(s, cpu)) {
+        /* An interrupt came first: off and on again, once this CPU has stopped. */
+        qemu_bh_schedule(s->cpu_wake_bh);
+    }
+    return true;
+}
+
+static void sprd_glb_cpu_wake_up(void *opaque)
+{
+    SPRDGlbState *s = opaque;
+
+    for (unsigned cpu = 0; cpu < s->cpu_domains; cpu++) {
+        uint32_t bit = 1u << cpu;
+
+        if ((s->cpu_idle & bit) && sprd_glb_cpu_wanted(s, cpu)) {
+            s->cpu_idle &= ~bit;
+            s->cpu_off &= ~bit;
+            qemu_set_irq(s->cpu_power[cpu], 1);
+        }
+    }
+}
+
+static void sprd_glb_cpu_wake(void *opaque, int cpu, int level)
+{
+    SPRDGlbState *s = opaque;
+    uint32_t bit = 1u << cpu;
+
+    s->cpu_wake = level ? s->cpu_wake | bit : s->cpu_wake & ~bit;
+    if (s->cpu_idle & s->cpu_wake & bit) {
+        qemu_bh_schedule(s->cpu_wake_bh);
     }
 }
 
@@ -124,6 +211,7 @@ static void sprd_glb_cpu_update(SPRDGlbState *s, uint32_t reg)
             return;
         }
         s->cpu_off ^= bit;
+        s->cpu_idle &= ~bit;
         qemu_log_mask(LOG_UNIMP, "PMU: CPU %u power %s\n", cpu, off ? "off" : "on");
         qemu_set_irq(s->cpu_power[cpu], !off);
         return;
@@ -203,6 +291,7 @@ static void sprd_glb_reset(DeviceState *dev)
     }
     /* After reset only CPU 0 has power; the others wait for the firmware. */
     s->cpu_off = s->cpu_domains ? MAKE_64BIT_MASK(0, SPRD_GLB_MAX_CPUS) & ~1u : 0;
+    s->cpu_idle = 0;
 }
 
 static void sprd_glb_realize(DeviceState *dev, Error **errp)
@@ -229,6 +318,8 @@ static void sprd_glb_realize(DeviceState *dev, Error **errp)
         return;
     }
     qdev_init_gpio_out_named(dev, s->cpu_power, "cpu-power", SPRD_GLB_MAX_CPUS);
+    qdev_init_gpio_in_named(dev, sprd_glb_cpu_wake, "cpu-wake", SPRD_GLB_MAX_CPUS);
+    s->cpu_wake_bh = qemu_bh_new(sprd_glb_cpu_wake_up, s);
     s->nregs = s->size / 4;
     s->regs = g_new0(uint32_t, s->nregs);
     s->reported = bitmap_new(s->size / 4);
@@ -241,6 +332,9 @@ static void sprd_glb_finalize(Object *obj)
 {
     SPRDGlbState *s = SPRD_GLB(obj);
 
+    if (s->cpu_wake_bh) {
+        qemu_bh_delete(s->cpu_wake_bh);
+    }
     g_free(s->regs);
     g_free(s->reported);
 }
@@ -250,13 +344,22 @@ static bool sprd_glb_cpu_needed(void *opaque)
     return SPRD_GLB(opaque)->cpu_domains;
 }
 
+static int sprd_glb_cpu_post_load(void *opaque, int version_id)
+{
+    qemu_bh_schedule(SPRD_GLB(opaque)->cpu_wake_bh);
+    return 0;
+}
+
 static const VMStateDescription vmstate_sprd_glb_cpu = {
     .name = "sprd-glb/cpu",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .needed = sprd_glb_cpu_needed,
+    .post_load = sprd_glb_cpu_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(cpu_off, SPRDGlbState),
+        VMSTATE_UINT32_V(cpu_idle, SPRDGlbState, 2),
+        VMSTATE_UINT32_V(cpu_wake, SPRDGlbState, 2),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -326,6 +429,17 @@ static const struct {
     { 0x14c, 0x00000001 }, /* audio access */
 };
 
+/*
+ * One bank of 16 GPIO lines, Linux drivers/gpio/gpio-sprd.c. U-Boot uses the first
+ * three registers only. INEN enables the input buffer: whether DATA follows the
+ * pin without it is not known, so it is stored and has no effect here.
+ */
+enum {
+    GPIO_DATA, GPIO_DMSK, GPIO_DIR, GPIO_IS, GPIO_IBE, GPIO_IEV, GPIO_IE,
+    GPIO_RIS, GPIO_MIS, GPIO_IC, GPIO_INEN, GPIO_REGS,
+    GPIO_BANKS = 17, GPIO_BANK_SIZE = 0x80,
+};
+
 struct K706AonGates {
     SysBusDevice parent_obj;
     MemoryRegion regs;
@@ -342,14 +456,15 @@ struct K706AonGates {
     MemoryRegion pin_trace;
     MemoryRegion v3gpio_regs;
     bool v3gpio_present;
-    uint32_t v3gpio[17][3]; /* DATA, DMSK, DIR; V3 lab prevents migration */
+    uint32_t v3gpio[GPIO_BANKS][GPIO_REGS]; /* saved with chain=on; the V3 lab cannot move */
+    qemu_irq gpio_irq;
     char *gpio_inputs;
-    uint16_t gpio_driven[17];
-    uint16_t gpio_level[17];
+    uint16_t gpio_driven[GPIO_BANKS];
+    uint16_t gpio_level[GPIO_BANKS];
     MemoryRegion pwm_clk_regs;
     MemoryRegion pwm_regs;
     uint32_t pwm_sel[4];
-    uint32_t pwm_reg[4][8]; /* V3 lab prevents migration */
+    uint32_t pwm_reg[4][8]; /* the same */
     uint32_t pwm_out[4][2]; /* applied MOD, DUTY */
     bool tmr2_present;
     bool atb_lab;
@@ -918,6 +1033,8 @@ static uint64_t aon_gate_read(void *opaque, hwaddr addr, unsigned size)
     return s->latch[aon_gate_index(addr)];
 }
 
+static void gpio_update_irq(K706AonGates *s);
+
 static MemTxResult aon_gate_write(void *opaque, hwaddr addr, uint64_t data,
                                   unsigned size, MemTxAttrs attrs)
 {
@@ -1031,6 +1148,7 @@ static MemTxResult aon_gate_write(void *opaque, hwaddr addr, uint64_t data,
     qemu_set_irq(s->timer_gate, tmr2_enabled(s));
     if (s->v3gpio_present && (s->rst1 & GPIO_EB)) {
         memset(s->v3gpio, 0, sizeof(s->v3gpio));
+        gpio_update_irq(s);
     }
     if (s->tmr2_present && (s->rst1 & TMR2_RST)) {
         tmr2_reset(s);
@@ -1091,21 +1209,61 @@ static bool v3gpio_accepts(void *opaque, hwaddr addr, unsigned size,
     K706AonGates *s = opaque;
     bool enabled = (s->latch[aon_gate_index(TS0_EB1)] & GPIO_EB) &&
                    !(s->rst1 & GPIO_EB);
-    bool valid = enabled && size == 4 && !(addr & 3) && (addr % 0x80) <= 8 && addr < 0x880;
+    unsigned reg = (addr % GPIO_BANK_SIZE) / 4;
+    bool known = s->documented_latch ?
+                 reg < GPIO_REGS && !(write && (reg == GPIO_RIS || reg == GPIO_MIS)) :
+                 reg <= GPIO_DIR;
+    bool valid = enabled && size == 4 && !(addr & 3) && known &&
+                 addr < GPIO_BANKS * GPIO_BANK_SIZE;
     if (!valid) {
         qemu_log_mask(LOG_GUEST_ERROR, "V3GPIO blocked +%x\n", (unsigned)addr);
     }
     return valid;
 }
 
+/* Input lines, as far as their level is known. */
+static uint32_t gpio_inputs_high(K706AonGates *s, unsigned index)
+{
+    return s->gpio_level[index] & s->gpio_driven[index] & ~s->v3gpio[index][GPIO_DIR];
+}
+
+/*
+ * A level interrupt follows the line; an edge interrupt stays until it is cleared.
+ * The external levels are fixed here, so an edge never happens on its own.
+ */
+static uint32_t gpio_pending(K706AonGates *s, unsigned index)
+{
+    uint32_t *bank = s->v3gpio[index];
+    uint32_t known = s->gpio_driven[index] & ~bank[GPIO_DIR];
+    uint32_t active = ~(gpio_inputs_high(s, index) ^ bank[GPIO_IEV]) & known;
+
+    return (bank[GPIO_IS] & active) | (bank[GPIO_RIS] & ~bank[GPIO_IS]);
+}
+
+static void gpio_update_irq(K706AonGates *s)
+{
+    bool pending = false;
+
+    for (unsigned index = 0; index < GPIO_BANKS; index++) {
+        pending |= (gpio_pending(s, index) & s->v3gpio[index][GPIO_IE]) != 0;
+    }
+    qemu_set_irq(s->gpio_irq, pending);
+}
+
 static MemTxResult v3gpio_read(void *opaque, hwaddr addr, uint64_t *value,
                               unsigned size, MemTxAttrs attrs)
 {
     K706AonGates *s = opaque;
-    uint32_t *bank = s->v3gpio[addr / 0x80];
-    *value = bank[(addr % 0x80) / 4];
-    if (!(addr % 0x80)) {
-        unsigned index = addr / 0x80;
+    unsigned index = addr / GPIO_BANK_SIZE;
+    unsigned reg = (addr % GPIO_BANK_SIZE) / 4;
+    uint32_t *bank = s->v3gpio[index];
+
+    *value = bank[reg];
+    if (reg == GPIO_RIS || reg == GPIO_MIS) {
+        *value = gpio_pending(s, index) & (reg == GPIO_MIS ? bank[GPIO_IE] : UINT32_MAX);
+        return MEMTX_OK;                /* read for all banks at every interrupt */
+    }
+    if (reg == GPIO_DATA) {
         uint32_t inputs = bank[1] & ~bank[2] & ~s->gpio_driven[index];
         if (inputs) {
             qemu_log_mask(LOG_GUEST_ERROR, "V3GPIO unknown inputs +%x %04x\n",
@@ -1123,9 +1281,9 @@ static MemTxResult v3gpio_write(void *opaque, hwaddr addr, uint64_t value,
                                unsigned size, MemTxAttrs attrs)
 {
     K706AonGates *s = opaque;
-    uint32_t *bank = s->v3gpio[addr / 0x80];
-    uint32_t mask = (addr % 0x80) ? 0xffff : bank[1] & bank[2];
-    uint32_t *reg = &bank[(addr % 0x80) / 4];
+    uint32_t *bank = s->v3gpio[addr / GPIO_BANK_SIZE];
+    uint32_t mask = (addr % GPIO_BANK_SIZE) ? 0xffff : bank[1] & bank[2];
+    uint32_t *reg = &bank[(addr % GPIO_BANK_SIZE) / 4];
     if (value & ~0xffffULL) {
         qemu_log_mask(LOG_GUEST_ERROR, "V3GPIO invalid bits +%x\n", (unsigned)addr);
         return MEMTX_ERROR;
@@ -1139,7 +1297,12 @@ static MemTxResult v3gpio_write(void *opaque, hwaddr addr, uint64_t value,
         qemu_log_mask(LOG_UNIMP, "V3GPIO input bits ignored +%x %04x\n",
                       (unsigned)addr, (unsigned)(value & ~mask));
     }
-    *reg = (*reg & ~mask) | (value & mask);
+    if (reg == &bank[GPIO_IC]) {
+        bank[GPIO_RIS] &= ~value;       /* clears edges, holds nothing itself */
+    } else {
+        *reg = (*reg & ~mask) | (value & mask);
+    }
+    gpio_update_irq(s);
     qemu_log_mask(LOG_UNIMP, "V3GPIO W %x %04x\n", (unsigned)addr, (unsigned)value);
     return MEMTX_OK;
 }
@@ -1209,13 +1372,12 @@ static uint32_t pwm_reg_mask(hwaddr reg, bool write)
 {
     switch (reg) {
     case PWM_PRESCALE:
-        return 0xff;
     case PWM_DUTY:
         return 0xffff;
     case PWM_ENABLE:
         return 1;
     case PWM_MOD:
-        return write ? 0xff : 0;
+        return write ? 0x3ff : 0;       /* U-Boot counts to 255, Linux to 1023 */
     case PWM_PAT_LOW:
     case PWM_PAT_HIGH:
         return write ? 0xffff : 0;
@@ -1297,7 +1459,8 @@ static void aon_gate_init(Object *obj)
     memory_region_init_io(&s->pin_trace, obj, &pin_trace_ops, s,
                           "k706-pin-trace", 0x10000);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->pin_trace);
-    memory_region_init_io(&s->v3gpio_regs, obj, &v3gpio_ops, s, "k706-v3gpio", 0x880);
+    memory_region_init_io(&s->v3gpio_regs, obj, &v3gpio_ops, s, "k706-v3gpio",
+                          GPIO_BANKS * GPIO_BANK_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->v3gpio_regs);
     memory_region_init_io(&s->pwm_clk_regs, obj, &pwm_clk_ops, s, "k706-pwm-clk", 0x10);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->pwm_clk_regs);
@@ -1313,6 +1476,7 @@ static void aon_gate_init(Object *obj)
     s->ts0_out = qdev_init_clock_out(DEVICE(obj), "ts0-out");
     qdev_init_gpio_out_named(DEVICE(obj), &s->efuse_gate, "efuse-gate", 1);
     qdev_init_gpio_out_named(DEVICE(obj), &s->timer_gate, "timer-gate", 1);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->gpio_irq, "gpio-irq", 1);
     object_property_add_uint32_ptr(obj, "ts0-output-hz", &s->ts0_output_hz,
                                    OBJ_PROP_FLAG_READ);
 }
@@ -1326,6 +1490,7 @@ static void aon_gate_reset(DeviceState *dev)
     /* Explicit lab baseline. The SPL handoff values are not captured. */
     memset(s->latch, 0, sizeof(s->latch));
     memset(s->v3gpio, 0, sizeof(s->v3gpio));
+    gpio_update_irq(s);
     memset(s->pwm_sel, 0, sizeof(s->pwm_sel));
     memset(s->pwm_reg, 0, sizeof(s->pwm_reg));
     memset(s->pwm_out, 0, sizeof(s->pwm_out));
@@ -1443,13 +1608,24 @@ static bool aon_documented_needed(void *opaque)
     return K706_AON_GATES(opaque)->documented_latch;
 }
 
+static int aon_documented_post_load(void *opaque, int version)
+{
+    gpio_update_irq(opaque);
+    return 0;
+}
+
 static const VMStateDescription vmstate_aon_documented = {
     .name = "k706-aon-gates/documented",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .needed = aon_documented_needed,
+    .post_load = aon_documented_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(documented, K706AonGates, 0x1000 / 4),
+        VMSTATE_UINT32_2DARRAY_V(v3gpio, K706AonGates, GPIO_BANKS, GPIO_REGS, 2),
+        VMSTATE_UINT32_ARRAY_V(pwm_sel, K706AonGates, 4, 2),
+        VMSTATE_UINT32_2DARRAY_V(pwm_reg, K706AonGates, 4, 8, 2),
+        VMSTATE_UINT32_2DARRAY_V(pwm_out, K706AonGates, 4, 2, 2),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -1585,6 +1761,10 @@ static const TypeInfo aon_gate_info = {
 #define TYPE_K706_AP_APB "k706-ap-apb"
 OBJECT_DECLARE_SIMPLE_TYPE(K706ApApb, K706_AP_APB)
 
+#define AP_I2C_PORTS    5
+#define AP_I2C_EB       9       /* I2C0_EB; the other ports follow */
+#define AP_I2C_RST      8       /* I2C0_SOFT_RST */
+
 struct K706ApApb {
     SysBusDevice parent_obj;
     MemoryRegion mmio;
@@ -1593,8 +1773,7 @@ struct K706ApApb {
     uint32_t rst;
     qemu_irq uart_gate[3];
     qemu_irq uart_reset[3];
-    qemu_irq i2c0_control[2];
-    qemu_irq i2c4_control[2];
+    qemu_irq i2c_control[AP_I2C_PORTS][2];  /* I2C0-4: clock gate, reset */
     qemu_irq ce_control[2];
     qemu_irq emmc_eb;         /* bit 25: optional direct-clock model */
 };
@@ -1603,10 +1782,10 @@ struct K706ApApb {
 
 static void ap_apb_sync(K706ApApb *s)
 {
-    qemu_set_irq(s->i2c0_control[1], (s->rst >> 8) & 1);
-    qemu_set_irq(s->i2c4_control[1], (s->rst >> 12) & 1);
-    qemu_set_irq(s->i2c0_control[0], (s->eb >> 9) & 1);
-    qemu_set_irq(s->i2c4_control[0], (s->eb >> 13) & 1);
+    for (int port = 0; port < AP_I2C_PORTS; port++) {
+        qemu_set_irq(s->i2c_control[port][1], (s->rst >> (AP_I2C_RST + port)) & 1);
+        qemu_set_irq(s->i2c_control[port][0], (s->eb >> (AP_I2C_EB + port)) & 1);
+    }
     /* CE_SEC_EB and CE_SEC_SOFT_RST */
     qemu_set_irq(s->ce_control[1], (s->rst >> 20) & 1);
     qemu_set_irq(s->ce_control[0], (s->eb >> 30) & 1);
@@ -1704,8 +1883,11 @@ static void ap_apb_init(Object *obj)
     K706ApApb *s = K706_AP_APB(obj);
     memory_region_init_io(&s->mmio, obj, &ap_apb_ops, s, TYPE_K706_AP_APB, 0x10000);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->mmio);
-    qdev_init_gpio_out_named(DEVICE(obj), s->i2c0_control, "i2c0-control", 2);
-    qdev_init_gpio_out_named(DEVICE(obj), s->i2c4_control, "i2c4-control", 2);
+    for (int port = 0; port < AP_I2C_PORTS; port++) {
+        g_autofree char *name = g_strdup_printf("i2c%d-control", port);
+
+        qdev_init_gpio_out_named(DEVICE(obj), s->i2c_control[port], name, 2);
+    }
     qdev_init_gpio_out_named(DEVICE(obj), s->ce_control, "ce-control", 2);
     qdev_init_gpio_out_named(DEVICE(obj), &s->emmc_eb, "emmc-eb", 1);
     qdev_init_gpio_out_named(DEVICE(obj), s->uart_gate, "uart-gate", 3);

@@ -24,14 +24,18 @@
  *                   word is zero unless "blocks" gives a laboratory value, and
  *                   each read is logged. Blocks 24-31 hold the unique key that
  *                   only the cryptographic engine can use.
- *   k706-word-latch  registers that only hold what the firmware wrote: the AP
- *                   clock selectors (0x20200000), the hardware I2C channels
- *                   (0x32060000) and the wake-up interrupt masks
- *                   (0x32310000-0x3236ffff).
+ *   k706-word-latch  registers that only hold what the firmware wrote: clock
+ *                   selectors, PLL and voltage-scaling settings and the wake-up
+ *                   interrupt masks. "alias-step" adds a set alias at that offset
+ *                   and a clear alias at twice that offset, as the original kernel
+ *                   uses them (0x1000 for the global blocks, 0x100 for the audio
+ *                   ones); "bytes" allows accesses of 8 and 16 bits; "handoff" gives
+ *                   words that are not zero when SPL starts.
  *   k706-firewall   0x32800000  bus and memory firewall. The DRAM segment is
  *                   enforced: the pages that the original loaders close are
  *                   withdrawn from the non-secure view of memory. The rules for
- *                   on-chip memory and peripherals only keep their value.
+ *                   on-chip memory, peripherals and single registers only keep
+ *                   their value.
  *
  * Reset values are not known: zero is a laboratory choice. Accesses with a closed
  * clock gate and unknown registers are bus errors.
@@ -676,10 +680,14 @@ struct K706WordLatch {
     SysBusDevice parent_obj;
     MemoryRegion iomem;
     char *label;
+    char *handoff;              /* "offset=value" joined by colons */
     uint32_t size;
+    uint32_t alias_step;
+    bool bytes;
     bool gated;
     bool gate;
     uint32_t *words;
+    uint32_t *initial;
     uint32_t count;
 };
 
@@ -696,7 +704,11 @@ static bool latch_accepts(void *opaque, hwaddr addr, unsigned size, bool is_writ
                           MemTxAttrs attrs)
 {
     K706WordLatch *s = opaque;
-    bool valid = !(addr & 3) && (!s->gated || s->gate);
+    /* The aliases are for writes; what lies between them belongs to no register. */
+    bool valid = !(addr & (size - 1)) && (size == 4 || s->bytes) &&
+                 (!s->gated || s->gate) &&
+                 (addr < s->size || (s->alias_step && is_write && addr >= s->alias_step &&
+                                     addr % s->alias_step < s->size));
 
     if (!valid) {
         qemu_log_mask(LOG_GUEST_ERROR, "%s: %s 0x%x refused, gate=%d\n", s->label,
@@ -711,16 +723,24 @@ static uint64_t latch_read(void *opaque, hwaddr addr, unsigned size)
 
     qemu_log_mask(LOG_UNIMP, "%s: read 0x%04x = 0x%08x (stored, no effect)\n", s->label,
                   (unsigned)addr, s->words[addr / 4]);
-    return s->words[addr / 4];
+    return extract32(s->words[addr / 4], 8 * (addr & 3), 8 * size);
 }
 
 static void latch_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
 {
     K706WordLatch *s = opaque;
+    hwaddr reg = s->alias_step ? addr % s->alias_step : addr;
+    uint32_t *word = &s->words[reg / 4];
 
+    if (reg == addr) {
+        *word = deposit32(*word, 8 * (addr & 3), 8 * size, value);
+    } else if (addr < 2 * s->alias_step) {
+        *word |= value;
+    } else {
+        *word &= ~value;
+    }
     qemu_log_mask(LOG_UNIMP, "%s: write 0x%04x = 0x%08x (stored, no effect)\n", s->label,
-                  (unsigned)addr, (unsigned)value);
-    s->words[addr / 4] = value;
+                  (unsigned)reg, *word);
     latch_changed(s);
 }
 
@@ -728,8 +748,8 @@ static const MemoryRegionOps latch_ops = {
     .read = latch_read,
     .write = latch_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid = { .min_access_size = 4, .max_access_size = 4, .accepts = latch_accepts },
-    .impl = { .min_access_size = 4, .max_access_size = 4 },
+    .valid = { .min_access_size = 1, .max_access_size = 4, .accepts = latch_accepts },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
 };
 
 static void latch_set_gate(void *opaque, int line, int level)
@@ -741,21 +761,46 @@ static void latch_reset(DeviceState *dev)
 {
     K706WordLatch *s = K706_WORD_LATCH(dev);
 
-    memset(s->words, 0, s->size);
+    memcpy(s->words, s->initial, s->size);
     latch_changed(s);
+}
+
+static bool latch_parse_handoff(K706WordLatch *s, Error **errp)
+{
+    g_auto(GStrv) items = g_strsplit(s->handoff ? s->handoff : "", ":", -1);
+
+    for (unsigned i = 0; items[i] && items[i][0]; i++) {
+        const char *end;
+        unsigned offset, value;
+
+        if (qemu_strtoui(items[i], &end, 0, &offset) || *end != '=' ||
+            qemu_strtoui(end + 1, NULL, 0, &value) || offset >= s->size || offset & 3) {
+            error_setg(errp, "%s: invalid handoff entry '%s'", s->label, items[i]);
+            return false;
+        }
+        s->initial[offset / 4] = value;
+    }
+    return true;
 }
 
 static void latch_realize(DeviceState *dev, Error **errp)
 {
     K706WordLatch *s = K706_WORD_LATCH(dev);
 
-    if (!s->label || !s->size || (s->size & 3)) {
-        error_setg(errp, "k706-word-latch needs a label and a size in words");
+    if (!s->label || !s->size || (s->size & 3) ||
+        (s->alias_step && (s->size > s->alias_step || s->bytes))) {
+        error_setg(errp, "k706-word-latch needs a label and a size in words, "
+                   "no larger than alias-step");
         return;
     }
     s->count = s->size / 4;
     s->words = g_new0(uint32_t, s->count);
-    memory_region_init_io(&s->iomem, OBJECT(dev), &latch_ops, s, s->label, s->size);
+    s->initial = g_new0(uint32_t, s->count);
+    if (!latch_parse_handoff(s, errp)) {
+        return;
+    }
+    memory_region_init_io(&s->iomem, OBJECT(dev), &latch_ops, s, s->label,
+                          s->alias_step ? 3 * s->alias_step : s->size);
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
     qdev_init_gpio_in_named(dev, latch_set_gate, "gate", 1);
 }
@@ -763,6 +808,7 @@ static void latch_realize(DeviceState *dev, Error **errp)
 static void latch_unrealize(DeviceState *dev)
 {
     g_free(K706_WORD_LATCH(dev)->words);
+    g_free(K706_WORD_LATCH(dev)->initial);
 }
 
 static int latch_post_load(void *opaque, int version_id)
@@ -785,7 +831,10 @@ static const VMStateDescription vmstate_latch = {
 
 static const Property latch_properties[] = {
     DEFINE_PROP_STRING("label", K706WordLatch, label),
+    DEFINE_PROP_STRING("handoff", K706WordLatch, handoff),
     DEFINE_PROP_UINT32("size", K706WordLatch, size, 0),
+    DEFINE_PROP_UINT32("alias-step", K706WordLatch, alias_step, 0),
+    DEFINE_PROP_BOOL("bytes", K706WordLatch, bytes, false),
     DEFINE_PROP_BOOL("gated", K706WordLatch, gated, false),
 };
 
@@ -820,6 +869,28 @@ OBJECT_DECLARE_SIMPLE_TYPE(K706Firewall, K706_FIREWALL)
 
 enum { SEGMENT_FIRST, SEGMENT_LAST, SEGMENT_SECURE_READ, SEGMENT_READ = 6,
        SEGMENT_SECURE_WRITE = 10, SEGMENT_WRITE = 14, SEGMENT_LIST = 4 };
+
+/*
+ * Register segments, 16 for each block: the address of a register and those of its bits
+ * that only the secure world may change. From the code of the original TrustOS: it
+ * takes a segment whose address reads all ones as free, frees one by writing ones to
+ * both words, and compares the address that it reads back with the low bits only. So
+ * the address word does not keep the others, and both words are all ones after reset.
+ * With other values TrustOS reports an error that the radio does not have in its logs.
+ */
+#define REGISTER_SEGMENTS       16
+
+static const struct {
+    uint16_t address;
+    uint16_t bits;
+    uint16_t kept;              /* of the address */
+} register_segments[] = {
+    { 0x4030, 0x4070, 0xffff }, /* AON APB */
+    { 0x5058, 0x5098, 0xffff }, /* PMU APB */
+    { 0x6030, 0x6070, 0x3fff }, /* pin registers */
+    { 0x9008, 0x9048, 0xffff }, /* AP APB */
+    { 0xa010, 0xa050, 0xffff }, /* AP AHB */
+};
 
 struct K706Firewall {
     K706WordLatch parent_obj;
@@ -874,6 +945,11 @@ static void firewall_changed(K706WordLatch *latch)
     bool reads = !segment_list_empty(segment, SEGMENT_READ);
     bool writes = !segment_list_empty(segment, SEGMENT_WRITE);
 
+    for (unsigned i = 0; i < ARRAY_SIZE(register_segments); i++) {
+        for (unsigned n = 0; n < REGISTER_SEGMENTS; n++) {
+            latch->words[register_segments[i].address / 4 + n] &= register_segments[i].kept;
+        }
+    }
     if (rule && (reads || writes)) {
         /* Never used by this firmware: which bit is the CPU is not known. */
         qemu_log_mask(LOG_UNIMP, "firewall: DRAM segment open to some masters: not enforced\n");
@@ -895,6 +971,10 @@ static void firewall_reset(DeviceState *dev)
     uint32_t *segment = latch->words + FIREWALL_DRAM_SEGMENT;
 
     memset(latch->words, 0, latch->size);
+    for (unsigned i = 0; i < ARRAY_SIZE(register_segments); i++) {
+        memset(latch->words + register_segments[i].address / 4, 0xff, 4 * REGISTER_SEGMENTS);
+        memset(latch->words + register_segments[i].bits / 4, 0xff, 4 * REGISTER_SEGMENTS);
+    }
     if (s->first <= s->last) {
         segment[SEGMENT_FIRST] = s->first;
         segment[SEGMENT_LAST] = s->last;

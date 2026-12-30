@@ -1,0 +1,40 @@
+From: K706 NEXT Engineering <k706-engineering@localhost.invalid>
+Subject: [PATCH 17/17] hw/sd/sdhci: length of the delay line of the r11p1 controller
+
+The original driver takes the number of phases to try in HS200 and HS400 tuning
+from the low byte of DLL_STS0. It read zero here, so the driver tried one phase
+and gave the card up. The new property "dll-count" gives that byte while the
+delay line is locked. The default stays zero; the K706 machine sets it only for
+the original boot chain, to the value in the kernel logs of the radio. There is
+no electrical timing: every phase works, on the radio a few of them do not.
+
+SPDX-License-Identifier: GPL-2.0-or-later
+---
+diff --git a/hw/sd/sdhci.c b/hw/sd/sdhci.c
+--- a/hw/sd/sdhci.c
++++ b/hw/sd/sdhci.c
+@@ -2178,6 +2178,7 @@
+     uint32_t vendor[SPRD_SDHC_VENDOR_SIZE / 4];
+     uint32_t blkcnt32;
+     uint16_t hcver;
++    uint8_t dll_count;          /* DLL_STS0[7:0] while locked, half the phases */
+     bool sdma_next;             /* next SDMA address written, not yet used */
+     Clock *emmc_2x;             /* optional, derived from external controller */
+ } SPRDSDHCState;
+@@ -2371,7 +2372,7 @@
+     switch (reg) {
+     case SPRD_VND_DLL_STS0:
+         word = (sp->vendor[SPRD_VND_DLL_CFG / 4] & SPRD_DLL_EN) ?
+-               SPRD_DLL_LOCKED : 0;
++               SPRD_DLL_LOCKED | sp->dll_count : 0;
+         break;
+     case SPRD_VND_DLL_STS1:
+         word = 0;
+@@ -2503,6 +2504,7 @@
+ 
+ static const Property sprd_sdhc_properties[] = {
+     DEFINE_PROP_UINT16("hcver", SPRDSDHCState, hcver, 0x0004),
++    DEFINE_PROP_UINT8("dll-count", SPRDSDHCState, dll_count, 0),
+ };
+ 
+ static void sprd_sdhc_class_init(ObjectClass *oc, const void *data)

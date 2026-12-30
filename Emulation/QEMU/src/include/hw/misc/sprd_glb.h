@@ -38,7 +38,16 @@ struct SPRDGlbState {
     /* UMS512 PMU only: power domains of the application CPUs (0: none). */
     uint32_t cpu_domains;
     uint32_t cpu_off;           /* bit n: CPU n is without power */
+    uint32_t cpu_idle;          /* bit n: switched off by itself, an interrupt wakes it */
+    uint32_t cpu_wake;          /* bit n: level of the "cpu-wake" input */
+    QEMUBH *cpu_wake_bh;
     qemu_irq cpu_power[SPRD_GLB_MAX_CPUS];
 };
+
+/*
+ * CPU n executes WFI after asking for the removal of its power. True when the
+ * power controller switches it off now; "cpu-power" rises again when it wakes.
+ */
+bool sprd_glb_cpu_sleep(SPRDGlbState *s, unsigned cpu);
 
 #endif
