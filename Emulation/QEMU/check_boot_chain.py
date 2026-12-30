@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Register-level checks of the devices that -machine k706,chain=on adds.
+"""Register-level checks of K706 boot-chain devices and the opt-in direct clock bench.
 
 No firmware is needed and none is read: QEMU runs with -accel qtest, so no guest instruction is executed,
 and every expected value comes from a public standard, from Python's own library or from the model's
@@ -42,7 +42,7 @@ EXE = None
 class Machine:
     """One QEMU with the qtest accelerator; it connects back to this process over a local socket."""
 
-    def __init__(self, *extra, cpus=2, blocks=None):
+    def __init__(self, *extra, cpus=2, blocks=None, machine='k706,el3=on,chain=on,kernel-entry=0x5700'):
         fuses = {1: 0xFFFF0000}
         fuses.update({24 + index: word for index, word in enumerate(struct.unpack('>8I', UNIQUE_KEY))})
         fuses.update(blocks or {})
@@ -50,7 +50,7 @@ class Machine:
         with socket.create_server(('127.0.0.1', 0)) as server:
             server.settimeout(30)
             port = server.getsockname()[1]
-            argv = [str(EXE), '-machine', 'k706,el3=on,chain=on,kernel-entry=0x5700', '-accel', 'qtest',
+            argv = [str(EXE), '-machine', machine, '-accel', 'qtest',
                     '-cpu', 'cortex-a55', '-smp', str(cpus), '-m', '2048', '-nodefaults', '-no-user-config',
                     '-display', 'none', '-nic', 'none', '-qtest', f'tcp:127.0.0.1:{port}', '-qtest-log', os.devnull,
                     '-d', 'guest_errors', '-global',
@@ -207,6 +207,65 @@ class SecureControl(unittest.TestCase):
             self.assertEqual(0x2730, machine.read(ADI + 0x2C) & 0xFFFF)
 
 
+class MemoryFirewall(unittest.TestCase):
+    """DRAM segment of the firewall. The plain accesses of this test are those of a non-secure master."""
+
+    SML, TRUSTOS, END = 0x94000000, 0x94040000, 0x98000000
+
+    @staticmethod
+    def close_dram(machine, first, last, non_secure=0):
+        """First and last page from 0x80000000, then masters: secure read, read, secure write, write."""
+        segment = FIREWALL + 0xC000
+        for index, word in enumerate((first, last, *[0xFFFFFFFF] * 4, *[non_secure] * 4,
+                                      *[0xFFFFFFFF] * 4, *[non_secure] * 4)):
+            machine.write(segment + 4 * index, word)
+
+    def check_closed(self, machine):
+        for address in (self.SML, self.TRUSTOS, self.END - 4):
+            machine.write(address, 0xFFFFFFFF)
+            self.assertEqual(0, machine.read(address), hex(address))
+            self.assertIn(f'non-secure write to protected DRAM {address:#x} refused', machine.errors())
+            self.assertIn(f'non-secure read of protected DRAM {address:#x} refused', machine.errors())
+        for address in (self.SML - 4, self.END):
+            machine.write(address, 0x706)
+            self.assertEqual(0x706, machine.read(address), hex(address))
+
+    def test_closed_memory_is_left_to_the_secure_world(self):
+        message = bytes(range(256))
+        with Machine() as machine:
+            machine.engine_on()
+            machine.store(self.TRUSTOS, message)
+            self.close_dram(machine, 0x14000, 0x1403F)          # first step of the original SPL: SML only
+            self.assertEqual(message, machine.load(self.TRUSTOS, 256))
+            self.assertEqual(0, machine.read(self.SML))
+            self.close_dram(machine, 0x14000, 0x17FFF)          # then TrustOS too
+            self.check_closed(machine)
+            machine.engine_data(self.TRUSTOS, RAM + 0x20000, 256)
+            self.assertEqual((1, 1), machine.engine(0, 0x20200000, 0x41, 0x00300016, 0, 0))
+            self.assertEqual(hashlib.sha256(message).digest(), machine.load(RAM + 0x20000, 32))
+
+    def test_a_rule_for_single_masters_is_reported_not_guessed(self):
+        with Machine('-d', 'unimp') as machine:
+            self.close_dram(machine, 0x14000, 0x17FFF, non_secure=1)
+            machine.write(self.TRUSTOS, 5)
+            self.assertEqual(5, machine.read(self.TRUSTOS))
+            self.assertIn('open to some masters: not enforced', machine.errors())
+
+    def test_a_direct_start_can_close_the_same_memory(self):
+        with Machine(machine='k706,el3=off,tee-guard=on') as machine:
+            self.check_closed(machine)
+        with Machine(machine='k706,el3=off') as machine:         # the default stays open
+            machine.write(self.TRUSTOS, 5)
+            self.assertEqual(5, machine.read(self.TRUSTOS))
+
+    def test_the_loaders_and_the_direct_guard_exclude_each_other(self):
+        child = subprocess.run([str(EXE), '-machine', 'k706,el3=on,chain=on,kernel-entry=0x5700,tee-guard=on',
+                                '-accel', 'qtest', '-cpu', 'cortex-a55', '-m', '2048', '-nodefaults', '-display', 'none'],
+                               capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(0, child.returncode)
+        self.assertIn('no tee-guard', child.stderr)
+
+
 class Timers(unittest.TestCase):
     def test_one_shot_and_periodic(self):
         with Machine() as machine:
@@ -278,7 +337,10 @@ class Fuses(unittest.TestCase):
             self.assertEqual(0x10, machine.read(EFUSE + 0x1000 + 4 * 7))
             machine.write(EFUSE + 0x54, 5)
             machine.write(EFUSE + 0x4C, 0x8810)
+            machine.write(EFUSE + 0x1000 + 4 * 7, 0x10)                 # already programmed: no change
+            self.assertNotIn('PERMANENT', machine.errors())
             machine.write(EFUSE + 0x1000 + 4 * 7, 0x01)
+            self.assertIn('PERMANENT change of block 7', machine.errors())
             machine.write(EFUSE + 0x1000 + 4 * 7, 0x00)
             self.assertEqual(0x11, machine.read(EFUSE + 0x1000 + 4 * 7))
 
@@ -414,6 +476,41 @@ class DisplayLink(unittest.TestCase):
             self.assertEqual(1, machine.read(DSI + 0x98) & 1)
 
 
+class BinaryPatternInput(unittest.TestCase):
+    """The host monitor builds overlays with write -s. Check the bytes, not just the count."""
+
+    def test_write_from_file(self):
+        size = 106 * 512
+        guard = b'\xa5' * 512
+        plain = (b'K706-TEST-OUTPUT-0123456789-abcdefghijklmno' * size)[:size]
+        cases = {
+            'control': plain,
+            'ctrl-z': plain[:137] + b'\x1a' + plain[138:],
+            'crlf': plain[:101] + b'\r\n' + plain[103:],
+            'all-bytes': bytes(range(256)) * (size // 256),
+            'short-pattern': b'A\x1a\r\n',
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / 'receiver.raw'
+            for label, pattern in cases.items():
+                with self.subTest(pattern=label):
+                    (Path(folder) / 'pattern.bin').write_bytes(pattern)
+                    target.write_bytes(guard + bytes(size) + guard)
+                    command = f'\nqemu-io disk "write -s pattern.bin {len(guard)} {size}"\nquit\n'
+                    result = subprocess.run(
+                        [str(EXE), '-M', 'none', '-nodefaults', '-no-user-config', '-display', 'none',
+                         '-S', '-monitor', 'stdio', '-drive', 'if=none,id=disk,format=raw,file=receiver.raw'],
+                        input=command, cwd=folder, capture_output=True, timeout=30, text=True,
+                        encoding='utf-8', errors='replace')
+                    self.assertEqual(result.returncode, 0, result.stderr[-500:])
+                    self.assertIn(f'wrote {size}/{size} bytes', result.stdout)
+                    expected = guard + pattern * (size // len(pattern)) + guard
+                    actual = target.read_bytes()
+                    self.assertEqual(len(actual), len(expected))
+                    mismatch = next((i for i, (a, b) in enumerate(zip(actual, expected)) if a != b), None)
+                    self.assertIsNone(mismatch, f'first differing byte at file offset {mismatch}')
+
+
 class Storage(unittest.TestCase):
     """eMMC paths used by the original loaders: SDMA with a masked status and the replay-protected partition."""
 
@@ -425,10 +522,16 @@ class Storage(unittest.TestCase):
         self.disk = Path(self.folder.name) / 'disk.img'
         self.rpmb = Path(self.folder.name) / 'rpmb.img'
         self.content = b''.join(bytes([block + 1]) * 512 for block in range(self.BLOCKS))
-        with open(self.disk, 'wb') as stream:
+        size = self.USER + (4 << 30)
+        if sys.platform == 'win32':                 # there truncate() writes 4 GiB of zeros
+            subprocess.run(['fsutil', 'file', 'createnew', str(self.disk), str(size)], check=True, capture_output=True)
+        else:
+            self.disk.touch()
+        with open(self.disk, 'r+b') as stream:
             stream.seek(self.USER)
             stream.write(self.content)
-            stream.truncate(self.USER + (4 << 30))
+            if sys.platform != 'win32':
+                stream.truncate(size)
         self.rpmb.write_bytes(bytes(4 * 1024 * 1024 + 512))
 
     def tearDown(self):
@@ -487,6 +590,61 @@ class Storage(unittest.TestCase):
             self.assertEqual(2, machine.read(SDHC + 0x30) & 0x800A)
             self.assertEqual(self.content[:24 * 512], machine.load(RAM, 24 * 512))
 
+    # JEDEC 84-B51, tuning block for eight data lines, as in Linux drivers/mmc/core/mmc_ops.c.
+    TUNING_BLOCK = bytes.fromhex(
+        'ffff00ffffff0000ffffcccccc33cccccc3333ccccccffffffeeffffffeeeeffffffddffffffddddffffffbbffffffbb'
+        'bbffffff77ffffff7777ff77bbddeeffffffff00ffffff0000ffffcccccc33cccccc3333ccccccffffffeeffffffeeee'
+        'ffffffddffffffddddffffffbbffffffbbbbffffff77ffffff7777ff77bbddee')
+
+    def switch(self, machine, index, value):
+        self.send(machine, 6, 3 << 24 | index << 16 | value << 8 | 1, 0x1B)
+
+    def ext_csd(self, machine):
+        self.assertEqual(2, self.transfer(machine, 8, RAM, 1, 0x11) & 0x8002)
+        return machine.load(RAM, 512)
+
+    def test_the_card_of_the_radio(self):
+        with self.machine() as machine:
+            self.start_card(machine)
+            registers = self.ext_csd(machine)
+            self.assertEqual(8, registers[192])                         # eMMC 5.1
+            self.assertEqual(0x57, registers[196])                      # up to HS400 at 1.8 V
+            self.assertEqual(1024, int.from_bytes(registers[249:253], 'little'))    # write cache, Kbit
+            self.assertEqual(0x1F, registers[167])                      # old data survives an interrupted write
+            self.assertEqual(16 << 20, registers[221] * registers[224] * (512 << 10))   # write protection group
+            self.assertEqual((0, 0, 1), (registers[171], registers[173], registers[162]))
+
+            machine.write(SDHC + 0x30, 0xFFFFFFFF)                      # no HS200 yet: no tuning block
+            self.send(machine, 21, 0, 0x3A, 0x11)
+            self.assertTrue(machine.read(SDHC + 0x30) & 0x8000)
+
+    def test_tuning_block_in_hs200(self):
+        with self.machine() as machine:
+            self.start_card(machine)
+            self.switch(machine, 183, 2)
+            self.switch(machine, 185, 2)
+            machine.write(SDHC + 0x28, 0x20, 'b')
+            machine.write(SDHC + 0x58, RAM)
+            machine.write(SDHC + 0x5C, 0)
+            machine.write(SDHC + 0x04, 7 << 12 | 128, 'w')
+            machine.write(SDHC + 0x00, 1)
+            self.assertEqual(2, self.send(machine, 21, 0, 0x3A, 0x11) & 0x8002)
+            self.assertEqual(self.TUNING_BLOCK, machine.load(RAM, 128))
+
+    def test_permanent_changes_are_reported(self):
+        with self.machine() as machine:
+            self.start_card(machine)
+            self.switch(machine, 179, 0x08)                             # boot partition: can be set back
+            self.switch(machine, 32, 1)                                 # cache flush: write only
+            self.assertEqual(0, self.ext_csd(machine)[32])
+            self.assertNotIn('PERMANENT', machine.errors())
+            self.switch(machine, 173, 0x04)                             # permanent protection of the SPL
+            self.assertIn('PERMANENT change of EXT_CSD[173] 0x00 -> 0x04', machine.errors())
+            self.assertNotIn('RPMB key', machine.errors())
+            self.send(machine, 6, 0x03B30300, 0x1B)
+            self.rpmb_write(machine, bytes(196) + self.KEY + bytes(282) + struct.pack('>H', 1))
+            self.assertIn('PERMANENT change of the RPMB key', machine.errors())
+
     KEY = bytes(range(1, 33))
 
     def frame(self, request, data=b'', address=0, counter=0, nonce=b'', key=None):
@@ -542,6 +700,183 @@ class Storage(unittest.TestCase):
             self.assertEqual(self.content, stream.read(len(self.content)))
 
 
+class DirectEmmcClock(unittest.TestCase):
+    """Direct K706 lab only. No boot firmware, kernel, card or real storage."""
+
+    PROFILE = 'k706,el3=off,gic-version=3,ap-apb=on,emmc-clocks=on'
+    PLL = 0x323C0000
+    MUX = 0x20200090
+    UART_CFG = 0x20200028
+    GATE = 1 << 25
+    LOCK = 1 << 18
+    CLKCON = SDHC + 0x2C
+    SETTLE_NS = 240_000
+
+    def stable(self, m):
+        return bool(m.read(self.CLKCON, 'w') & 2)
+
+    def select_rpll(self, m):
+        m.write(self.MUX, 4)
+        m.write(AP_APB + SET, self.GATE)
+        m.write(self.CLKCON, 1, 'w')
+
+    def test_unconnected_preserves_direct_controller(self):
+        with Machine(machine='k706,el3=off') as m:
+            m.write(self.CLKCON, 1, 'w')
+            self.assertTrue(self.stable(m))
+            m.write(self.CLKCON, 0, 'w')
+            self.assertFalse(self.stable(m))
+
+    def test_defaults_and_read_only_lock(self):
+        with Machine(machine=self.PROFILE) as m:
+            self.assertEqual(m.read(self.MUX), 3)
+            self.assertEqual(m.read(self.PLL + 4), 30 << 23)
+            self.assertEqual(m.read(self.PLL + 8), 1 << 13)
+            self.assertEqual(m.read(AP_APB), 1 << 15)
+            self.select_rpll(m)
+            ctrl = m.read(self.PLL)
+            self.assertEqual(ctrl & self.LOCK, 0)
+            m.write(self.PLL, ctrl | self.LOCK)
+            m.write(self.CLKCON, 7, 'w')
+            m.step(self.SETTLE_NS - 1)
+            self.assertFalse(m.read(self.PLL) & self.LOCK)
+            self.assertFalse(self.stable(m))
+            m.step(1)
+            self.assertTrue(m.read(self.PLL) & self.LOCK)
+            self.assertTrue(self.stable(m))
+
+    def test_gate_and_mux_qualify_all_clock_control_widths(self):
+        with Machine(machine=self.PROFILE) as m:
+            m.step(self.SETTLE_NS)
+            for width in ('b', 'w', 'l'):
+                with self.subTest(width=width):
+                    m.write(self.MUX, 4)
+                    m.write(AP_APB + CLEAR, self.GATE)
+                    m.write(self.CLKCON, 7, width)
+                    self.assertFalse(self.stable(m))
+                    m.write(AP_APB + SET, self.GATE)
+                    self.assertTrue(self.stable(m))
+                    for source in (0, 2, 3, 5):
+                        m.write(self.MUX, source)
+                        self.assertFalse(self.stable(m))
+                    m.write(self.MUX, 1)
+                    self.assertTrue(self.stable(m))
+                    m.write(self.CLKCON, 0, width)
+                    self.assertFalse(self.stable(m))
+                    self.assertEqual(m.read(AP_APB), (1 << 15) | self.GATE)
+
+    def test_invalid_feedback_and_reacquisition(self):
+        with Machine(machine=self.PROFILE) as m:
+            self.select_rpll(m)
+            m.step(self.SETTLE_NS)
+            self.assertTrue(self.stable(m))
+            for n in (0, 28, 62, 127):
+                m.write(self.PLL + 4, n << 23)
+                m.step(2 * self.SETTLE_NS)
+                self.assertFalse(m.read(self.PLL) & self.LOCK)
+                self.assertFalse(self.stable(m))
+            m.write(self.PLL + 4, 31 << 23)
+            m.step(self.SETTLE_NS - 1)
+            self.assertFalse(self.stable(m))
+            m.write(self.PLL + 4, 30 << 23)
+            m.step(1)
+            self.assertFalse(self.stable(m))
+            m.step(self.SETTLE_NS - 1)
+            self.assertTrue(self.stable(m))
+
+    def test_integer_fractional_and_postdivider(self):
+        with Machine('-d', 'guest_errors,unimp', machine=self.PROFILE) as m:
+            self.select_rpll(m)
+            m.step(self.SETTLE_NS)
+            m.write(self.PLL + 4, (30 << 23) | (1 << 22))
+            m.step(self.SETTLE_NS)
+            m.write(self.PLL + 8, 0)
+            m.step(self.SETTLE_NS)
+            m.write(self.PLL, 4 << 5)
+            m.step(self.SETTLE_NS)
+            self.assertTrue(self.stable(m))
+            logs = m.errors()
+            for expected in (390_000_000, 396_500_000, 793_000_000, 1_040_000_000):
+                self.assertIn(f'out={expected} Hz', logs)
+
+    def test_unsupported_fields_and_uart_dividers(self):
+        with Machine('-d', 'guest_errors,unimp', machine=self.PROFILE) as m:
+            self.select_rpll(m)
+            m.step(self.SETTLE_NS)
+            m.write(self.MUX, 6)
+            m.write(self.PLL + 4, 0x80000000)
+            self.assertEqual(m.read(self.MUX), 4)
+            self.assertEqual(m.read(self.PLL + 4), 30 << 23)
+            self.assertTrue(self.stable(m))
+            for i, div in enumerate((2, 4, 8)):
+                reg = self.UART_CFG + 4 * i
+                m.write(reg, (div - 1) << 8)
+                m.write(reg, 2)  # TWPLL not implemented, do not alias it to 26 MHz
+                self.assertEqual(m.read(reg), (div - 1) << 8)
+            self.assertTrue(self.stable(m))
+            logs = m.errors()
+            self.assertIn('invalid selector', logs)
+            self.assertIn('unmodelled field', logs)
+            for rate in (13_000_000, 6_500_000, 3_250_000):
+                self.assertIn(f'UART: AP clock {rate} Hz', logs)
+
+    def test_move_with_a_pending_lock(self):
+        # Only disposable, firmware-free QEMU processes and loopback sockets.
+        with socket.create_server(('127.0.0.1', 0)) as probe:
+            incoming = f'tcp:127.0.0.1:{probe.getsockname()[1]}'
+        with socket.create_server(('127.0.0.1', 0)) as server:
+            server.settimeout(20)
+            monitor = f'tcp:127.0.0.1:{server.getsockname()[1]}'
+            with Machine('-incoming', incoming, machine=self.PROFILE) as target, \
+                    Machine('-monitor', monitor, machine=self.PROFILE) as source:
+                link, _ = server.accept()
+                with link:
+                    self.select_rpll(source)
+                    source.step(self.SETTLE_NS)
+                    self.assertTrue(self.stable(source))
+                    source.write(self.UART_CFG + 4, 0x300)
+                    source.write(self.PLL + 4, 31 << 23)
+                    source.step(100_000)
+                    self.assertFalse(self.stable(source))
+                    link.settimeout(20)
+                    link.sendall(f'migrate {incoming}\n'.encode())
+                    answer = b''
+                    for _ in range(1000):
+                        link.sendall(b'info migrate\n')
+                        packet = link.recv(65536)
+                        self.assertTrue(packet, 'monitor closed during migration')
+                        answer = (answer + packet)[-65536:]
+                        self.assertNotIn(b'failed', answer)
+                        if b'completed' in answer:
+                            break
+                    else:
+                        self.fail('migration did not finish')
+                self.assertEqual(target.read(self.MUX), 4)
+                self.assertEqual(target.read(self.UART_CFG + 4), 0x300)
+                self.assertEqual(target.read(self.PLL + 4), 31 << 23)
+                self.assertTrue(target.read(AP_APB) & self.GATE)
+                self.assertFalse(self.stable(target))
+                target.step(self.SETTLE_NS - 100_000 - 1)
+                self.assertFalse(target.read(self.PLL) & self.LOCK)
+                self.assertFalse(self.stable(target))
+                target.step(1)
+                self.assertTrue(target.read(self.PLL) & self.LOCK)
+                self.assertTrue(self.stable(target))
+                target.write(AP_APB + CLEAR, self.GATE)
+                self.assertFalse(self.stable(target))
+
+    def test_reject_incompatible_profiles(self):
+        for options in ('el3=off', 'el3=on,ap-apb=on,chain=on',
+                        'el3=off,ap-apb=on,gic-version=2', 'el3=off,ap-apb=on,v3-regs=on'):
+            with self.subTest(options=options):
+                p = subprocess.run([str(EXE), '-accel', 'tcg', '-machine',
+                                    'k706,emmc-clocks=on,' + options,
+                                    '-nodefaults', '-display', 'none', '-S', '-m', '2048'],
+                                   timeout=15, capture_output=True, text=True)
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn('emmc-clocks requires', p.stderr)
+
+
 class SavedState(unittest.TestCase):
     def test_devices_move_to_a_second_process(self):
         with socket.create_server(('127.0.0.1', 0)) as probe:
@@ -552,6 +887,7 @@ class SavedState(unittest.TestCase):
             with Machine('-incoming', incoming) as target, Machine('-monitor', monitor) as source:
                 link, _ = server.accept()
                 source.write(AON_SEC + 0x44, 0x24000000)
+                MemoryFirewall.close_dram(source, 0x14000, 0x17FFF)
                 source.write(FIREWALL + 0x40, 0xA5A5)
                 source.write(AON_APB + 0x134, 0x21)
                 source.write(PMU + 0x7E0, 1 << 25)
@@ -574,6 +910,8 @@ class SavedState(unittest.TestCase):
                 for address, value in ((AON_SEC + 0x44, 0x24000000), (FIREWALL + 0x40, 0xA5A5), (AON_APB + 0x134, 0x61),
                                        (PMU + 0x7E0, 1 << 25), (0x70300020, 0x00100020)):
                     self.assertEqual(value, target.read(address), hex(address))
+                target.read(MemoryFirewall.TRUSTOS)
+                self.assertIn('protected DRAM 0x94040000 refused', target.errors())
                 self.assertEqual((1, 1), target.engine(0, 0x20200000, 0x41, 0x00300014, RAM + 0x21000, 0))
                 self.assertEqual(hashlib.sha256(message).digest(), target.load(RAM + 0x20000, 32))
 

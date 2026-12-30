@@ -1579,7 +1579,7 @@ static const TypeInfo aon_gate_info = {
 };
 
 /* SharkL5Pro AP APB: EB[31:0], RST[22:0], 32-bit transactions.
- * UARTs are wired. Other fields store state only, not peripheral models.
+ * UARTs, selected I2C and CE, and the optional eMMC clock use actual lines.
  * The zero handoff and errors on unmodelled accesses are lab policy.
  */
 #define TYPE_K706_AP_APB "k706-ap-apb"
@@ -1596,6 +1596,7 @@ struct K706ApApb {
     qemu_irq i2c0_control[2];
     qemu_irq i2c4_control[2];
     qemu_irq ce_control[2];
+    qemu_irq emmc_eb;         /* bit 25: optional direct-clock model */
 };
 
 #define AP_RST_MASK 0x007fffffU
@@ -1609,6 +1610,7 @@ static void ap_apb_sync(K706ApApb *s)
     /* CE_SEC_EB and CE_SEC_SOFT_RST */
     qemu_set_irq(s->ce_control[1], (s->rst >> 20) & 1);
     qemu_set_irq(s->ce_control[0], (s->eb >> 30) & 1);
+    qemu_set_irq(s->emmc_eb, (s->eb >> 25) & 1);
     for (int port = 0; port < 3; port++) {
         qemu_set_irq(s->uart_reset[port], (s->rst >> (13 + port)) & 1);
         qemu_set_irq(s->uart_gate[port], (s->eb >> (14 + port)) & 1);
@@ -1705,6 +1707,7 @@ static void ap_apb_init(Object *obj)
     qdev_init_gpio_out_named(DEVICE(obj), s->i2c0_control, "i2c0-control", 2);
     qdev_init_gpio_out_named(DEVICE(obj), s->i2c4_control, "i2c4-control", 2);
     qdev_init_gpio_out_named(DEVICE(obj), s->ce_control, "ce-control", 2);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->emmc_eb, "emmc-eb", 1);
     qdev_init_gpio_out_named(DEVICE(obj), s->uart_gate, "uart-gate", 3);
     qdev_init_gpio_out_named(DEVICE(obj), s->uart_reset, "uart-reset", 3);
 }

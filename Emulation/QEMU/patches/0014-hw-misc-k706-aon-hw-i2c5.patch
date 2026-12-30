@@ -1,0 +1,20 @@
+From: K706 NEXT Engineering <k706-engineering@localhost.invalid>
+Subject: [PATCH 14/14] hw/misc: build the always-on hardware I2C channel of the K706
+
+Adds sprd_hw_i2c.c to the machine. The device is created only with the machine
+property hw-i2c5=on; nothing else changes. Applies on top of patch 0013, which
+changes the line above.
+
+SPDX-License-Identifier: GPL-2.0-or-later
+---
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -97,6 +97,7 @@
+ ))
+ system_ss.add(when: 'CONFIG_SLAVIO', if_true: files('slavio_misc.c'))
+ system_ss.add(when: 'CONFIG_K706', if_true: files('sprd_glb.c', 'sprd_i2c.c', 'k706_emmc_clock.c'))
++system_ss.add(when: 'CONFIG_K706', if_true: files('sprd_hw_i2c.c'))
+ system_ss.add(when: 'CONFIG_K706', if_true: files('k706_scout.c', 'sprd_adi.c', 'sprd_ce.c', 'sprd_secure.c'))
+ system_ss.add(when: 'CONFIG_ZYNQ', if_true: files('zynq_slcr.c'))
+ system_ss.add(when: 'CONFIG_XLNX_ZYNQ_DDRC', if_true: files('xlnx-zynq-ddrc.c'))

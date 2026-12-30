@@ -1,0 +1,290 @@
+From: K706 NEXT Engineering <k706-engineering@localhost.invalid>
+Subject: [PATCH 11/11] hw/sd: the eMMC of the K706 (k706-card=on)
+
+The model declared a plain eMMC 4.3 card. With k706-card=on it presents the CSD
+and the EXT_CSD properties read on the radio (SCA128: HS400, 128 KiB write
+cache, reliable writes, 16 MiB write protection groups) and answers CMD21, so
+the original kernel follows the same path. Serial number, firmware version and
+health bytes are not included. What the real card keeps for ever (one-time
+EXT_CSD fields, permanent write protection, the RPMB key) is carried out and
+reported in the log as PERMANENT: a test that causes one of these changes must
+not be repeated on the radio. Off by default: earlier profiles are unchanged.
+
+SPDX-License-Identifier: GPL-2.0-or-later
+---
+diff --git a/hw/sd/sd.c b/hw/sd/sd.c
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -168,6 +168,7 @@
+     BlockBackend *rpmb_blk;     /* K706 NEXT: RPMB outside the main image */
+     BlockBackend *blk;
+     uint8_t boot_config;
++    bool k706_card;             /* registers of the card soldered in the K706 */
+ 
+     const SDProto *proto;
+ 
+@@ -502,6 +503,13 @@
+     sd->cid[9] = PRV;       /* Fake product revision (PRV) */
+     stl_be_p(&sd->cid[10], 0xdeadbeef); /* Fake serial number (PSN) */
+     sd->cid[14] = (MDT_MON << 4) | (MDT_YR - 1997); /* Manufacture date (MDT) */
++    if (sd->k706_card) {
++        /* Maker, OEM and product name of the part; serial number and date stay fake. */
++        sd->cid[0] = 0xdf;
++        stw_be_p(&sd->cid[1], 0x0118);
++        memcpy(&sd->cid[3], "SCA128", 6);
++        sd->cid[9] = 0x10;
++    }
+     sd->cid[15] = (sd_crc7(sd->cid, 15) << 1) | 1;
+ }
+ 
+@@ -517,6 +525,63 @@
+     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfc, 0xfe,
+ };
++
++/*
++ * K706 NEXT: what the eMMC of the radio (SCA128, 128 GB) says about itself, from
++ * the EXT_CSD and CSD read on the head unit. Firmware version, health and vendor
++ * bytes are left out. The timing modes, cache, HPI, background operations and
++ * command queue are declared as the part does; HS200/HS400 have no timing here,
++ * a cache flush reaches the image file, the command queue has no commands.
++ */
++static const uint8_t k706_card_csd[15] = {
++    0xd0, 0x27, 0x01, 0x32, 0x0f, 0x59, 0x03, 0xff,
++    0xff, 0xff, 0xff, 0xff, 0x8a, 0x40, 0x40,
++};
++
++static const struct {
++    uint16_t index;
++    uint8_t value;
++} k706_card_ext_csd[] = {
++    { 16, 0x3b },               /* SECURE_REMOVAL_TYPE */
++    { 17, 0x01 },               /* PRODUCT_STATE_AWARENESS_ENABLEMENT */
++    { EXT_CSD_INI_TIMEOUT_EMU, 0x0a },
++    { EXT_CSD_NATIVE_SECTOR_SIZE, 0x01 },
++    { EXT_CSD_PROGRAM_CID_CSD_DDR_SUPPORT, 0x01 },
++    { EXT_CSD_MAX_ENH_SIZE_MULT, 0xb4 }, { EXT_CSD_MAX_ENH_SIZE_MULT + 1, 0x09 },
++    { EXT_CSD_RST_N_FUNCTION, 0x01 },       /* reset pin enabled for good */
++    { EXT_CSD_WR_REL_PARAM, 0x15 },
++    { EXT_CSD_WR_REL_SET, 0x1f },           /* old data survives an interrupted write */
++    { EXT_CSD_STROBE_SUPPORT, 0x01 },
++    { EXT_CSD_REV, 0x08 },
++    { EXT_CSD_CARD_TYPE, 0x57 },            /* HS26, HS52, DDR52, HS200, HS400 */
++    { EXT_CSD_DRIVER_STRENGTH, 0x1f },
++    { EXT_CSD_OUT_OF_INTERRUPT_TIME, 0x0a }, { EXT_CSD_PART_SWITCH_TIME, 0x0a },
++    { 205, 0 }, { 206, 0 }, { 207, 0 }, { 208, 0 }, { 209, 0 }, { 210, 0 },
++    { 216, 0x0c },              /* SLEEP_NOTIFICATION_TIME */
++    { EXT_CSD_S_A_TIMEOUT, 0x12 }, { 218, 0x17 },
++    { EXT_CSD_S_C_VCCQ, 0x07 }, { EXT_CSD_S_C_VCC, 0x07 },
++    { EXT_CSD_HC_WP_GRP_SIZE, 0x20 },       /* 16 MiB */
++    { EXT_CSD_REL_WR_SEC_C, 0x10 }, { EXT_CSD_ERASE_TIMEOUT_MULT, 0x02 },
++    { EXT_CSD_ACC_SIZE, 0x06 }, { EXT_CSD_BOOT_INFO, 0x07 },
++    { 229, 0x0a }, { 230, 0x32 }, { 231, 0x55 }, { 232, 0x02 },  /* secure erase, trim */
++    { 240, 0x01 }, { 241, 0x0a }, { 247, 0x64 }, { 248, 0x10 },
++    { 250, 0x04 },              /* CACHE_SIZE: 1024 Kbit */
++    { 264, 0x07 }, { 265, 0x40 }, { 266, 0x40 },
++    { 267, 0x01 }, { 268, 0x01 }, { 269, 0x01 },    /* no wear */
++    { 307, 0x1f }, { 308, 0x01 },   /* command queue */
++    { 486, 0x01 }, { 491, 0x17 }, { 493, 0x01 }, { 494, 0x03 }, { 495, 0x01 },
++    { 496, 0x78 }, { 499, 0x01 }, { 500, 0x20 }, { 501, 0x20 },
++    { 502, 0x01 }, { 503, 0x01 },   /* background operations, HPI with CMD13 */
++};
++
++/* Changes that the real card keeps for ever: a test that causes one must not go to the radio. */
++static void k706_card_permanent(SDState *sd, const char *what)
++{
++    if (sd->k706_card) {
++        qemu_log_mask(LOG_GUEST_ERROR, "emmc: PERMANENT change of %s: "
++                      "it cannot be undone on the real card\n", what);
++    }
++}
+ 
+ static void emmc_set_ext_csd(SDState *sd, uint64_t size)
+ {
+@@ -550,6 +615,12 @@
+     sd->ext_csd[EXT_CSD_RPMB_MULT] = sd->rpmb_part_size / (128 * KiB);
+     sd->ext_csd[EXT_CSD_PARTITION_SUPPORT] = 0b111;
+ 
++    if (sd->k706_card) {
++        for (unsigned i = 0; i < ARRAY_SIZE(k706_card_ext_csd); i++) {
++            sd->ext_csd[k706_card_ext_csd[i].index] = k706_card_ext_csd[i].value;
++        }
++    }
++
+     /* Mode segment (RW) */
+     sd->ext_csd[EXT_CSD_PART_CONFIG] = sd->boot_config;
+ }
+@@ -589,6 +660,9 @@
+     sd->csd[13] = 0x20 |    /* Max. write data block length */
+         ((hwblock_shift << 6) & 0xc0);
+     sd->csd[14] = 0x00;
++    if (sd->k706_card) {
++        memcpy(sd->csd, k706_card_csd, sizeof(k706_card_csd));
++    }
+     sd->csd[15] = (sd_crc7(sd->csd, 15) << 1) | 1;
+     emmc_set_ext_csd(sd, size);
+ }
+@@ -755,6 +829,18 @@
+     0xbb, 0xff, 0xf7, 0xff,     0xf7, 0x7f, 0x7b, 0xde
+ };
+ 
++/* JEDEC 84-B51 tuning block for four data lines, the same table as in Linux. */
++static const uint8_t emmc_tuning_block_pattern4[64] = {
++    0xff, 0x0f, 0xff, 0x00, 0xff, 0xcc, 0xc3, 0xcc,
++    0xc3, 0x3c, 0xcc, 0xff, 0xfe, 0xff, 0xfe, 0xef,
++    0xff, 0xdf, 0xff, 0xdd, 0xff, 0xfb, 0xff, 0xfb,
++    0xbf, 0xff, 0x7f, 0xff, 0x77, 0xf7, 0xbd, 0xef,
++    0xff, 0xf0, 0xff, 0xf0, 0x0f, 0xfc, 0xcc, 0x3c,
++    0xcc, 0x33, 0xcc, 0xcf, 0xff, 0xef, 0xff, 0xee,
++    0xff, 0xfd, 0xff, 0xfd, 0xdf, 0xff, 0xbf, 0xff,
++    0xbb, 0xff, 0xf7, 0xff, 0xf7, 0x7f, 0x7b, 0xde,
++};
++
+ static int sd_req_crc_validate(SDRequest *req)
+ {
+     uint8_t buffer[5];
+@@ -1424,6 +1510,7 @@
+         memcpy(sd->rpmb.key, frame->key_mac, sizeof(sd->rpmb.key));
+         sd->rpmb.key_set = 1;
+         sd_rpmb_store_state(sd);
++        k706_card_permanent(sd, "the RPMB key");
+         break;
+     case RPMB_REQ_READ_WRITE_COUNTER:
+         stl_be_p(&sd->rpmb.result.write_counter, sd->rpmb.write_counter);
+@@ -1577,6 +1664,35 @@
+     EXT_CSD_ACCESS_MODE_CLEAR_BITS  = 2,
+     EXT_CSD_ACCESS_MODE_WRITE_BYTE  = 3
+ };
++
++/*
++ * Fields of the mode segment that the real card stores for ever, or whose permanent
++ * bits it does: a write that changes one of them cannot be undone on the radio.
++ */
++static uint8_t emmc_permanent_bits(uint8_t index)
++{
++    switch (index) {
++    case EXT_CSD_BOOT_WP:
++        return 0x3c;            /* permanent write protection and its locks */
++    case EXT_CSD_USER_WP:
++        return 0xd4;            /* permanent protection, password locks */
++    case EXT_CSD_BOOT_CONFIG_PROT:
++        return 0x10;
++    case EXT_CSD_RST_N_FUNCTION:
++        return 0x03;
++    case EXT_CSD_BKOPS_EN:
++        return 0x01;
++    case EXT_CSD_WR_REL_SET:
++        return 0x1f;
++    case EXT_CSD_USE_NATIVE_SECTOR:
++    case EXT_CSD_SEC_BAD_BLK_MGMNT:
++    case EXT_CSD_PARTITION_SETTING_COMPLETED:
++    case EXT_CSD_PARTITION_ATTRIBUTE:
++        return 0xff;
++    default:                    /* enhanced area, general purpose partitions */
++        return index >= 136 && index < EXT_CSD_PARTITION_SETTING_COMPLETED ? 0xff : 0;
++    }
++}
+ 
+ static void emmc_function_switch(SDState *sd, uint32_t arg)
+ {
+@@ -1622,6 +1738,29 @@
+     }
+ 
+     trace_sdcard_ext_csd_update(index, sd->ext_csd[index], b);
++    if (sd->k706_card) {
++        uint8_t lost = (b ^ sd->ext_csd[index]) & emmc_permanent_bits(index);
++
++        if (lost) {
++            g_autofree char *what = g_strdup_printf("EXT_CSD[%u] 0x%02x -> 0x%02x",
++                                                    index, sd->ext_csd[index], b);
++
++            k706_card_permanent(sd, what);
++        }
++        switch (index) {
++        case EXT_CSD_FLUSH_CACHE:
++        case 31:                /* BARRIER_CTRL */
++            if (value) {
++                blk_flush(sd->blk);
++            }
++            b = 0;
++            break;
++        case EXT_CSD_BKOPS_START:
++        case EXT_CSD_SANITIZE_START:
++            b = 0;              /* write only: the operation has ended */
++            break;
++        }
++    }
+     sd->ext_csd[index] = b;
+ }
+ 
+@@ -2180,6 +2319,29 @@
+     return sd_cmd_to_sendingdata(sd, req, 0,
+                                  sd_tuning_block_pattern4,
+                                  sizeof(sd_tuning_block_pattern4));
++}
++
++/* CMD21: JEDEC 84-B51 6.6.5, one pattern for four and one for eight data lines */
++static sd_rsp_type_t emmc_cmd_SEND_TUNING_BLOCK(SDState *sd, SDRequest req)
++{
++    unsigned lines = sd->ext_csd[EXT_CSD_BUS_WIDTH] & 0xf;
++    uint8_t pattern8[128];
++
++    if (!sd->k706_card || sd->ext_csd[EXT_CSD_HS_TIMING] % 16 != 2) {
++        return sd_cmd_illegal(sd, req);
++    }
++    if (lines != 2) {
++        return sd_cmd_to_sendingdata(sd, req, 0, emmc_tuning_block_pattern4,
++                                     sizeof(emmc_tuning_block_pattern4));
++    }
++    /* Each half byte of the short pattern goes out on both halves of the bus. */
++    for (unsigned i = 0; i < sizeof(pattern8); i++) {
++        uint8_t byte = emmc_tuning_block_pattern4[i / 2];
++        uint8_t nibble = i % 2 ? byte & 0xf : byte >> 4;
++
++        pattern8[i] = nibble << 4 | nibble;
++    }
++    return sd_cmd_to_sendingdata(sd, req, 0, pattern8, sizeof(pattern8));
+ }
+ 
+ /* CMD23 */
+@@ -2967,11 +3129,15 @@
+             if (sd->csd[14] & ~sd->data[14] & 0x60)
+                 sd->card_status |= CID_CSD_OVERWRITE;
+ 
+-            if (!(sd->card_status & CID_CSD_OVERWRITE))
++            if (!(sd->card_status & CID_CSD_OVERWRITE)) {
++                if (sd->data[14] & ~sd->csd[14] & 0x60) {
++                    k706_card_permanent(sd, "the CSD copy or write protection bit");
++                }
+                 for (i = 0; i < sizeof(sd->csd); i ++) {
+                     sd->csd[i] |= sd_csd_rw_mask[i];
+                     sd->csd[i] &= sd->data[i];
+                 }
++            }
+             /* Bzzzzzzztt .... Operation complete.  */
+             sd->state = sd_transfer_state;
+         }
+@@ -3038,6 +3204,7 @@
+     case 13: /* ACMD13: SD_STATUS */
+     case 17: /* CMD17:  READ_SINGLE_BLOCK */
+     case 19: /* CMD19:  SEND_TUNING_BLOCK (SD) */
++    case 21: /* CMD21:  SEND_TUNING_BLOCK (eMMC) */
+     case 22: /* ACMD22: SEND_NUM_WR_BLOCKS */
+     case 30: /* CMD30:  SEND_WRITE_PROT */
+     case 51: /* ACMD51: SEND_SCR */
+@@ -3233,6 +3400,7 @@
+         [17] = {2,  sd_adtc, "READ_SINGLE_BLOCK", sd_cmd_READ_SINGLE_BLOCK},
+         [19] = {0,  sd_adtc, "BUSTEST_W", sd_cmd_unimplemented},
+         [20] = {3,  sd_adtc, "WRITE_DAT_UNTIL_STOP", sd_cmd_unimplemented},
++        [21] = {2,  sd_adtc, "SEND_TUNING_BLOCK", emmc_cmd_SEND_TUNING_BLOCK},
+         [23] = {2,  sd_ac,   "SET_BLOCK_COUNT", sd_cmd_SET_BLOCK_COUNT},
+         [24] = {4,  sd_adtc, "WRITE_SINGLE_BLOCK", sd_cmd_WRITE_SINGLE_BLOCK},
+         [26] = {4,  sd_adtc, "PROGRAM_CID", emmc_cmd_PROGRAM_CID},
+@@ -3414,6 +3582,7 @@
+ static const Property emmc_properties[] = {
+     DEFINE_PROP_UINT64("boot-partition-size", SDState, boot_part_size, 0),
+     DEFINE_PROP_UINT8("boot-config", SDState, boot_config, 0x0),
++    DEFINE_PROP_BOOL("k706-card", SDState, k706_card, false),
+     DEFINE_PROP_UINT64("rpmb-partition-size", SDState, rpmb_part_size, 0),
+     DEFINE_PROP_STRING("auth-key", SDState, preset_auth_key),
+     DEFINE_PROP_DRIVE("rpmb-drive", SDState, rpmb_blk),

@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0
+# External module; requires the matching ACK 6.12 source and configured output.
+obj-m := k706_clock.o
+ccflags-y += -I$(srctree)/drivers/clk/sprd

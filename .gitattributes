@@ -17,3 +17,5 @@ meson.build text eol=lf
 *.ps1 text eol=lf
 *.sh text eol=lf
 /Emulation/QEMU/pi4/start-radio text eol=lf
+/Emulation/QEMU/pi4/watch-k605 text eol=lf
+/Kernel/k706-emmc-clock/Kbuild text eol=lf

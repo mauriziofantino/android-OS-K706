@@ -50,7 +50,9 @@ tree (~30 min on the lab PC); a source change rebuilds one file and relinks (~30
 | `src/hw/misc/sprd_glb.c` | UNISOC global register block (`sprd-glb`): PMU APB `0x327e0000` with the MM power-domain rule, MM AHB `0x62200000` | 32-bit storage with SET (+0x1000) and CLR (+0x2000) aliases; a power-domain state field follows its force-shutdown bit; first access to any other register is logged (`LOG_UNIMP`, `mmio.log`); the register file is migrated |
 | `src/hw/misc/sprd_adi.c` | ADI controller at `0x32100000` with the SC2730 PMIC: watchdog and reboot mode, polled eFuse, write protection, crystal straps, model number (`pmic-reset=on` or `chain=on`) | Other PMIC registers are storage; no regulators, ADC, RTC or fuel gauge |
 | `src/hw/misc/sprd_i2c.c` | I2C0 and I2C4, polling master (`i2c0=on`, `i2c4=on`) | No DMA, no electrical behaviour; devices answer only if they are modelled |
-| `src/hw/misc/sprd_ce.c`, `sprd_secure.c` | `chain=on` only: cryptographic engine, secure fuses, secure AON registers, timers, firewall and clock registers used by the original SPL, SML and TrustOS | Results are calculated; unknown commands are never reported as done; firewall and clocks only keep what was written |
+| `src/hw/misc/sprd_ce.c`, `sprd_secure.c` | `chain=on` only: cryptographic engine, secure fuses, secure AON registers, timers, firewall and clock registers used by the original SPL, SML and TrustOS. `tee-guard=on` closes the same DRAM for a direct kernel start | Results are calculated; unknown commands are never reported as done. The DRAM segment of the firewall is enforced (a refused access is a bus error, an assumption); its other rules and the clocks only keep what was written. A blown fuse is logged as `PERMANENT` |
+| `src/hw/misc/k706_emmc_clock.c` | `emmc-clocks=on`, direct Linux laboratory only: RPLL, eMMC clock selector and UART dividers | Rates follow the public driver; the lock delay is an assumption and no electrical clock exists |
+| `src/hw/misc/sprd_hw_i2c.c` | `hw-i2c5=on`, direct Linux laboratory only: always-on hardware I2C channel 5 | One target, which only gives the two identification nibbles seen in the radio's logs; no voltage control |
 | `src/hw/misc/k706_scout.c` | `chain=on,scout=on`: logs unknown accesses instead of faulting | Survey tool; its runs are not evidence |
 | `tools/k706-windres.py` | Build helper for `windres` below paths with spaces | Build only |
 | `patches/0000-…` | configure: venv interpreter and meson in 8.3 mixed form | Build only |
@@ -64,6 +66,10 @@ tree (~30 min on the lab PC); a source change rebuilds one file and relinks (~30
 | `patches/0008-…` | Builds the four files of `src/hw/misc` above | Build only |
 | `patches/0009-…` | `hw/sd/sd.c`: optional second image (`-drive if=sd,index=1`) with the RPMB partition, its key and its write counter; own name for the saved RPMB section | Without the second image nothing changes. The radio's RPMB is in no backup: the partition starts empty |
 | `patches/0010-…` | `hw/sd/sdhci.c`: an SDMA transfer of the r11p1 goes on when the next address is written and the DMA status is enabled | Needed by the original SPL, which masks the status in between; other drivers see no change |
+| `patches/0011-…` | `hw/sd/sd.c`: with `chain=on` the card declares what the radio's eMMC declares and answers the tuning command; changes that the real card keeps for ever are logged as `PERMANENT` | Declared features, not timing: no HS200/HS400 speed, no effect of the volatile cache, no command queue. The serial number stays fake. Other profiles are unchanged |
+| `patches/0012-…` | `qemu-io write -s` reads its file as binary | Host tool on Windows: before it, some damage and update tests wrote other bytes than intended |
+| `patches/0013-…` | `hw/sd/sdhci.c`: optional clock input of the SDHC r11p1 | Used only with `emmc-clocks=on` |
+| `patches/0014-…` | Builds `sprd_hw_i2c.c` | Build only |
 
 Every device of the `k706` machine has migration state, so a running guest can be saved and resumed
 (`stock.py --demo-snapshot`, `Emulation/demo.py`). QEMU 11.1's `file:` migration URI fails on a Windows host
@@ -73,7 +79,8 @@ is `sdl2-compat` and loads `SDL3.dll` at run time; `k706qemu.py build` stages bo
 bin-next` (and `test --stage bin-next`) stage into another folder while a run is using `bin`; `stock.py
 --qemu-stage bin-next` runs that build.
 
-The eMMC itself is QEMU's `emmc` model (CID "QEMU!!", EXT_CSD HS 26/52, no HS200, RPMB only with patch 0009) fed with the
+The eMMC itself is QEMU's `emmc` model (CID "QEMU!!", EXT_CSD HS 26/52, no HS200, RPMB only with patch 0009; with
+`chain=on` it presents itself as the radio's card, patch 0011) fed with the
 verified working-copy image from `Emulation/emmc.py` and, by default, the synthetic userdata layer from
 `Emulation/userdata.py`.
 
@@ -87,14 +94,22 @@ python Emulation/QEMU/boot_chain.py run    --exe QEMU --disk EMMC_IMAGE --output
 python Emulation/QEMU/boot_chain.py verify --exe QEMU --disk EMMC_IMAGE --output PRIVATE_FOLDER
 ```
 
+`run --recovery` starts the recovery system as Android asks for it, and `--kernel-log FILE` compares the kernel with a
+log saved by the radio. A start that would change something for ever on the radio (fuses, RPMB key, one-time card
+settings) is reported with the words `NEVER repeat this start on the radio`. `damage_map.py` damages one partition at
+a time, or stops an update halfway, and tells whether the normal and the recovery start still reach the kernel; every
+case uses a throw-away overlay.
+
 TCG only: KVM and HVF have no EL3. The DRAM training is replaced and the keys are laboratory values; the full list of
 differences is in [the audit](../../Documentation/BOOT_CHAIN_AUDIT.md), section B04. The Android launchers do not use it.
 
 ## Tests
 
-`check_boot_chain.py --exe QEMU` checks the devices of `chain=on` with QTest, without firmware: 23 tests with standard
-vectors and Python's own library as the reference, including a saved state and an RPMB that survives a restart.
-
+`check_boot_chain.py --exe QEMU` checks the devices of `chain=on` and the eMMC clocks with QTest, without firmware: 39
+tests with standard vectors and Python's own library as the reference, including a saved state, the closed memory, the
+`PERMANENT` reports and an RPMB that survives a restart. `check_hw_i2c5.py --exe QEMU` does the same for I2C channel 5
+(14 tests). `probe_hw_i2c5.py` runs the laboratory Linux 6.12 with that channel and needs a private probe folder;
+`pi4/watch-k605` shows its selected messages in a terminal of the Pi.
 
 `k706qemu.py test` checks the machine and device list, then:
 

@@ -47,6 +47,7 @@
 #include "qapi/error.h"
 #include "hw/char/sprd_uart.h"
 #include "hw/core/irq.h"
+#include "hw/core/qdev-clock.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
 #include "chardev/char-serial.h"
@@ -515,6 +516,21 @@ static void sprd_uart_ap_input(void *opaque, int line, int level)
     sprd_uart_update(s);
 }
 
+/* The direct K706 clock bench wires an external AP divider. Existing
+ * profiles keep their clock-frequency property and independent gate. */
+static void sprd_uart_clock_update(void *opaque, ClockEvent event)
+{
+    SPRDUARTState *s = SPRD_UART(opaque);
+    Clock *clk = qdev_get_clock_in(DEVICE(s), "ap-uart");
+
+    s->clock_hz = clock_get_hz(clk);
+    sprd_uart_params(s);
+    if (timer_pending(s->rx_timeout)) {
+        sprd_uart_arm_timeout(s);
+    }
+    qemu_log_mask(LOG_UNIMP, "K706 UART: AP clock %u Hz\n", s->clock_hz);
+}
+
 static void sprd_uart_init(Object *obj)
 {
     SPRDUARTState *s = SPRD_UART(obj);
@@ -523,6 +539,8 @@ static void sprd_uart_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
     qdev_init_gpio_in_named(DEVICE(obj), sprd_uart_ap_input, "ap-control", 2);
+    qdev_init_clock_in(DEVICE(obj), "ap-uart", sprd_uart_clock_update,
+                       s, ClockUpdate);
     fifo8_create(&s->rx_fifo, SPRD_UART_FIFO_SIZE);
     s->rx_timeout = timer_new_ns(QEMU_CLOCK_VIRTUAL, sprd_uart_timeout, s);
 }

@@ -62,6 +62,9 @@
 !/Emulation/QEMU/**/*.patch
 !/Emulation/QEMU/**/meson.build
 
+# K6.03: authored Linux clock adapter only, not kernel trees or module outputs.
+!/Kernel/k706-emmc-clock/k706_clock.c
+
 # W-33: authored guest-side graphics test source (built into Local/gfx/build, never committed as a binary).
 !/Tests/graphics/*.c
 

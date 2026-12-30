@@ -116,6 +116,8 @@ struct SprdCE {
     MemoryRegion iomem;
     qemu_irq irq;
     SprdSecEfuse *efuse;
+    MemoryRegion *memory;
+    AddressSpace dma;
     bool gate;
     bool in_reset;
     uint32_t regs[CE_REGS];
@@ -308,10 +310,9 @@ static void hash_block(unsigned mode, CEHash *hash, const uint8_t *block)
 }
 
 /* ---------------------------------------------------------------- memory access */
-static bool ce_dma(hwaddr addr, void *data, size_t len, bool write)
+static bool ce_dma(SprdCE *s, hwaddr addr, void *data, size_t len, bool write)
 {
-    MemTxResult result = address_space_rw(&address_space_memory, addr,
-                                          MEMTXATTRS_UNSPECIFIED, data, len, write);
+    MemTxResult result = address_space_rw(&s->dma, addr, MEMTXATTRS_UNSPECIFIED, data, len, write);
 
     if (result != MEMTX_OK) {
         qemu_log_mask(LOG_GUEST_ERROR, "sprd-ce: %s of %zu bytes at 0x%" HWADDR_PRIx " failed\n",
@@ -354,7 +355,7 @@ static void ce_run_hash(SprdCE *s, uint32_t algo_cfg, uint32_t cfg, hwaddr recei
     if (cfg & CFG_DONT_RCV) {
         memcpy(hash.h, info->start, sizeof(hash.h));
     } else {
-        if (!ce_dma(receive, state, sizeof(state), false)) {
+        if (!ce_dma(s, receive, state, sizeof(state), false)) {
             return;
         }
         for (unsigned i = 0; i < 8; i++) {
@@ -371,7 +372,7 @@ static void ce_run_hash(SprdCE *s, uint32_t algo_cfg, uint32_t cfg, hwaddr recei
     while (left >= info->block) {
         uint32_t chunk = MIN(left, 64 * KiB) / info->block * info->block;
 
-        if (!ce_dma(source, buffer, chunk, false)) {
+        if (!ce_dma(s, source, buffer, chunk, false)) {
             return;
         }
         for (uint32_t i = 0; i < chunk; i += info->block) {
@@ -386,7 +387,7 @@ static void ce_run_hash(SprdCE *s, uint32_t algo_cfg, uint32_t cfg, hwaddr recei
         unsigned total = left + 1 + 2 * word > info->block ? 2 * info->block : info->block;
 
         memset(buffer, 0, total);
-        if (left && !ce_dma(source, buffer, left, false)) {
+        if (left && !ce_dma(s, source, buffer, left, false)) {
             return;
         }
         buffer[left] = 0x80;
@@ -401,7 +402,7 @@ static void ce_run_hash(SprdCE *s, uint32_t algo_cfg, uint32_t cfg, hwaddr recei
                 stq_be_p(digest + 8 * i, hash.h[i]);
             }
         }
-        if (!ce_dma(target, digest, info->digest, true)) {
+        if (!ce_dma(s, target, digest, info->digest, true)) {
             return;
         }
     }
@@ -410,7 +411,7 @@ static void ce_run_hash(SprdCE *s, uint32_t algo_cfg, uint32_t cfg, hwaddr recei
             stq_be_p(state + 8 * i, hash.h[i]);
         }
         stq_be_p(state + 64, hash.bytes);
-        if (!ce_dma(dump, state, sizeof(state), true)) {
+        if (!ce_dma(s, dump, state, sizeof(state), true)) {
             return;
         }
     }
@@ -492,7 +493,7 @@ static void ce_run_aes(SprdCE *s, uint32_t algo_cfg, uint32_t cfg, hwaddr receiv
     }
 
     if (!(cfg & CFG_DONT_RCV)) {
-        if (!ce_dma(receive, chain, sizeof(chain), false)) {
+        if (!ce_dma(s, receive, chain, sizeof(chain), false)) {
             return;
         }
     } else if (mode == AES_MODE_CMAC) {
@@ -516,7 +517,7 @@ static void ce_run_aes(SprdCE *s, uint32_t algo_cfg, uint32_t cfg, hwaddr receiv
     while (left > (mode == AES_MODE_CMAC && last ? AES_BLOCK_SIZE : 0)) {
         unsigned size = MIN(left, AES_BLOCK_SIZE);
 
-        if (!ce_dma(source, in, size, false)) {
+        if (!ce_dma(s, source, in, size, false)) {
             return;
         }
         switch (mode) {
@@ -562,7 +563,7 @@ static void ce_run_aes(SprdCE *s, uint32_t algo_cfg, uint32_t cfg, hwaddr receiv
             AES_encrypt(chain, chain, &schedule);
             break;
         }
-        if (mode != AES_MODE_CMAC && !ce_dma(target, out, size, true)) {
+        if (mode != AES_MODE_CMAC && !ce_dma(s, target, out, size, true)) {
             return;
         }
         source += size;
@@ -573,7 +574,7 @@ static void ce_run_aes(SprdCE *s, uint32_t algo_cfg, uint32_t cfg, hwaddr receiv
         uint8_t subkey[AES_BLOCK_SIZE] = { 0 };
 
         memset(in, 0, sizeof(in));
-        if (left && !ce_dma(source, in, left, false)) {
+        if (left && !ce_dma(s, source, in, left, false)) {
             return;
         }
         AES_encrypt(subkey, subkey, &schedule);
@@ -586,11 +587,11 @@ static void ce_run_aes(SprdCE *s, uint32_t algo_cfg, uint32_t cfg, hwaddr receiv
         xor_block(chain, subkey);
         AES_encrypt(chain, chain, &schedule);
         target = ce_address(s->regs[CE_DST_ADDR / 4], s->regs[CE_DST_LEN / 4] >> 24);
-        if (!ce_dma(target, chain, sizeof(chain), true)) {
+        if (!ce_dma(s, target, chain, sizeof(chain), true)) {
             return;
         }
     }
-    if (!(cfg & CFG_DONT_DUMP) && !ce_dma(dump, chain, sizeof(chain), true)) {
+    if (!(cfg & CFG_DONT_DUMP) && !ce_dma(s, dump, chain, sizeof(chain), true)) {
         return;
     }
     ce_done(s, 0, INT_CMD_DONE);
@@ -776,9 +777,9 @@ static bool pka_transfer(SprdCE *s, uint32_t op, unsigned len, bool store)
         for (unsigned i = 0; i < len; i++) {
             data[i] = s->pka[index][len - 1 - i];
         }
-        return ce_dma(addr, data, len, true);
+        return ce_dma(s, addr, data, len, true);
     }
-    if (!ce_dma(addr, data, len, false)) {
+    if (!ce_dma(s, addr, data, len, false)) {
         return false;
     }
     memset(s->pka[index], 0, PKA_REG_BYTES);
@@ -801,7 +802,7 @@ static void ce_run_pka(SprdCE *s, uint32_t algo_cfg, uint32_t program_low)
         uint32_t op, lengths = s->regs[CE_PKA_LEN01 / 4];
         unsigned len;
 
-        if (!ce_dma(program, raw, sizeof(raw), false)) {
+        if (!ce_dma(s, program, raw, sizeof(raw), false)) {
             return;
         }
         op = ldl_le_p(raw);
@@ -1041,6 +1042,7 @@ static void ce_realize(DeviceState *dev, Error **errp)
 {
     SprdCE *s = SPRD_CE(dev);
 
+    address_space_init(&s->dma, s->memory ? s->memory : get_system_memory(), TYPE_SPRD_CE "-dma");
     memory_region_init_io(&s->iomem, OBJECT(dev), &ce_ops, s, TYPE_SPRD_CE, CE_MMIO_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
@@ -1080,6 +1082,8 @@ static const VMStateDescription vmstate_ce = {
 
 static const Property ce_properties[] = {
     DEFINE_PROP_LINK("efuse", SprdCE, efuse, TYPE_SPRD_SEC_EFUSE, SprdSecEfuse *),
+    /* The secure world drives this engine: its accesses are secure ones. */
+    DEFINE_PROP_LINK("memory", SprdCE, memory, TYPE_MEMORY_REGION, MemoryRegion *),
 };
 
 static void ce_class_init(ObjectClass *oc, const void *data)

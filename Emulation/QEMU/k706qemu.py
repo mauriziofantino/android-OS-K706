@@ -221,6 +221,27 @@ def git_apply(tree, patch, reverse=False):
         raise SystemExit(f'{Path(patch).name}: {"revert" if reverse else "application"} not confirmed:\n{check.stderr}')
 
 
+def update_patches(tree, state, patches):
+    """Bring the applied series to {name: file}. Patches can touch the same lines: from the first one that changed
+    or disappeared on, all are taken off, last first, and applied again in order. Returns the names applied."""
+    applied = tree / '.k706-applied'
+    applied.mkdir(exist_ok=True)
+    digests = {name: sha256_file(patch) for name, patch in patches.items()}
+    stale = [name for name, digest in state['patches'].items() if digests.get(name) != digest]
+    for name in sorted(state['patches'], reverse=True):
+        if stale and name >= min(stale):
+            git_apply(tree, applied / name, reverse=True)
+            del state['patches'][name]
+    changes = []
+    for name in sorted(patches):
+        if name not in state['patches']:
+            git_apply(tree, patches[name])
+            shutil.copyfile(patches[name], applied / name)
+            state['patches'][name] = digests[name]
+            changes.append(name)
+    return changes
+
+
 def prepare(fresh=False):
     """Fresh tree on first use (or --fresh); afterwards only changed patches/files are touched."""
     pins = lock()
@@ -235,23 +256,10 @@ def prepare(fresh=False):
         state = {'patches': {}, 'files': {}}
     else:
         state = json.loads(state_file.read_text(encoding='utf-8'))
-    applied = tree / '.k706-applied'
-    applied.mkdir(exist_ok=True)
-    current = {p.name: p for p in sorted((HERE / 'patches').glob('*.patch'))}
-    for name in sorted(set(state['patches']) - set(current), reverse=True):
-        git_apply(tree, applied / name, reverse=True)
-        del state['patches'][name]
-    changes = []
-    for name, patch in current.items():
-        digest = sha256_file(patch)
-        if state['patches'].get(name) == digest:
-            continue
-        if name in state['patches']:
-            git_apply(tree, applied / name, reverse=True)
-        git_apply(tree, patch)
-        shutil.copyfile(patch, applied / name)
-        state['patches'][name] = digest
-        changes.append(name)
+    try:
+        changes = update_patches(tree, state, {p.name: p for p in (HERE / 'patches').glob('*.patch')})
+    finally:                                # after a patch that does not apply, the record still matches the tree
+        state_file.write_text(json.dumps(state, indent=1), encoding='utf-8')
     for item in sorted((HERE / 'src').rglob('*')):
         if not item.is_file():
             continue

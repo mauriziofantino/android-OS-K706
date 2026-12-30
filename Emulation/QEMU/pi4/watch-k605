@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Local terminal view of selected K706 K6.05 serial and bus observations.
+No display service, SSH key, firmware, disk image or root privileges needed.
+"""
+import argparse
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+STATE = Path(__file__).resolve().with_name('.k605-preview')
+BANNER = 'K706 | K6.05 | Windows QEMU TCG -> Pi terminal | not Android / not a Pi boot'
+
+
+def validated(frame):
+    if not re.fullmatch(r'E[0-9]{2,4}', frame['trial']):
+        raise ValueError('Unexpected case name')
+    if frame['state'] not in ('LIVE', 'FINISHED', 'INCOMPLETE', 'FAILED'):
+        raise ValueError('Invalid state')
+    if not isinstance(frame['lines'], list) or len(frame['lines']) > 100:
+        raise ValueError('Unexpected frame size')
+    if not all(isinstance(row, str) and re.fullmatch(r'[ -~]{1,180}', row)
+               for row in frame['lines']):
+        raise ValueError('Non-printable or oversized event')
+    return frame
+
+
+def receive():
+    for entry in sys.stdin:
+        if len(entry) > 24000:
+            raise ValueError('Frame too large')
+        frame = validated(json.loads(entry))
+        frame['received'] = time.time()
+        with tempfile.NamedTemporaryFile('w', dir=STATE.parent, prefix='.k605-',
+                                         delete=False, encoding='ascii') as output:
+            json.dump(frame, output, ensure_ascii=True)
+        os.replace(output.name, STATE)
+
+
+def display(follow):
+    print(BANNER, flush=True)
+    previous = None
+    while True:
+        try:
+            state = validated(json.loads(STATE.read_bytes()))
+            mode = state['state']
+            if mode == 'LIVE' and time.time() - state['received'] > 18:
+                mode = 'LAST SAMPLE - no fresh heartbeat'
+            elif mode != 'LIVE':
+                mode = 'REPLAY - ' + mode
+            view = (state['trial'], mode, state['lines'])
+        except FileNotFoundError:
+            view = ('--', 'waiting for a Windows run', [])
+        if view != previous:
+            if previous and sys.stdout.isatty():
+                print('\033[2J\033[H' + BANNER)
+            print(f'{view[0]} | {view[1]} | selected events, Ctrl+C exits viewer')
+            for row in view[2]:
+                print(row)
+            sys.stdout.flush()
+            previous = view
+        if not follow:
+            return
+        time.sleep(0.6)
+
+
+if __name__ == '__main__':
+    cli = argparse.ArgumentParser(description=__doc__)
+    modes = cli.add_mutually_exclusive_group()
+    modes.add_argument('--follow', '-f', action='store_true', help='follow updates until Ctrl+C')
+    modes.add_argument('--receive', action='store_true', help=argparse.SUPPRESS)
+    args = cli.parse_args()
+    if args.receive:
+        receive()
+    else:
+        try:
+            display(args.follow)
+        except KeyboardInterrupt:
+            pass

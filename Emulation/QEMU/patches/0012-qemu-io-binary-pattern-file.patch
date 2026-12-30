@@ -1,0 +1,20 @@
+From: K706 NEXT Engineering <k706-engineering@localhost.invalid>
+Subject: [PATCH 12/12] qemu-io: read write -s pattern files in binary mode
+
+On Windows text-mode fread translates CRLF and treats Ctrl-Z as EOF.
+The short pattern is then repeated up to the requested length, so even
+an apparently complete write can silently corrupt a binary payload.
+Use binary mode without changing the intentional short-pattern behavior.
+
+SPDX-License-Identifier: GPL-2.0-or-later
+---
+diff --git a/qemu-io-cmds.c b/qemu-io-cmds.c
+--- a/qemu-io-cmds.c
++++ b/qemu-io-cmds.c
+@@ -390,5 +390,5 @@ static void *qemu_io_alloc_from_file(BlockBackend *blk, size_t len,
+ {
+     size_t alloc_len = len + (qemuio_misalign ? MISALIGN_OFFSET : 0);
+     char *alloc_buf, *buf, *end;
+-    FILE *f = fopen(file_name, "r");
++    FILE *f = fopen(file_name, "rb");
+     int pattern_len;

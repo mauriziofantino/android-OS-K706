@@ -1,0 +1,96 @@
+From: K706 NEXT Engineering <k706-engineering@localhost.invalid>
+Subject: [PATCH 13/13] hw/sd, hw/misc: clock input for the eMMC controller of the K706
+
+Builds k706_emmc_clock.c and gives the SDHC r11p1 an optional clock input,
+emmc-2x. When the machine connects it (emmc-clocks=on, direct Linux laboratory
+only), the "internal clock stable" bit follows the modelled clock tree: a guest
+that has no running source selected finds no stable clock and gets no storage.
+Without a connected source the controller behaves as before.
+
+SPDX-License-Identifier: GPL-2.0-or-later
+---
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -96,7 +96,7 @@
+   'bcm2835_powermgt.c',
+ ))
+ system_ss.add(when: 'CONFIG_SLAVIO', if_true: files('slavio_misc.c'))
+-system_ss.add(when: 'CONFIG_K706', if_true: files('sprd_glb.c', 'sprd_i2c.c'))
++system_ss.add(when: 'CONFIG_K706', if_true: files('sprd_glb.c', 'sprd_i2c.c', 'k706_emmc_clock.c'))
+ system_ss.add(when: 'CONFIG_K706', if_true: files('k706_scout.c', 'sprd_adi.c', 'sprd_ce.c', 'sprd_secure.c'))
+ system_ss.add(when: 'CONFIG_ZYNQ', if_true: files('zynq_slcr.c'))
+ system_ss.add(when: 'CONFIG_XLNX_ZYNQ_DDRC', if_true: files('xlnx-zynq-ddrc.c'))
+diff --git a/hw/sd/sdhci.c b/hw/sd/sdhci.c
+--- a/hw/sd/sdhci.c
++++ b/hw/sd/sdhci.c
+@@ -29,6 +29,7 @@
+ #include "qemu/error-report.h"
+ #include "qapi/error.h"
+ #include "hw/core/irq.h"
++#include "hw/core/qdev-clock.h"
+ #include "hw/core/qdev-properties.h"
+ #include "system/dma.h"
+ #include "qemu/timer.h"
+@@ -2178,6 +2179,7 @@
+     uint32_t blkcnt32;
+     uint16_t hcver;
+     bool sdma_next;             /* next SDMA address written, not yet used */
++    Clock *emmc_2x;             /* optional, derived from external controller */
+ } SPRDSDHCState;
+ 
+ typedef struct SPRDSDHCClass {
+@@ -2190,6 +2192,24 @@
+     OBJECT_CLASS_CHECK(SPRDSDHCClass, (klass), TYPE_SPRD_SDHC_R11)
+ #define SPRD_SDHC_GET_CLASS(obj) \
+     OBJECT_GET_CLASS(SPRDSDHCClass, (obj), TYPE_SPRD_SDHC_R11)
++
++/* Only the connected lab profile qualifies INT_STABLE with the actual
++ * clock tree. SDHC_CLOCK_IS_ON also tests this bit before dispatching a CMD.
++ * Do not change the generic SDHCI or unconnected R11P1 behaviour. */
++static void sprd_sdhc_sync_clock(void *opaque, ClockEvent event)
++{
++    SPRDSDHCState *sp = opaque;
++    SDHCIState *s = &sp->parent_obj;
++
++    if (!clock_has_source(sp->emmc_2x)) {
++        return;
++    }
++    if (clock_is_enabled(sp->emmc_2x) && (s->clkcon & SDHC_CLOCK_INT_EN)) {
++        s->clkcon |= SDHC_CLOCK_INT_STABLE;
++    } else {
++        s->clkcon &= ~SDHC_CLOCK_INT_STABLE;
++    }
++}
+ 
+ static bool sprd_sdhc_v4(SPRDSDHCState *sp)
+ {
+@@ -2260,6 +2280,7 @@
+         } else if (size == 2) {
+             sdhci_write(opaque, SDHC_CLKCON + 2, (word >> 16) & 0xff, 1);
+         }
++        sprd_sdhc_sync_clock(sp, ClockUpdate);
+         return;
+     }
+     if ((offset & ~0x3) == SDHC_SYSAD && sprd_sdhc_v4(sp)) {
+@@ -2280,6 +2301,9 @@
+         return;
+     }
+     sdhci_write(opaque, offset, val, size);
++    if ((offset & ~0x3) == SDHC_CLKCON) {
++        sprd_sdhc_sync_clock(sp, ClockUpdate);
++    }
+ 
+     /*
+      * SDMA paused at a buffer boundary: the transfer functions run to
+@@ -2429,6 +2453,10 @@
+     SDHCIState *s = SYSBUS_SDHCI(obj);
+     DeviceState *dev = DEVICE(obj);
+ 
++    SPRDSDHCState *sp = SPRD_SDHC(obj);
++
++    sp->emmc_2x = qdev_init_clock_in(dev, "emmc-2x", sprd_sdhc_sync_clock,
++                                     sp, ClockUpdate);
+     s->io_ops = &sprd_sdhc_mmio_ops;
+     s->quirks = SDHCI_QUIRK_HOSTCTL2_WRITABLE | SDHCI_QUIRK_ADMA2_V4_128BIT |
+                 SDHCI_QUIRK_AUTO_CMD23;

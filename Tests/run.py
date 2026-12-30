@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import threading
 import time
@@ -777,6 +778,35 @@ class StockToolTests(unittest.TestCase):
             self.assertIn('SPDX-License-Identifier: GPL-2.0-or-later', body)
         suffixes = {p.suffix for p in qemu.rglob('*') if p.is_file()}
         self.assertFalse(suffixes & {'.exe', '.dll', '.bin', '.qcow2', '.img', '.o'})
+
+    @unittest.skipUnless(shutil.which('git'), 'git applies the patch series')
+    def test_a_changed_qemu_patch_is_replaced_under_later_ones(self):
+        """Two patches of the series change neighbouring lines; then only the text above the first one changes."""
+        sys.path.insert(0, str(DEV / 'Emulation/QEMU'))
+        import k706qemu
+        head = 'diff --git a/list b/list\n--- a/list\n+++ b/list\n'
+        first = head + '@@ -1,3 +1,3 @@\n one\n-two\n+two changed\n three\n'
+        second = head + '@@ -1,3 +1,4 @@\n one\n two changed\n+two and a half\n three\n'
+        with tempfile.TemporaryDirectory() as folder:
+            tree = Path(folder) / 'tree'
+            tree.mkdir()
+            (tree / 'list').write_text('one\ntwo\nthree\n', encoding='utf-8')
+            series = {name: Path(folder) / name for name in ('0001-a.patch', '0002-b.patch')}
+            series['0001-a.patch'].write_text(first, encoding='utf-8', newline='\n')
+            series['0002-b.patch'].write_text(second, encoding='utf-8', newline='\n')
+            state = {'patches': {}}
+            both = 'one\ntwo changed\ntwo and a half\nthree\n'
+            self.assertEqual(['0001-a.patch', '0002-b.patch'], k706qemu.update_patches(tree, state, series))
+            self.assertEqual(both, (tree / 'list').read_text(encoding='utf-8'))
+            self.assertEqual([], k706qemu.update_patches(tree, state, series))
+            series['0001-a.patch'].write_text('From: someone\n---\n' + first, encoding='utf-8', newline='\n')
+            with self.assertRaises(SystemExit):                 # what prepare did until 30 December 2026
+                k706qemu.git_apply(tree, tree / '.k706-applied/0001-a.patch', reverse=True)
+            self.assertEqual(['0001-a.patch', '0002-b.patch'], k706qemu.update_patches(tree, state, series))
+            self.assertEqual(both, (tree / 'list').read_text(encoding='utf-8'))
+            del series['0002-b.patch']
+            self.assertEqual([], k706qemu.update_patches(tree, state, series))
+            self.assertEqual('one\ntwo changed\nthree\n', (tree / 'list').read_text(encoding='utf-8'))
 
     def test_synthetic_userdata_ext4(self):
         from Emulation.userdata import BLOCK, INODES_PER_GROUP, UUID, has_super, make_ext4

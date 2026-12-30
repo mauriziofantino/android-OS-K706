@@ -24,11 +24,14 @@
  *                   word is zero unless "blocks" gives a laboratory value, and
  *                   each read is logged. Blocks 24-31 hold the unique key that
  *                   only the cryptographic engine can use.
- *   k706-word-latch  registers that only hold what the firmware wrote: the bus
- *                   and memory firewall (0x32800000, NOT enforced), the AP
+ *   k706-word-latch  registers that only hold what the firmware wrote: the AP
  *                   clock selectors (0x20200000), the hardware I2C channels
  *                   (0x32060000) and the wake-up interrupt masks
  *                   (0x32310000-0x3236ffff).
+ *   k706-firewall   0x32800000  bus and memory firewall. The DRAM segment is
+ *                   enforced: the pages that the original loaders close are
+ *                   withdrawn from the non-secure view of memory. The rules for
+ *                   on-chip memory and peripherals only keep their value.
  *
  * Reset values are not known: zero is a laboratory choice. Accesses with a closed
  * clock gate and unknown registers are bus errors.
@@ -41,6 +44,7 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/core/sysbus.h"
 #include "hw/misc/sprd_efuse.h"
+#include "system/memory.h"
 #include "migration/vmstate.h"
 #include "qapi/error.h"
 #include "qemu/bswap.h"
@@ -506,6 +510,11 @@ static uint64_t efuse_read(void *opaque, hwaddr addr, unsigned size)
 
 static void efuse_burn(SprdSecEfuse *s, unsigned block, uint32_t value, bool lock)
 {
+    if (value & ~s->fuse[block]) {
+        /* The same word as for the eMMC: tools look for it after every run. */
+        qemu_log_mask(LOG_GUEST_ERROR, "eFuse: PERMANENT change of block %u: "
+                      "it cannot be undone on the radio\n", block);
+    }
     s->fuse[block] |= value;            /* a fuse can only change from 0 to 1 */
     if (lock && block >= EFUSE_LOCK_BLOCKS && block < 16 * EFUSE_LOCK_BLOCKS) {
         s->fuse[block / 16] |= 3u << (2 * (block % 16));
@@ -655,7 +664,13 @@ static void efuse_class_init(ObjectClass *oc, const void *data)
 
 /* ---------------------------------------------------------------- firewall and latches */
 #define TYPE_K706_WORD_LATCH "k706-word-latch"
-OBJECT_DECLARE_SIMPLE_TYPE(K706WordLatch, K706_WORD_LATCH)
+OBJECT_DECLARE_TYPE(K706WordLatch, K706WordLatchClass, K706_WORD_LATCH)
+
+struct K706WordLatchClass {
+    SysBusDeviceClass parent_class;
+    /* Called after every change of the stored words. */
+    void (*changed)(K706WordLatch *s);
+};
 
 struct K706WordLatch {
     SysBusDevice parent_obj;
@@ -667,6 +682,15 @@ struct K706WordLatch {
     uint32_t *words;
     uint32_t count;
 };
+
+static void latch_changed(K706WordLatch *s)
+{
+    K706WordLatchClass *klass = K706_WORD_LATCH_GET_CLASS(s);
+
+    if (klass->changed) {
+        klass->changed(s);
+    }
+}
 
 static bool latch_accepts(void *opaque, hwaddr addr, unsigned size, bool is_write,
                           MemTxAttrs attrs)
@@ -697,6 +721,7 @@ static void latch_write(void *opaque, hwaddr addr, uint64_t value, unsigned size
     qemu_log_mask(LOG_UNIMP, "%s: write 0x%04x = 0x%08x (stored, no effect)\n", s->label,
                   (unsigned)addr, (unsigned)value);
     s->words[addr / 4] = value;
+    latch_changed(s);
 }
 
 static const MemoryRegionOps latch_ops = {
@@ -717,6 +742,7 @@ static void latch_reset(DeviceState *dev)
     K706WordLatch *s = K706_WORD_LATCH(dev);
 
     memset(s->words, 0, s->size);
+    latch_changed(s);
 }
 
 static void latch_realize(DeviceState *dev, Error **errp)
@@ -739,10 +765,17 @@ static void latch_unrealize(DeviceState *dev)
     g_free(K706_WORD_LATCH(dev)->words);
 }
 
+static int latch_post_load(void *opaque, int version_id)
+{
+    latch_changed(opaque);
+    return 0;
+}
+
 static const VMStateDescription vmstate_latch = {
     .name = TYPE_K706_WORD_LATCH,
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = latch_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_BOOL(gate, K706WordLatch),
         VMSTATE_VARRAY_UINT32(words, K706WordLatch, count, 0, vmstate_info_uint32, uint32_t),
@@ -766,6 +799,147 @@ static void latch_class_init(ObjectClass *oc, const void *data)
     dc->desc = "UMS512 registers that only hold their value";
     device_class_set_legacy_reset(dc, latch_reset);
     device_class_set_props(dc, latch_properties);
+}
+
+/* ---------------------------------------------------------------- memory firewall */
+#define TYPE_K706_FIREWALL "k706-firewall"
+OBJECT_DECLARE_SIMPLE_TYPE(K706Firewall, K706_FIREWALL)
+
+/*
+ * DRAM segment, as the original SPL programs it: first and last 4 KiB page counted
+ * from 0x80000000, then four words each, one bit per bus master, for secure reads,
+ * non-secure reads, secure writes and non-secure writes. SPL closes 0x94000000 to
+ * 0x9403ffff before it loads SML and extends the segment to 0x97ffffff before it
+ * verifies TrustOS: exactly sml-mem and tos-mem of the device tree. What the real
+ * bus answers to a refused access is not known; here it is a bus error.
+ */
+#define FIREWALL_DRAM_SEGMENT   (0xc000 / 4)
+#define FIREWALL_DRAM_WORDS     (0x48 / 4)
+#define FIREWALL_PAGE           4096
+#define FIREWALL_DRAM_BASE      0x80000000ULL
+
+enum { SEGMENT_FIRST, SEGMENT_LAST, SEGMENT_SECURE_READ, SEGMENT_READ = 6,
+       SEGMENT_SECURE_WRITE = 10, SEGMENT_WRITE = 14, SEGMENT_LIST = 4 };
+
+struct K706Firewall {
+    K706WordLatch parent_obj;
+    MemoryRegion *memory;       /* what non-secure masters see */
+    MemoryRegion guard;
+    uint32_t first;             /* segment closed from reset, for machines */
+    uint32_t last;              /* that start without the original loaders */
+};
+
+static MemTxResult guard_read(void *opaque, hwaddr addr, uint64_t *value, unsigned size,
+                              MemTxAttrs attrs)
+{
+    K706Firewall *s = opaque;
+
+    qemu_log_mask(LOG_GUEST_ERROR, "firewall: non-secure read of protected DRAM 0x%"
+                  HWADDR_PRIx " refused\n", s->guard.addr + addr);
+    *value = 0;
+    return MEMTX_ERROR;
+}
+
+static MemTxResult guard_write(void *opaque, hwaddr addr, uint64_t value, unsigned size,
+                               MemTxAttrs attrs)
+{
+    K706Firewall *s = opaque;
+
+    qemu_log_mask(LOG_GUEST_ERROR, "firewall: non-secure write to protected DRAM 0x%"
+                  HWADDR_PRIx " refused\n", s->guard.addr + addr);
+    return MEMTX_ERROR;
+}
+
+static const MemoryRegionOps guard_ops = {
+    .read_with_attrs = guard_read,
+    .write_with_attrs = guard_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 8, .unaligned = true },
+    .impl = { .min_access_size = 1, .max_access_size = 8, .unaligned = true },
+};
+
+static bool segment_list_empty(const uint32_t *segment, unsigned list)
+{
+    return !(segment[list] | segment[list + 1] | segment[list + 2] | segment[list + 3]);
+}
+
+static void firewall_changed(K706WordLatch *latch)
+{
+    K706Firewall *s = K706_FIREWALL(latch);
+    const uint32_t *segment = latch->words + FIREWALL_DRAM_SEGMENT;
+    uint64_t first = segment[SEGMENT_FIRST], last = segment[SEGMENT_LAST];
+    /* All words are zero after reset: a segment that nobody may use is not a rule. */
+    bool rule = first <= last && last < (1 << 21) &&
+                !segment_list_empty(segment, SEGMENT_SECURE_READ);
+    bool reads = !segment_list_empty(segment, SEGMENT_READ);
+    bool writes = !segment_list_empty(segment, SEGMENT_WRITE);
+
+    if (rule && (reads || writes)) {
+        /* Never used by this firmware: which bit is the CPU is not known. */
+        qemu_log_mask(LOG_UNIMP, "firewall: DRAM segment open to some masters: not enforced\n");
+    }
+    rule = rule && !reads && !writes;
+    memory_region_transaction_begin();
+    if (rule) {
+        memory_region_set_address(&s->guard, FIREWALL_DRAM_BASE + first * FIREWALL_PAGE);
+        memory_region_set_size(&s->guard, (last - first + 1) * FIREWALL_PAGE);
+    }
+    memory_region_set_enabled(&s->guard, rule);
+    memory_region_transaction_commit();
+}
+
+static void firewall_reset(DeviceState *dev)
+{
+    K706WordLatch *latch = K706_WORD_LATCH(dev);
+    K706Firewall *s = K706_FIREWALL(dev);
+    uint32_t *segment = latch->words + FIREWALL_DRAM_SEGMENT;
+
+    memset(latch->words, 0, latch->size);
+    if (s->first <= s->last) {
+        segment[SEGMENT_FIRST] = s->first;
+        segment[SEGMENT_LAST] = s->last;
+        for (unsigned i = 0; i < SEGMENT_LIST; i++) {
+            segment[SEGMENT_SECURE_READ + i] = UINT32_MAX;
+            segment[SEGMENT_SECURE_WRITE + i] = UINT32_MAX;
+        }
+    }
+    latch_changed(latch);
+}
+
+static void firewall_realize(DeviceState *dev, Error **errp)
+{
+    K706Firewall *s = K706_FIREWALL(dev);
+    ERRP_GUARD();
+
+    if (!s->memory || K706_WORD_LATCH(dev)->size < (FIREWALL_DRAM_SEGMENT + FIREWALL_DRAM_WORDS) * 4) {
+        error_setg(errp, "k706-firewall needs the memory link and its whole register window");
+        return;
+    }
+    latch_realize(dev, errp);
+    if (*errp) {
+        return;
+    }
+    memory_region_init_io(&s->guard, OBJECT(dev), &guard_ops, s, "k706.protected-dram",
+                          FIREWALL_PAGE);
+    memory_region_set_enabled(&s->guard, false);
+    memory_region_add_subregion_overlap(s->memory, FIREWALL_DRAM_BASE, &s->guard, 1);
+}
+
+static const Property firewall_properties[] = {
+    DEFINE_PROP_LINK("memory", K706Firewall, memory, TYPE_MEMORY_REGION, MemoryRegion *),
+    DEFINE_PROP_UINT32("first", K706Firewall, first, 1),
+    DEFINE_PROP_UINT32("last", K706Firewall, last, 0),
+};
+
+static void firewall_class_init(ObjectClass *oc, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(oc);
+
+    K706_WORD_LATCH_CLASS(oc)->changed = firewall_changed;
+    dc->realize = firewall_realize;
+    dc->desc = "UMS512 firewall (DRAM segment enforced)";
+    device_class_set_legacy_reset(dc, firewall_reset);
+    device_class_set_props(dc, firewall_properties);
 }
 
 static const TypeInfo sprd_secure_types[] = {
@@ -793,7 +967,14 @@ static const TypeInfo sprd_secure_types[] = {
         .name = TYPE_K706_WORD_LATCH,
         .parent = TYPE_SYS_BUS_DEVICE,
         .instance_size = sizeof(K706WordLatch),
+        .class_size = sizeof(K706WordLatchClass),
         .class_init = latch_class_init,
+    },
+    {
+        .name = TYPE_K706_FIREWALL,
+        .parent = TYPE_K706_WORD_LATCH,
+        .instance_size = sizeof(K706Firewall),
+        .class_init = firewall_class_init,
     },
 };
 
