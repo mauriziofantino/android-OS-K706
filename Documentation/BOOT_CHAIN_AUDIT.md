@@ -1209,7 +1209,7 @@ not a native boot of the radio: the differences are listed below.
 | Stage | Where the image comes from | Who checks it | Evidence |
 |---|---|---|---|
 | SPL | boot partition 1, copied to 0x5500; DRAM training replaced | nobody here (mask ROM on the radio) | prints chip, PMIC and strap values on UART1 |
-| SML, TEE configuration, TrustOS, U-Boot | read by SPL from the eMMC image | SPL, with the certificate in its own image | an altered copy is refused, the backup copy is used |
+| SML, TEE configuration, TrustOS, U-Boot | read by SPL from the eMMC image | SPL, with the certificate in its own image | backup selection is component-specific; for U-Boot the observed backup exceeds the loader limit (P2.04) |
 | vbmeta, boot, dtbo, recovery and ten more partitions | read by U-Boot | TrustOS | state `locked`; `set_root_of_trust succeeded` |
 | Kernel and device tree | U-Boot, after the checks | | `Booting Linux on physical CPU 0x0` |
 | CPUs 1-7 | started by SML through the PMU | | eight CPUs enter the kernel |
@@ -1290,7 +1290,10 @@ them: UART1, the CPU timestamp generator and the firewall registers.
 - **DRAM training is not run.** Its function (272 bytes of the SPL) is replaced in
   the RAM copy by a stub that prints a laboratory note, states 2 GiB + 4 GiB and
   calls the original code that writes the DRAM table. The DDR strap is not read.
-- Unique key and fuses are laboratory values; the RPMB has no key (the radio's has).
+- Unique key and fuses are laboratory values. The RPMB has no key, as on the radio: in all
+  six starts stored in `uboot_log` the original U-Boot reports `rpmb key not write`, the
+  card's answer when no key was ever programmed. Until 28 December this line said that the
+  radio's has one: that was wrong.
 - The firewall is stored, not enforced. 495 registers only keep what was written
   (242 of them in the firewall): their effect is unverified.
 - Eight Cortex-A55 instead of six A55 and two A75; no engine, PLL or eMMC timing.
@@ -1325,3 +1328,815 @@ EL3, so the original secure world cannot use it.
 - Regressions with the same builds: STOCK profile to the `boot` action of init on the
   PC; all earlier register and SDHC checks on the Pi. In `check_aon_gates.py` one
   expectation changed: writing back a GPIO input bit is ignored, not refused.
+- The separate builds of the earlier sections, from `chipram` to `pwmlab`, were deleted
+  from the bench on 28 December. Their digests stay here as a record only.
+
+## Windows host: binary input for overlay construction | 2026-12-29 · P2.01
+
+QEMU 11.1.4 opened `qemu-io write -s` inputs as text. On Windows, Ctrl-Z can
+end the read and CRLF can become LF. QEMU repeats a short pattern until the
+requested length is filled, so the byte count alone did not detect corruption.
+Patch 0012 uses `rb`. The host-only `BinaryPatternInput` regression compares
+synthetic output and both guard regions. Before: the plain control passed,
+four other cases failed. After: all five passed; the current worktree build
+passed 31/31 tests in `check_boot_chain.py`. No guest firmware was run.
+
+The previous 66 non-reference update starts at SPL PC `0xeeb0` are inconclusive,
+including the two old-firmware controls. The pre-fix experiment did not prove a
+firmware failure. No causal link to a specific image has been tested here. A
+future repeat must use new output, verify payload readback and retain the early
+serial log. The old map resumes by case name, not by QEMU build.
+
+## Binary input correction: four boot controls | 2026-12-29 · P2.02
+
+Windows QEMU 11.1.4, patch 0012, TCG single-thread, one vCPU, fresh QCOW2
+per start. Two modes ran concurrently per layout. Host seconds to the first
+Linux console line from process start (UART sampled every 0.25 s):
+
+| Input | Normal | Recovery | Pre-boot evidence |
+|---|---:|---:|---|
+| Reference | 28.0 s | 32.4 s | Both SML ranges agree with the reference |
+| Old-package layout | 27.3 s | 32.3 s | All 16 payload extents re-read and equal in each overlay |
+
+Both old-package controls had stopped at SPL PC `0xeeb0` before the fix.
+All four runs now show SPL, BL31, U-Boot, the verified-boot marker and Linux
+in order, in the requested mode. No irreversible-operation warning appeared.
+The base and old package matched their pre-run SHA-256 values. The original
+map was not reused. Logs and results are private in `Local/tmp/point2/rb-controls-20261229T110456Z`.
+
+Scope: the reference SPL with the existing DRAM training substitute was
+used for both layouts. The second layout uses the older package's 16 by-name
+writes only, not a full OTA. These are not Android userspace or recovery UI
+checks. None of the 64 intermediate/update-step starts have been repeated.
+
+## Corrected update-state replay | 2026-12-29 · P2.03
+
+The 64 names match exactly the numbered cases of the earlier series. No
+cached boots were accepted. The two reference and two prior-package cases
+are recorded separately in P2.02. This was a Windows QEMU 11.1.4 TCG run
+with the binary-input correction, one vCPU per VM, at most three concurrent
+VMs, independent QCOW2 overlays, the reference SPL and the existing DRAM
+training substitute. A midpoint is the half payload length rounded down to
+whole sectors, with the prior suffix retained. Each layout includes the
+preceding completed by-name writes in the original script order.
+
+| Input condition | Normal to kernel | Recovery to kernel | Total to kernel |
+|---|---:|---:|---:|
+| Halfway through the current write | 14/16 | 15/16 | 29/32 |
+| Current write complete | 16/16 | 16/16 | 32/32 |
+| Total | 30/32 | 31/32 | 61/64 |
+
+Observed stops, not inferred failure causes:
+
+- Half-written primary U-Boot: both requests stopped before BL31. The last
+  UART stage was SPL and both PC samples were `0xefe8`. At this step the
+  backup still has the previous payload. This does not establish whether
+  the backup was tried or why it was insufficient. Completing the primary
+  write reached Linux in both modes. Both backup-write layouts also booted.
+- Half-written boot image: the normal path's last UART stage was U-Boot and
+  the PC sampled at timeout was in TrustOS (`0xffffffffe00352a0`). Recovery
+  reached Linux. Both paths reached Linux after completing this write.
+- No repeat of the previous `0xeeb0` sample. No observed host errors or
+  permanent-operation warnings. A stopped case is a quiet-limit observation
+  (45 s without UART progress; 240 s overall limit), not a proven deadlock.
+
+The test counts are not a probability of recovery. The 32 logical states
+cover 18 distinct combinations of the written by-name payloads. Of the 16
+midpoints, six differ from both endpoints (primary/backup U-Boot, primary/
+backup TEE configuration, DTBO, boot). SML and TrustOS including their
+backups still match the prior version at the midpoint; system and vendor
+vbmeta already match the complete write. The other four payloads are
+identical in both packages. On this bench, stopping at the first Linux UART
+line says nothing about Android userspace, the recovery UI or restorability.
+This is not the full updater, a real power interruption, ROM/SPL update or
+physical-device test. No physical installation is justified by this result.
+
+Evidence: `Local/tmp/point2/rb-update-20261229T113711Z` (private). All 1,024 final
+payload extents matched expected bytes before boot, including prior suffixes
+for overlapping writes. All 64 archived UART traces were cross-checked for
+stage order and requested mode where reached. All input SHA-256 checks were
+unchanged, the log archive passed its CRC check and no test overlays remain.
+
+## U-Boot fallback: the header is read, the body is not | 2026-12-29 · P2.04
+
+**Correction to B04 and answer to P2.03.** A backup name and even a valid
+copy do not mean that the loader can use it. On the reference bench both
+U-Boot partitions are 1 MiB and their complete bytes compare equal. In each
+package the primary and backup payloads are identical to one another.
+
+The SPL's storage reader consumes one 512-byte header and compares its
+length field plus 1,024 bytes against a caller-supplied bound. The primary
+call allows 1,048,576 bytes; the backup call allows 565,248 bytes (552 KiB).
+This is a loader limit, not a GPT bound. The reference backup requests
+642,496 bytes. The previous package's SPL also specifies 552 KiB in the
+corresponding backup call and uses the same length test (static check only).
+
+| Primary | Backup | Request | Backup bytes required | Observed result |
+|---|---|---|---:|---|
+| Half new, half prior at the P2.03 cut | Prior intact | Normal | 641,328 | -2, then SPL 0xefe8 |
+| Same | Prior intact | Recovery | 641,328 | -2, then SPL 0xefe8 |
+| Complete new | Prior intact | Normal | Not requested | SML and U-Boot markers |
+| Same cut as the first row | Complete new | Normal | 642,496 | -2, then SPL 0xefe8 |
+
+The last row is a diagnostic control, not an updater step. In all three
+stopped cases one CMD18 starts at the backup's first sector. No payload
+request starts at its next sector. A host-side read-ahead of 64 KiB is not
+an SPL payload transfer. TCG block and register observations confirmed the
+size rejection path and the -2 return to the caller, which continues to
+its final check without having loaded the backup body. The loop at 0xefe8
+was sampled twice, 450 ms apart. No SDHCI error was reported. There was no
+handoff to U-Boot to select recovery. This does not diagnose a bad signature
+on the backup, an absent GPT entry, or a failure of the physical card.
+
+Scope: the unmodified storage and selection code of the P2.03 reference SPL,
+same DRAM training shim, QEMU 11.1.4 rb, TCG one vCPU. Stop at the first
+SML marker or 6 seconds of UART silence; P2.03 already ran the longer controls.
+All 16 written extents were checked in each overlay. Stock base, both packages,
+executable and P2.03 records retained pre-run SHA-256 values. No loader patch,
+security policy change, real device test, installation or restore. Keep the
+failure visible in the fidelity profile. Reject reliance on U-Boot redundancy
+in any future recovery plan until a separate recovery path is verified.
+Local numeric evidence only: `Local/tmp/point2/uboot-read-20261229T120919Z/storage-trace-summary.json`.
+
+## Damage map of the partitions | 2026-12-28 · P2.05, recorded on 30 December
+
+`damage_map.py` damages one thing at a time in a throw-away overlay: a partition erased, or one bit changed in the
+middle of its data, then both copies of the parts that have a backup, the boot partitions of the card and the
+partition table. The original loaders decide what happens. 101 cases, each started normally and with the recovery
+key held: 202 starts on the Windows PC, TCG, one CPU.
+
+| Damage | Normal start | Recovery start |
+|---|---|---|
+| `uboot`, erased or one bit | last stage SPL | last stage SPL |
+| primary partition table, erased | last stage U-Boot | last stage U-Boot |
+| `dtbo` or `l_agdsp`, erased or one bit | last stage U-Boot | last stage U-Boot |
+| both copies of `uboot`, `sml`, `trustos`, `teecfg` or of the partition table, erased | last stage SPL | last stage SPL |
+| both copies of `vbmeta`, erased | last stage U-Boot | last stage U-Boot |
+| `boot`, `vbmeta_system` or `vbmeta_vendor`, erased or one bit; `socko` or `odmko`, erased | last stage U-Boot | kernel |
+| `recovery`, erased or one bit | kernel | last stage U-Boot |
+| the other 78 cases | kernel | kernel |
+
+So four things have no safety net on the bench: `uboot` (P2.04 explains why its backup does not help), the primary
+partition table, `dtbo` and `l_agdsp`. Damaging any one of them stops the normal and the recovery start.
+
+Limits. "Kernel" means the first line of the kernel console: what Android does with damaged data later is not tested.
+A damaged SPL cannot be judged, because the mask ROM that loads it is not available. One start per case. The map
+predates patch 0012, but it only erases ranges and writes single bytes, which that fault does not touch. It describes
+the bench, not the physical radio, and it is not a list of partitions that are safe to write. Private evidence:
+`Local/tmp/point2/damage2/damage/damage-map.json` in the development root.
+
+## K6.01 — 29 December 2026 — Kernel 6.12 build and handoff check (local)
+
+**Question.** Does the original lab chain start the newly built kernel? **Not
+observed.** The ACK kernel runs on a generic ARM64 VM. Do not equate that
+result with acceptance by the K706 boot chain or functioning hardware.
+
+**Target (clarified).** Ossuret S8 / ROCO K706 is the radio family.
+The generic 7862 label does not establish a suffix. Both the embedded and
+captured runtime DTs set root `cpuinfo_hardware` to `Unisoc UIS7862S` and
+root `compatible` to `sprd,ums512`. Only the runtime DT also reports
+`UMS512-AC` in `chipid` under `/hwfeature/auto`. Use UIS7862S for the
+firmware target and the captured DT bindings for driver work (six A55,
+two A75). This is not an independent inspection of the physical chip.
+Do not substitute a tablet DT.
+
+**Build.** Android common `android16-6.12-2025-12_r3` (6.12.58, commit
+`1cec532ddb42eac6a194594d3dd00c14de1f01bd`), Android Clang r536225,
+AArch64, 8 jobs. Kbuild `olddefconfig` on the captured Linux 4.14.133 config,
+not a GKI certification. The 529 s build retained 1,077 of 1,360 active
+symbols. Legacy numeric zeros in BASE_SMALL and KASAN_STACK produced
+configuration warnings. 283 names were not emitted, not necessarily 283
+missing features. Verified embedded config and raw/gzip identity. The raw
+Image is 22,853,640 bytes; text_offset differs (0x80000 to 0), so physical
+placement remains a separate check if a trusted handoff becomes available.
+
+**Controlled comparison.** Windows, QEMU 11.1.4 binary-mode reader, TCG
+one vCPU, normal SPL/SML/TrustOS/U-Boot lab setup including the existing
+DDR training simulation. Independent QCOW2 children, full 35 MiB boot
+readback before each run, no other partition input changed. Times are lab
+seconds from QEMU start, not complete Android boot times.
+
+| Input | U-Boot | Trust success marker | Linux | Observation |
+|---|---:|---|---|---|
+| Unchanged reference | 1.5 s | 19.5 s | 4.14.133 at 26.4 s | Positive control |
+| New unsigned v2 body | 1.7 s | Not seen | Not seen | In TrustOS on stop at 49.7 s, including 42 s UART silence |
+
+AOSP v2 packaging reproduced the reference body byte-for-byte (19,509,248
+bytes, excluding trailing data). The separate 23,816,192-byte test body
+retained the captured ramdisk, DTB and command line, with adjusted kernel
+length and DT position. It fits the 36,700,160-byte slot. It is not an
+accepted signed equivalent. The observed endpoint is consistent with the
+negative integrity control, not a specific error code or a demonstrated
+kernel/CPU incompatibility. No policy change, install, physical I/O or
+new recovery claim. Removed both children. Rechecked both config captures,
+boot backup, stock base and QEMU executable by SHA-256, unchanged.
+
+**Independent tests.** Diskless QEMU virt/GICv3, two Cortex-A55 TCG vCPUs,
+no K706 firmware. The same Image executed AArch64 and ARM EABI5 PID 1
+probes checking the kernel release. The third AArch64 run loaded a separate
+SDHC R11P1 module built from `mmetem55/adt1061_kernel` at
+`94d5c92b036753d524c6dcdcf06a6827dad8d616` (normal external-module taint).
+Each run supplied a printk marker, SMP evidence and guest-originated shutdown.
+A reader parsing error in the initial ROM-address format was corrected and
+those initial readings excluded. Repeated all three probes from a fresh
+extraction of the local lab kit: 3/3. No matching SDHC hardware on virt:
+no driver probe, disk access, GPU, Android, real board or KVM result.
+
+Next: check SDHC clock, IRQ, DMA and
+storage dependencies against the captured interface. Treat original trust
+acceptance as a separate gate, not a driver problem. No release artifact.
+
+## K6.02 — 29 December 2026 — Linux 6.12 on the K706 model (local)
+
+**Scope.** Windows custom QEMU 11.1.4, K706 direct development boot, TCG,
+eight homogeneous Cortex-A55 vCPUs. Not `virt`, not KVM, not real big.LITTLE
+silicon. Firmware-reported UIS7862S, captured `sprd,ums512` compatible. Same
+6.12.58 kernel as K6.01. This run does not execute the original bootloader
+or trusted firmware. K6.01's lack of a Linux handoff there remains unresolved.
+
+The setup attempt A0 was rejected before execution due to RAM rounding.
+Use the exact 6,291,452 KiB backend. The captured first page is reserved:
+load the kernel at 0x80200000 (text offset zero), diagnostic DT at 0x83000000
+and lab initramfs at 0x84000000. Checked all 15 reservations and read back
+the three guest payloads before execution. A1/A2 replace only the `/chosen`
+command line and initrd bounds in a private copy. Early console is not proof
+of a working normal UART driver. No Android image or partition attached.
+
+| Run | Result | Evidence and limits |
+|---|---|---|
+| A1/A2 | FAIL | PSCI v1.1 SMC, GICv3, 26 MHz counter and eight CPUs, then synchronous external abort in `amba_read_periphid+0xbc`. Faulting load from X11 translated to 0x3c002fe0 (unmapped CoreSight funnel). |
+| A3 | FAIL | Disabling only that funnel moved the same abort to 0x3c003fe0. Not an isolated bad ID. |
+| B1/B2 | PASS, Linux only | Disable the 15 CoreSight PrimeCell nodes in the test DT only. Separate AArch64 and ARM EABI5 PID 1 programs checked kernel release, printed markers and requested poweroff. No device-model fix implied. |
+| B3 | PASS, load only | R11P1 module loaded, not evidence of a working controller. |
+| C1–C3 | BLOCKED | Blank sparse QCOW2, no backing. C1 output partial. C2/C3 identified the deferred supplier `LDO_VDDEMMCCORE` for `71400000.sdio`, even with the modeled PMIC enabled in C3. |
+| D1/D2 | BLOCKED | ADI bound, SC27xx PMIC on spi4.0 and `vddemmccore` registered. Explicit deferred reason changed to `supplier soc:pll1 not ready`. No SDHC driver link or MMC block device. No storage I/O result. |
+
+D1/D2 used isolated guest modules built from the K6.01 ADT1061 donor, with
+a distinct ADI driver name and explicit `sprd,sc2730-regulator` match for
+the ACK MFD child. Registration does not verify electrical behavior. The
+QEMU CPU map shows ADI and SDHC but not the G3 PLL syscon (0x323c0000), AP
+clock bank (0x20200000) or AP APB gates (0x71000000) in **this profile**.
+Next, verify the clock provider graph and model the required registers;
+prove card detection and data reads on synthetic media before any Android
+claim. Do not hard-code ready status or change the original DT or trust policy.
+
+**Reproduction.** Local private package `K706-K6.02-board-lab.zip` in the K6.02
+lab directory `K706-20261229T150629Z`; follow the included instructions with the
+matching K6.01 Image, unmodified private DT capture and custom QEMU. Fresh
+extraction: `linux64` reached PID 1 (21.34 s total); `power` repeated the
+PLL blocker (23.83 s total). Wall times include the probes; not Android
+startup times. Eight SHA-256 checks unchanged, including captured configs,
+boot backup, stock base, runtime DT, kernel, prior lab archive and QEMU.
+Temporary guest disks removed. No physical operation, Android, graphics,
+recovery, trust acceptance or installation verdict.
+
+## K6.03 — 29 December 2026 — Direct Linux clock providers and eMMC reads (local)
+
+**Scope.** Windows K706, QEMU 11.1.4 TCG (single translation thread), eight
+virtual Cortex-A55 CPUs, GICv3, same raw K6.01 Linux 6.12.58, same K6.02
+placement, PSCI, timer and test DT. Relative to the captured DT, only the
+three `/chosen` lab properties and the status of 15 unmodelled CoreSight
+nodes change. No clock phandle, regulator property, compatible string or
+interrupt was changed. No real filesystem or partition, stock disk,
+firmware, physical board, Android, KVM or trusted boot path was used.
+Local branch `experimental/pi4-kvm-gicv2`, working tree after `bd9efee`;
+the branch name does not describe the controller in this particular run.
+
+### Why the device waited for soc:pll1
+
+K6.02 had both a missing provider and missing MMIO. The ACK includes
+`CONFIG_SPRD_UMS512_CLK=y`, but its match strings are `sprd,ums512-*`, not
+these `sprd,sharkl5pro-*` names. Some clock IDs, in particular PMU gate
+IDs, also differ. Mapping only the registers **did not** fix the problem
+(E0 and G6). The R11P1 driver may fall back to 26 MHz if the source rate
+is zero. That is an explicit test failure, not a workaround.
+
+| Original consumer or dependency | Resolved clock | Bench implementation |
+|---|---|---|
+| `71400000.sdio` `sdio_clk_source` | G3 `[0]` RPLL | Three 32-bit words at `0x323c0000`, reference `ext-26m` |
+| `sdio_clk` | AP `[21]` `emmc-2x` | `0x20200090` bits 2:0, original SPL selector 3, Linux reparent to 4 |
+| `sdio_ahb_enable` | AP APB `[25]` `emmc-eb` | `0x71000000` bit 25 and SET/CLEAR aliases qualify the R11P1 clock |
+| AP clock bank | AP APB `[4]` | AP register gate; enabled by the lab provider |
+| G3 DT dependency | PMU `[0]` | Vendor ID 0 is ISPPLL gate, not RPLL's signal parent. Vendor `[6]` is RPLL gate. PMU latches are not full power models. |
+| UART0–2 | AP `[2,3,4]`, AP APB `[14,15,16]` | Crystal plus integer divider at `0x20200028/2c/30`; gate/reset lines retained |
+
+**Evidence and assumptions.** Six previously captured Linux 4.14.133
+recovery logs report the same 390 MHz eMMC **base clock**. They are not a
+PLL register dump. Field positions, selector order, bias table and clock
+operations were compared between ACK `drivers/clk/sprd/ums512-clk.c`,
+`pll.c` and the ADT1061 `sprd_common_clk` vendor description and headers
+at `94d5c92b036753d524c6dcdcf06a6827dad8d616`. Direct entry assumes a
+26 MHz reference, NINT 30, KINT zero and the divide-by-two postdivider.
+This is one consistent synthetic handoff, not a measured power-on reset.
+The 240 us settling time models the Linux delay. The lock bit is read-only;
+invalid feedback does not lock. The conservative VCO envelope is a lab
+assumption. TWPLL is not present: selector 3 does not silently drive a
+clock before Linux reparents. No dummy clock or forced successful probe.
+
+**Opt-in changes.** `emmc-clocks=on` requires `ap-apb=on`, direct TCG or
+qtest, `el3=off` and GICv3; it rejects chain and V3 register profiles.
+Default off. The board wires the AP gate, RPLL, eMMC selector, three UART
+dividers and the R11P1 input. Patch 0013 builds the new clock device and
+qualifies SDHC internal clock stability only with a connected input. It
+does not alter generic SDHCI clock handling. The discrete clock model
+is in `Emulation/QEMU/src/hw/misc/k706_emmc_clock.c`. The guest module in
+`Kernel/k706-emmc-clock` uses ACK CCF operations with a sparse vendor ID
+map; unlisted clocks are refused. It requires explicit `lab=1` in the lab
+initramfs and has no automatic modalias. Neither the original RADIO nor
+the existing ACK Image was modified. UART probe warnings before module
+load remain; UART0/1/2 all bound with 26 MHz CCF rates afterward. This
+does not test their serial protocols or bit accuracy.
+
+### Verification
+
+The sparse QCOW2 card is freshly created without a backing image for each
+run. There are two empty 4 MiB boot areas, no RPMB, and 244,252,672 user
+sectors. The guest opens its synthetic block device read-only and compares
+4 KiB each at user offsets 1 MiB, 1.5 MiB and 2 MiB with A5, zero and 5A.
+G8 instead seeds 69 at the last location. No partition table is needed.
+Each case read back the kernel, DT and initrd before running, checked 15
+reserved ranges and ended with a guest-requested power-off. Times below
+are wall seconds from QMP start through the lab observer, **not Android
+boot times** or an I/O benchmark.
+
+| Final build | Result | Evidence |
+|---|---|---|
+| G1, G2, G3 | READS_OK | 27.00, 14.42, 17.23 s. RPLL, AP and SDHC base 390 MHz. Each run: 3/3 correct blocks, ADMA2 selected, GIC INTID 42 from 18 to 21, gate closed and reopened. |
+| G4 | READS_OK | NINT 31 only; QEMU, CCF and SDHC agreed on 403 MHz; all blocks still matched. |
+| G5 | BLOCKED as intended | NINT 0, no lock, no G3 clock, no card. No 26 MHz FPGA success. |
+| G6 | BLOCKED as intended | QEMU hardware only: still `supplier soc:pll1 not ready`. |
+| G7 | BLOCKED as intended | K6.02 direct defaults: no new MMIO windows and same deferral. |
+| G8 | MISMATCH DETECTED | IRQ 18 to 21 again but the last block failed. Interrupts alone are not proof of correct I/O. |
+| G9, G10 | PID1_OK | ARM EABI5 and AArch64 control programs, no disk or new clock option. |
+
+`check_boot_chain.py` ran **39/39** firmware-free QEMU tests (31 prior and 8
+new, not the whole project suite). The initial migration test exposed an
+absolute expiry of 480000 ns on a destination whose qtest clock began at
+zero. VMState v2 of the new device now carries only the remaining delay.
+After migration during settling, lock and SDHC stability are still low at
+139999 ns and high one ns later. This is a qtest-to-qtest check, not
+migration to hardware acceleration. No changes to the existing chain state.
+
+**Reproduction.** From the same working tree after applying the standard
+QEMU patch series through 0013, use the new build, not the old staged
+binary. Run `python Emulation/QEMU/check_boot_chain.py --exe QEMU_PATH -v`
+with its runtime DLL directory on PATH; append `DirectEmmcClock` to select
+only these tests. Private package `K706-K6.03-clock-lab.zip` under the
+local kernel lab directory `K706-20261229T160714Z` includes instructions,
+module and PID 1 sources, initramfs, named control cases and selected
+evidence. The independent build produced the identical 144896-byte CPIO.
+Fresh CLI extraction: nominal exit 0 READS_OK (31.11 s), bad-marker exit
+2 MISMATCH_DETECTED (30.48 s). Eight local input hashes stable across final
+validation: captured DT, both configs, boot backup, stock base, K6.01 Image,
+K6.02 kit and the previous staged QEMU. No private binary tracked.
+
+**Limit.** MMC high speed, Linux bus request 52 MHz; not a 390 MHz card
+bus and not HS400 as seen in the captures. Optional clock and missing
+signalling-voltage warnings also occur in those logs; there is no proof of
+physical VQMMC behaviour. Hardware card reset, full PMU and actual transfer
+timing are not modelled. K6.01 trusted handoff and CoreSight remain separate
+blockers. Next: generated GPT and a read-only test filesystem, still on
+synthetic media; keep the three-block and IRQ controls.
+
+## K6.04A — 29 December 2026 — carOS kernel reconstruction (local, static only)
+
+**No identical build.** This is a source/ABI experiment, not a new boot result or a
+successful HS400 test. No change to the original kernel, device trees, firmware,
+boot chain, card, QEMU, Pi or radio. No signing, repackaging or module loading.
+
+The local carOS 1.40 system is Android 16; its Android 10 vendor and 4.14.133
+boot kernel date to July 20. Its recovery kernel dates to June 5. The October V3
+kernel is newer than both. Their compressed IKCONFIG and embedded board DTB are
+identical, as are both boot ramdisks. The three kernel bodies are different. Both
+boot kernels have the same 46,221 distinct named text symbols excluding linker
+erratum stubs, and all three agree on 9,752 exported names and version CRCs.
+Names or ABI agreement do **not** establish identical implementations.
+
+[carOS specifications](https://caros-project.org/specs.html) describe a generic
+system image on the factory hardware layer. The [project installer](https://caros-project.org/install.html)
+lists QF001.20260720.114610 as the minimum factory release. Those pages covered
+1.41 when checked. OEM reuse is plausible; the matching July factory package
+was not among the stock packages checked. Do not infer source ownership from
+build labels. Request the exact OEM base / corresponding GPL release and board
+patches rather than assuming a public SoC kernel is the manufacturer's tree.
+
+**Build comparison.** Three isolated Linux ARM64 4.14.133 Images and their two
+in-tree crypto modules, with Android clang r353983c, olddefconfig on the carOS
+input and no Pi/VM configuration. The public build loses 31 active items, the
+secondary control loses 25 and adds one. Build labels aligned privately to
+control metadata noise, not evidence of authorship. Independent 4.14 export
+parser and embedded configuration checked against each build's symbol and
+configuration files. This is not a signature, KMI guarantee or load test.
+
+| Input or variant | Same versioned exports | Changed | Absent | OTA Mali r27p0 matching requirements |
+|---|---:|---:|---:|---:|
+| V3 boot vs carOS | 9752 | 0 | 0 | 300/300 |
+| [strongtz](https://github.com/strongtz/linux-sprd/tree/d834a127aa46356c63bd5a59bc6d86c66ea371be) | 9586 | 67 | 99 | 300/300 |
+| Same plus the SDIO type callback | 9588 | 65 | 99 | 300/300 |
+| [Independent UNISOC source control](https://github.com/MotorolaMobilityLLC/kernel-sprd/tree/28b19e349ff5e2cbdf6bef05210d57bf87fcab09) | 2990 | 6702 | 60 | 157/300 |
+| K6.01 6.12.58 test, Mali only | — | — | — | 47/300 |
+
+Secondary control needed an OLED HBM configuration guard and still has a
+battery-to-init section mismatch warning. It is not the target board. The
+6.12 comparison uses the symbol list of the build whose Image was checked
+against the earlier artifact: 186 different Mali CRCs and 67 missing names.
+No claim of portability of a 4.14 module to 6.x.
+
+**Wireless ABI finding.** The common `sprdwcn_bus_ops` SDIO type callback
+is absent in the public import but present in the reference symbol tables.
+DWARF in three captured Wi-Fi, BT TTY and FM modules expects a pointer at
+offset 32. Rebuilt an isolated variant with this public UNISOC interface and
+the actual SDIO callback. The observed structure now has the same 37 field
+names and offsets (296 bytes, up from 288). Only `get_wcn_bus_ops` and
+`module_ops_register` changed export versions; both now match. No CRC edits.
+
+Of 18 alternative files (17 saved socko and one in the OTA), 1,806 versioned
+kernel imports counted with repetitions and 15 peer imports now match. There
+are 13 additional unversioned peer references resolved by name only. The two
+Mali modules are alternatives. The optional Synaptics module overlaps two
+stock built-in symbols. This is NOT evidence that all modules can load or that
+the head unit uses the UNISOC FM and BT paths for automotive functions.
+
+**Hardware gates.** Six distinct saved recovery logs each show Goodix 911
+identification and input registration, `back_det`, the two 360 inputs, elink
+panel setup and Marlin SDIO activity. The public rebuild lacks the K706
+GT9xx, reverse, elink and AK7604/AK7738 entry points. Many touch alternatives
+in DT do not prove many physical chips. Identify the actual audio codec and
+trace GT911 remapping, learned keys and reverse handling before selecting
+replacements. No transfer mode or voltage changes. Keep the K6.03 control,
+HS400 investigation, trusted handoff and P2.04 recovery risk separate.
+
+The private K6.04A comparison kit has a replay recipe, public-source deltas,
+per-file table and static results only. Both patch contexts, original config
+extraction, independent vendor reconstruction, three export parsers vs build
+outputs, four malformed report controls and an empty-table control were checked.
+The full replay wrapper was not rerun end-to-end; the builds were run individually.
+Twelve selected original/reference inputs retained their SHA-256. No device test,
+boot campaign or whole-project regression rerun for this static comparison.
+
+## K6.04B — 29 December 2026 — Published drivers and 6.12 compile gates (local)
+
+**Correction to the K6.04A attribution hypothesis.** The [carOS authors](https://github.com/mbreitzke/caros-kernel-sources/tree/111edecffd1c2c2cf3652f8370e2f4a91269cbd3)
+explicitly say the QF factory boot image of July 20 was used unmodified and
+they do not have the corresponding kernel sources. The full local carOS 1.40
+boot image and the vendor Mali module independently match their published
+SHA-256 values. The October ROCO V3 build is distinct. No separate July
+factory package was used in this comparison. The authors used the public
+[Iscle tree](https://github.com/Iscle/android_kernel_unisoc_ums512/tree/9d88b309b1eaf38f7bdf910f094af530d3178fe7)
+to prepare a module build environment, not to replace the running kernel.
+
+**Mali evidence.** Built the public carOS r27p0-01eac0 SharkL5Pro source twice
+with Android Clang 9: first against the K6.04A strongtz SDIO control, then a
+fresh Iscle 4.14.133 build using the published build config and a relative
+devfreq include path. Both match the shipped module on 300/300 versioned
+requirements, all 1,088 named functions, all 324,864 bytes of unrelocated
+`.text`, `.init.text`, `.exit.text`, `.rodata` and `__versions`. Neither is
+byte-identical as a file. `.modinfo` and relocation records differ. Normalized
+code-relocation differences resolve to 2,428 string references with identical
+final path components. No module was loaded. No GPU performance or 6.x binary
+compatibility is inferred. The original ROCO driver is r21p0.
+
+**Independent 6.12.58 tests.** Built a separate Android common Image and
+modules at `1cec532ddb42eac6a194594d3dd00c14de1f01bd`, adding modular Goodix,
+Panfrost, SPRD MCDT and the SPRD SDHCI stack to the earlier configuration.
+This did not replace the tested K6.03 clock/eMMC control. Used the independent
+[Ossuret reference](https://github.com/Thugmek/ossuret-yocto/tree/3178ee7de409a0979a316c1ab3f8f8df12aad5a0)
+as a donor only. Initial board object pass 2/11. Adapted void remove callbacks,
+header and include paths, ASoC DAI and jack interfaces, GPIO lookup/polarity,
+debounce and built-in provider handling. Verified 19 explicit audio trigger
+pairs use POST; unsupported trigger values are not silently translated. Used
+the real SC2730 headset source rather than the donor placeholder. The private
+source kit replayed in new scratch space with the same prepared build outputs:
+
+| Gate | Outcome | Limit |
+|---|---|---|
+| SC2730 regulator, I2C, mailbox, PHY, ASoC, headset, VBC, AGDSP, SIPC, memory and MCDT | 15/15 ARM64 objects | No final board link, supplier resolution or hardware probe |
+| DRM, DPU, DSI and D-PHY PLL | 4/4 ARM64 objects | Isolated compile; donor PLL changes need variant isolation |
+| Alternative Goodix 6.12 source | module linked | Binding, signed coordinates and calibration differ |
+| Offline input and panel contracts | 7/7 synthetic tests; 3/3 saved panel lists parse | Not electrical validation, not a QF driver |
+| 6.12 boot, display, GPU, audio, automotive input on board | NOT TESTED | No device connected, no flash, no authorization implied |
+
+**Board-specific evidence.** The panel selected in the saved runtime tree is
+QF index 78, K0909S4936-T08-59-V1, four DSI lanes, native 720 by 1280,
+not the independent project's 1024 by 600 panel. Both OEM kernels subtract
+one byte at the panel initialization call. Exactly 205 valid six-byte records
+precede the terminal zero in the 1,231-byte property. Both 10-byte sleep
+lists parse without subtraction. Do not copy sequences from the donor.
+The two saved touch learning tables agree: five populated signed coordinates,
+not the donor layout. The same GT911 version is available in a public 4.14
+BSP but the QF remap and learn logic is not. Both builds sample reverse and
+side lines in the IRQ handler, then queue 25 ticks at HZ 250 and rearm the
+opposite level. The local non-driving model checks event sequences, not
+physical polarity or lamp/camera power outputs.
+
+**Remaining blockers.** The SC2730 is supported by the saved logs and DT.
+The external codec node name and compatible disagree; AK7604 and AK7738 are
+both present in the OEM kernels. The generic AK7738 reference failed 6.12
+and raised warnings on 4.14. AK7604 board sources were not recovered. WLAN
+failed on an nl80211 API mismatch, Bluetooth lacks a notifier, FM linked but
+has more imports. Camera core and sensor depend on missing IOMMU and charger
+providers; VDSP imports differ. Do not substitute those modules for the
+actual MCU/UART paths. Keep automotive functions and audio routing open.
+
+**Next.** Check in-tree link, modpost and DT supplier relationships for a
+non-deployable 6.12 board build. Test QF-specific panel, remapping, GPIO and
+audio power contracts independently. No change to HS400 or recovery gates.
+The private local kit contains 1,477 selected source/reference files, pinned
+provenance, changes, tests, matrix and a per-file manifest. All 17 measured
+original/reference inputs retained SHA-256; earlier build controls remained
+unchanged. No whole-project regression, Android boot, GPU runtime or physical
+test was performed in this source-recovery task. No commit or remote publication.
+
+## K6.04C — 29 December 2026 — Integrated 6.12.58 (local; not for installation)
+
+**Result: kernel linked and independently reproduced. The direct Linux profile
+with I2C5 still enabled FAILS. An isolated DT can reach diagnostic PID 1.**
+This is not an Android boot, a handoff by the original loader, a signed image,
+a complete UIS7862S BSP or a board safety approval. No physical, Pi or CM3588
+trial. No update to any original partition, DTB, QEMU binary or K6.03 control.
+
+### What changed
+
+Separate export of Android common `1cec532ddb42eac6a194594d3dd00c14de1f01bd`,
+Android Clang r536225 (19.0.1), resolved 6.12 configuration derived from the
+K6.04B lab. No 4.14 module reuse. The new `K706_INTEGRATED` subtree selects
+real VBC, headset, codec, ASoC helpers, DSP access, IPC, MCDT, regulator, PHY,
+mailbox and hardware I2C code. It includes the missing PCM, FE DAI, message
+and power-domain providers. Keep one SC2730 regulator and one ADI provider.
+Werror, ARM compat, 4 KiB pages, modversions, SELinux and dm-verity support
+remain selected; compiled support is not evidence of Android enforcement.
+The AArch64 output `6.12.58-k706-604c-integrated` is a 23,701,512-byte raw
+Image. A fresh git export plus 10 edited files and 71 new board files rebuilt
+the same Image. The final lab module and observer changes were regenerated in both trees.
+
+| Check | Outcome | Scope |
+|---|---|---|
+| In-tree build, link, modpost | PASS | All 15 K6.04B board objects plus 9 additional K706 objects, not 24 complete subsystems. No undefined kernel symbols. |
+| Other linked objects sampled | PASS | 4 SPRD DRM objects, Goodix core and firmware loader code, Panfrost core, ACK SDHCI, ADI and the distinct upstream MCDT path. |
+| Four new modules | PASS, static | AArch64 and matching vermagic; isolated depmod checks against both symbol files. Clock and R11P1 require explicit lab opt-in, no auto aliases. Two standard modules are not K706 drivers. |
+| Independent checks | PASS | Identical configuration, Image, vmlinux, System.map, Module.symvers, four modules and four final cpio payloads (13/13). Final six-file probe manifests also identical. |
+| Host-only display logic | PASS, limited | Variant-specific Hz input and 552000 kHz conversion, 2208 MHz VCO, output divider 4. Tested all 2,343,751 integral in-range kHz inputs, five rejected rates, twelve ordered register writes and twelve injected write failures. No MMIO, display output or PLL lock inferred. |
+| Offline contract regression | PASS, 7/7 | Panel framing, signed edge windows and modelled input events, not real GPIO or touch. |
+| Standard K6.03 direct Linux fixture | FAIL | Repeated early abort on HW-I2C5. The final control failed at the same instruction. |
+| Isolated AArch64 and AArch32 PID 1 | PASS, synthetic only | Both ABIs executed on ARM64. Eight virtual CPUs online. One extra DT status change. |
+| eMMC positive control and alternate PLL | PASS, storage checks only | 390 and 403 MHz controller source; 52 MHz requested. Three reads, ADMA2, interrupt count 18 to 21. Does not clear the supplier warning. |
+| Negative controls | EXPECTED | Model clocks absent, module withheld, or no lock: blocked. Incorrect second marker detected. No false data success. |
+| Android, physical K706, original handoff, GPU/scanout, live audio, HS400 | NOT TESTED | No claim of safety or readiness. No full project regression run. |
+
+### Identified limits, not workarounds for the radio
+
+- The former CPU-only fixture did not provide ADI. Its built-in driver now
+  touches that address and faulted. Require the existing QEMU PMIC model for
+  all cases. Independently, the K6.03 direct fixture (three chosen edits and
+  fifteen CoreSight status edits) faults on the HW-I2C5 status access at
+  `0x32060014` in `sprd_i2c_hw_clear_ack`. No QEMU FlatView coverage for
+  `0x32060000..0x32060fff`. The original-chain latch is not a bus model.
+  All six saved radio logs also have the four clock lookup complaints, but
+  they get a FAN53555 ID response. The clocks alone do not explain the abort.
+- Diagnostic `bench-*` cases add exactly one in-memory status change, only if
+  the entire I2C5 window is absent. That also removes its voltage-controller
+  children from the test. Never propagate this status to a target DT. QEMU
+  runs eight A55s under single-thread TCG/GICv3 and injects a fresh cpio,
+  not the production topology or persistent Android storage. In isolation
+  ADI, the SC2730 regulator (32 supplies), audio memory and IPC have driver
+  links. Three read-only 4 KiB samples and INTID 42 check a fresh synthetic
+  card. R11P1 used the lab clock path, **not** the built-in ACK SDHCI driver.
+  The early UART warning, missing signal voltage and incomplete card reset
+  are still visible. Clock input is not the card transfer rate.
+- The mailbox code expects a `clk` phandle; the actual DT has `syscons` and
+  `syscon-names` via AON. Its two banks and AON control lack MMIO coverage
+  here. Both ADC and codec wait for calibration; `NVMEM_SC27XX_EFUSE` is not
+  selected in this build. VBC waits for the pinctrl state and the ASoC card
+  waits for GPIO. No calibration values were invented. The donor modem wake
+  notifier is not a working modem path. A loaded IPC driver is not ADSP audio.
+- Six of twenty selected literal OF checks do not match: DPU, DSI, Panfrost,
+  touch bus, Goodix endpoint, and upstream SDHCI. A matching string alone is
+  not proof of binding. Original QF graph/DPHY, portrait panel, panel power
+  and signed button transforms remain open. No 4.14 Mali, WLAN/BT/FM,
+  external AK DSP, camera, proprietary HAL or VDSP module was transplanted.
+- The early observer used the wrong adapter number and headset path for two
+  fields. Those fields are superseded by checks of I2C3 at `0x70600000`,
+  endpoint `0x5d`, ADC and codec below the actual PMIC. One expanded observer
+  run lost its required final log marker after the printk burst and remains
+  INCOMPLETE despite data reads. The final observer batches short messages,
+  preserving logging limits and every required check. A separate intermittent
+  `device_links_driver_bound` warning at offset `0x208` during deferred probe
+  points to a managed supplier not in `DL_STATE_CONSUMER_PROBE`. Do not hide
+  the warning, change fw_devlink defaults or claim the graph is healthy.
+  The final 390 MHz, no-lock and bad-marker runs showed this warning.
+- The initial 403 MHz trial reached its expected CCF rate, then aborted in
+  `sprd_reset_ios` after deferred probing reached the SD socket at `0x71100000`.
+  Three active slots share `sprd,sdhc-r11p1`. Only the lab R11P1 module now
+  checks opt-in, machine, active node, exact resource, `sdio_emmc` name,
+  8-bit width and non-removable property before allocating or mapping anything.
+  Neither the DT population nor the raw Image changed. Rebuilt the module in
+  both trees. Two positive C checks and 17 deliberate rejections passed.
+  The 403 MHz repeat completed its reads. This does not validate SD/Wi-Fi or
+  demonstrate that the original late-probe order happened again: none of the
+  last nine boots recorded a new request for that second socket. In the slow
+  attempt ASoC also logged a dummy-codec fallback, not a working audio path.
+
+**Next gate.** Reconstruct the actual HW-I2C5 and FAN53555 interactions using
+board evidence, including timeout, busy, ACK and IRQ behaviour. Remove the
+diagnostic exclusion and repeat the same controls. Identify the supplier and
+consumer behind the intermittent warning; then resolve AON/mailbox, verified
+calibration supply and pinctrl/GPIO. Keep the panel/Goodix, GPU ABI/IOMMU,
+HS400 and recovery gates independent. The original U-Boot path and recovery
+concerns remain open. The private kit contains the source delta, compiled
+artifacts, resolved config, build procedure, bench and all 26 trial summaries.
+Windows readback checked all 149 manifest entries. In the final nine trials,
+eight scoped expectations held; the default profile still failed.
+All 17 measured original/reference inputs and seven prior build controls kept
+their SHA-256 values. No raw private records in Git. No commit or publication.
+
+
+## K6.04D — 29 December 2026 — Driver suppliers and DT contracts (local diagnosis)
+
+**Decision: no deployment.** The kernel, two opt-in test modules, QEMU model,
+firmware and captured tree are unchanged. This is a supplement to K6.04C, not
+another kernel or a flash payload. The goal is to distinguish missing model
+behaviour from faults that would survive on the UIS7862S board.
+
+### First failure vs board evidence
+
+The existing K6.04C control 24 (18 in-memory K6.03 DT deltas, not stock) aborts
+on HW-I2C5 status at `0x32060014`, `sprd_i2c_hw_clear_ack+0x18`. Built-in OF
+matches exist for the controller and `fcs,fan53555`. The CPU map lacks the
+status word. The board tree lists four clock names without the clock references.
+All six original recovery logs show four clock lookups failing, then a real
+`5-0060` reply (Option 14, Rev 1) and a regulator probe failure `-22`. The
+6.12 Fairchild code also rejects that option. Do not substitute a supported ID,
+infer the exact chip, change voltages or assume that address `0x62` replies.
+Model the bus, status, IRQ, ACK, busy and failure paths and retest with I2C5
+present before attributing this abort to the board. No Android or U-Boot test
+was attempted here.
+
+### Recorded controls
+
+Added a read-only sysfs sampler to a separate lab initramfs. Same 6.12.58
+K6.04C Image, direct eight-CPU TCG bench, synthetic storage with no original
+backing; 19 DT deltas in RAM include the one **diagnostic** I2C5 exclusion in
+all four cases. Device counts are selected platform driver links, not a device
+census. Link status is sampled before and after loading the lab modules.
+
+| Trial | Clock setup | Bound paths | Active supplier pairs after | Observation |
+|---|---|---|---|---|
+| D1 | lab nominal | 5 to 13 of 35 | 12 of 31 | Three synthetic reads; two distinct warning timestamps at one site. |
+| D2 | clock module omitted | 5 to 5 of 35 | 0 of 31 | Expected block, controller module present, no usable eMMC. |
+| D3 | RPLL not locked | 5 to 11 of 35 | 7 of 31 | UART0/1/2 bound, eMMC waiting for `soc:pll1`, no reads. |
+| D4 | lab nominal, expanded observer | 5 to 13 of 38 | 12 of 36 | Reads reproduced. D-PHY exists, unbound. No new warning in this trial. |
+
+The first five paths are ADI, SC2730 regulator, MCDT, audio memory and SIPC.
+Both nominal cases requested 52 MHz and INTID 42 advanced from 18 to 21. This
+is neither HS400 nor an eMMC reset, tuning, filesystem or recovery validation.
+D1 emitted `device_links_driver_bound+0x208` twice under deferred probe between
+registration of ttyS1 and ttyS2. Count identical console copies only once. The
+specific link is **not** identified; instrument origin, target and state, not a
+probe-order workaround. This warning is not cleared by D4. The D-PHY path used
+in D1–D3 was a lookup miss; D4 used the verified `20400000.dphy` device. Twelve
+links active in D4, eight available, twelve dormant and four not exposed at the
+sampled path. No direct parent link is not proof a child dependency is absent.
+
+### Compatibility decisions
+
+* Runtime tree: 871 nodes, 441 handles, 286 of 296 compatible nodes enabled
+  with their ancestors. Checked the AArch64 OF layout and extracted candidate
+  metadata from vmlinux and the two lab modules. Of the enabled nodes, 52 have
+  built-in candidates, seven lab-only, 227 neither. This is **not** a count of
+  defective drivers: manual lookup, fixed clocks, MFD children, alternatives and
+  tables unrelated to a platform driver's actual binding all matter. Selected
+  graph: 685 references, 230 clock requests, 43 vendor codec selectors. This is
+  not a complete DT schema check.
+* Compare the captured legacy ABI to the public 4.14 SPRD source as a reference,
+  not proof of factory source identity. Sixteen `sharkl5pro` clock controllers
+  vs fifteen UMS512; fourteen banks retain legacy symbolic slots, no direct
+  secure AP CPU equivalent, all eleven legacy PMU gate numbers shifted by ten.
+  Of 230 requests, 182 retain symbol and number only, 44 are fixed clocks and
+  four would silently select the wrong PMU entry after a compatible-only alias:
+  `pll1`, `pll2`, `mpll1` use slot 0 (ISPPLL gate, now 10, not 26M_AUD),
+  `dpll0` slot 1 (DPLL0 gate, now 11, not 13M). Do not mistake the PMU edge for
+  the RPLL parent (`ext-26m`). The opt-in four-bank module has 12 slots covering
+  14 requests. Validate clocks, register semantics and lock loss, not spellings.
+* AON gate 25 to HW spinlock and its edges to PMIC eFuse, ADC and AGDSP remain
+  dormant. Locks 12/4/11 respectively. SC2730 NVMEM support exists but is off.
+  ADC and codec defer on `calib@1` and `calib@3`; thermal waits for ADC. Verify
+  read-only evidence, never write OTP or inject made-up calibration. Missing
+  AON APB, spinlock, GPIO, pinctrl and mailbox mappings in the direct profile.
+  VBC defers on `vbc-iis2-3`, card on GPIO, extcon on PMIC EIC. The selected
+  GPIO and EIC compatibles do not match this board.
+* Mailbox code looks up `clk` manually rather than `syscons` named `clk` in
+  the capture. All four trials report failed `mailbox_gpr` mapping. Imported
+  AGDSP access thread lacks initial SMSG exchange and uses a local count rather
+  than the reference shared one. A `ready` flag or an SIPC binding is not audio
+  or QF05 evidence. Primary 54 DAI links: 41 zero selectors, one special
+  OFFLOAD dummy playback, 11 SC2730 and one unconfirmed `akm,ak7738` route.
+  All six original logs show 42 parser messages and a successful OFFLOAD dummy
+  mapping. Do not count those as 42 missing codecs. Verify the playback DAI
+  registration separately.
+* Touch: first supply I2C3 (missing AP APB 12 / AP 8 in the lab and mismatched
+  compatible), GPIO and wiring, then GT911 (`911_1060` in all six captures).
+  Verify reset/IRQ and rails rather than replacing the `gt9xx` string. DSI port
+  1 leads back to the DPU; the current driver looks there for the panel bridge.
+  The board uses port 0 through D-PHY. AP AHB to DPU/DSI and PLL2 to DPU/GPU
+  remain dormant. Display IOMMU support is off and its binding differs. Panfrost
+  cannot treat AON GPU gate index 8 as a core rate. Verify PHY/syscon contracts,
+  panel, GPU power, OPP, userspace ABI and USB/EXTCON independently.
+
+**Recheck.** Desktop CLI and the in-memory graph agree on 1,244 inventory rows;
+two artificial DT errors and three malformed observation cases were detected.
+Four decodes agreed with their recorded samples. Verified 17 original/reference
+hashes, seven earlier build controls, 81 source entries, original and observer
+fixture manifests, prior kits and Image. Private report and 28-entry evidence
+manifest under `Local/kernel-6.12/K706-20261229T220053Z` in the development root.
+No private input, unfiltered log, firmware or compiled payload added to Git.
+
+
+## K6.05 — 29 December 2026 — AON HW-I2C5, direct ARM channel (local)
+
+**Result: the previous I2C5 abort is resolved for the direct lab when explicitly
+enabled. Not an Android boot, a regulator qualification or a flash candidate.**
+No modification of the physical radio, K6.04C kernel/ramdisk, firmware, capture,
+backups, partition images or other profiles. The normal machine property is off.
+No writes to physical I2C, GPIO, regulators or eMMC. Private evidence remains in
+the development root under `Local/kernel-6.12/K706-20261229T223931Z`.
+
+### Contract and boundary
+
+* `-machine k706,el3=off,gic-version=3,hw-i2c5=on` selects the direct TCG/qtest
+  implementation. Chain, EL3, V3 register lab, other accelerators and GICv2 are
+  refused for this option. Without it, direct boot still has a hole at this
+  address; `chain=on` keeps its previous latch. No alias of AP I2C0/4, no
+  generic MMIO fallback. New controller and responder in `sprd_hw_i2c.c`, board
+  routing in `k706.c`, Meson patch 0014. New isolated tests and direct wrapper
+  use the project's normal build overlay.
+* The K706 capture has the `sprd,sharkl5pro-hw-i2c` binding, 4 KiB at
+  `0x32060000`, SPI 68 level-high (GIC INTID 100), 1 MHz request, four clock
+  names but no phandles. The public SPRD 4.14 reference and K6.04C ARM channels
+  are identical through probe; only driver removal differs. They use a 26 MHz
+  fallback, divider words `00030005` and zero, hold `14` hex, `CTL 100/106`,
+  `HW_CTL 30`, `PRIL 64` (hex). Both poll `ARM_RD_DATA` bit 31. The driver
+  does not request a handler for the IRQ. The atomic poll arguments are in
+  microseconds despite the vendor timeout comment.
+* ARM read command `+13c` uses a 7-bit address in bits 16:10 and an 8-bit
+  selector in bits 9:2. Selector write, repeated START, byte read, master NACK
+  and STOP operate on a real QEMU I2CBus. The write path uses `+134/+138`.
+  Model pending/debug, BUSY, NACK, DONE, reset, and gated IRQ; refuse invalid
+  commands/registers instead of returning fabricated programming success.
+  Model assumptions: duration from standard-mode LOW and start hold, virtual
+  26 MHz ticks, 9 clocks per byte; IRQ on completion and W0C derived from the
+  related AP design, not measured. Failed reads keep data invalid. Unused
+  diagnostic words for autonomous channels return zero with a trace. No HS
+  master code, wire timing, clock tree, automatic HW DVFS, supply programming
+  or proof of IRQ-clearing behaviour on silicon.
+* Six recovery logs show the same response at `5-0060`. Model only ID1/ID2
+  selectors 3 and 4, low nibbles 14 and 1; unknown upper nibbles zero. Commands
+  `0x1800c` and `0x18010` return ACK and data `0x0e`, `0x01`. The unchanged
+  Linux driver rejects this combination with -22, then the kernel continues.
+  Unknown selectors and writes NACK. The DT describes `0x62` but its response
+  is unknown; no such device is supplied. A test-only TMP105 at `0x49` checks
+  the positive write path and is never instantiated on the boot bench.
+
+### Validation and failed attempts
+
+* Isolated Windows UCRT64 build from the pinned QEMU 11.1.4 archive: 2,074
+  Ninja steps, with all project overlays. Incremental and independent builds
+  each passed **14/14 new register tests and 39/39 existing device tests**.
+  This is not the entire Android laboratory/public regression matrix. No live
+  KVM, stock firmware or Pi guest was used in this step. Existing Windows
+  QEMU executable, earlier sources, 17 inputs, seven prior controls, 81 source
+  entries and fixture manifests rechecked unchanged.
+* Initial qtest run 12/14: zero-duration step invalid in qtest and the save
+  wrongly used absolute virtual time. Measured at source time 19,000 ns:
+  pre-fix completion at destination 34,002 ns, not 15,002. Save remaining
+  ticks instead; reject inconsistent phases; restore timer and IRQ. The test
+  now checks one ns before and exactly at completion. Migration tested only
+  between matched diskless qtest machines, never transferred across hosts.
+* E01 read both IDs but hit a host observation limit of 100 s before PID 1.
+  The subsequent host budget is 300 s (silence limit 65 s); **no guest timeout
+  changed**. E02 ran through the synthetic reads. E03/E06 absent responder:
+  address NACK, Linux -110. E04/E07 injected stuck bus: no reply, Linux -110.
+  Both are negative tests; the independent eMMC reads still succeeded.
+* E05 nominal, E08 ARM EABI5 and E09 AArch64 PID 1, E10 no RPLL lock, E11 no
+  clock module, E12 bad marker and E13 NINT 31 (403 MHz base) met their scoped
+  expectations. E14 with model off reproduced the old fatal external abort in
+  `sprd_i2c_hw_clear_ack+0x18`, not a successful boot. All 18 guest attempts
+  used the 18 direct in-memory deltas, no additional I2C5 exclusion.
+* E15/E16 lab-shell previews; E17 normal PowerShell policy denied before VM
+  launch. No execution-policy change. E18 tested a separate Python launcher.
+  E19 on the freshly built final executable: eight CPUs, driver link
+  `sprd-i2c-r9p0`, both ID reads and expected -22, PID 1, synthetic eMMC
+  three marker reads, 52 MHz requested, INTID 42 from 18 to 21, controlled
+  shutdown in 23.56 s wall from guest start. No kernel warning site in E19;
+  previous K6.04D warning not declared resolved. Not a performance benchmark.
+* `pi4/watch-k605 --follow` displays filtered live events, or a clearly marked
+  final replay on the Pi. E18 and E19 both confirmed through real SSH with
+  a live and a final readback. Only a user-mode viewer and latest selected
+  events, no Android images, no port opened or display reconfiguration. Both
+  HDMI outputs reported disconnected. No claim of visible HDMI or native Pi
+  execution. Closing the viewer is independent of the Windows test.
+
+**Next: K6.06.** Translate the four actual PMU requests and the AON gate
+contracts before exposing more MMIO. Verify the frequency, hardware lock and
+register semantics, including loss of the parent. Mailbox GPR, HW spinlock,
+SC2730 calibration and pinctrl/GPIO still block consumers. Keep identification,
+board power, HS400, stock loader handoff, recovery and Android as separate gates.
