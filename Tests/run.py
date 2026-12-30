@@ -20,6 +20,7 @@ sys.path.insert(0, str(DEV / 'Scripts'))
 from Automotive.qf import Frame, Decoder, MemoryWire, SPEC, command, describe
 from Testbench.lab import Bench, server
 from BSP.contract import contract
+from known_digests import RECORD, known
 from verify import RAW, LOCAL, digest, layout
 import re
 import struct
@@ -314,9 +315,8 @@ class FirmwareTests(unittest.TestCase):
             Converter(FIXTURE, 128)
 
     def test_isr_provenance(self):
-        from MCU.qf05 import EXPECTED
         report = self.finished
-        self.assertEqual(EXPECTED, report['firmware_sha256'])
+        self.assertEqual(known('mcu.bin'), report['firmware_sha256'])
         self.assertEqual(0, report['patches'])
         self.assertEqual(91, report['irq'][27])
         uart = report['uart'][0]
@@ -1117,8 +1117,7 @@ class StockBaselineTests(unittest.TestCase):
         return [r for _, r in sorted(runs, key=lambda item: item[0])][-count:]
 
     def test_stock_symbols(self):
-        self.assertEqual('2c944a86efafb124e56d15bf912525f23dacf4acdbbaf51e55877bf9651f0776',
-                         hashlib.sha256(self.image).hexdigest())
+        self.assertEqual(known('boot/Image'), hashlib.sha256(self.image).hexdigest())
         table = Kallsyms.from_image(self.image)
         self.assertEqual((89609, 256, 8), (table.layout.count, table.layout.alignment, table.layout.marker_width))
         self.assertEqual('sprd_sip_svc_init+0x48', table.symbolize(table.lookup('sprd_sip_svc_init') + 0x48))
@@ -1846,7 +1845,7 @@ class GraphicsLabTests(unittest.TestCase):
         """E-S3-AFBC-POLICY: IP capabilities are immediates; only CPU usage (mask 0x66) forces linear."""
         from Emulation.graphics import afbc
         result = afbc.analyse(afbc.load_original_gralloc())
-        self.assertEqual('9d5ab7d95b67d7b4e363492b00e5988cc634f6349fe35810ce2f2b943be1f706', result['sha256'])
+        self.assertEqual(known('/vendor' + afbc.GRALLOC_PATH), result['sha256'])
         self.assertEqual('gralloc.gondul.so', result['soname'])
         self.assertEqual([], result['loader_imports'])                          # no dlopen/dlsym probe
         self.assertEqual(['ro.product.device'], result['property_names'])
@@ -2455,7 +2454,7 @@ class AdaptationLabTests(unittest.TestCase):
     def test_original_32bit_gralloc_has_one_initialiser(self):
         from Emulation.graphics import afbc
         result = afbc.analyse_arm32(afbc.load_original_gralloc(path=afbc.GRALLOC32_PATH))
-        self.assertEqual('f09b1aeacde6e05cab29632c778ed45b6f8d62d486b6bf0a9833918a237ccaa9', result['sha256'])
+        self.assertEqual(known('/vendor' + afbc.GRALLOC32_PATH), result['sha256'])
         self.assertEqual(40, result['machine'])                                       # EM_ARM
         self.assertEqual('0xa5c4', result['initialiser'])
         self.assertEqual(['0xa568', '0xa6fa', '0xa79e', '0xad1e', '0xb014'], result['initialiser_callers'])
@@ -2470,16 +2469,14 @@ class AdaptationLabTests(unittest.TestCase):
 
     def test_gralloc_linear_changes_one_byte_per_immediate(self):
         from Emulation.graphics import afbc
-        expected = {afbc.GRALLOC_PATH: (['0xd770', '0xd954', '0xda90', '0xdccc', '0xe508', '0xe5c0'],
-                                        'f6e54f208138e2de770d5a923da016c727acc982cccdd270a5add1ccfeb5fcbb'),
-                    afbc.GRALLOC32_PATH: (['0xa5de'],
-                                          '20c4298c327a750e9a2f55cf1fc25987100ea24370b950ef19eebdbd83b7f92c')}
-        for path, (offsets, digest_after) in expected.items():
+        expected = {afbc.GRALLOC_PATH: ['0xd770', '0xd954', '0xda90', '0xdccc', '0xe508', '0xe5c0'],
+                    afbc.GRALLOC32_PATH: ['0xa5de']}
+        for path, offsets in expected.items():
             original = afbc.load_original_gralloc(path=path)
             patched, records, before = afbc.with_gpu_capability(original, 0x188D)
             self.assertEqual(offsets, [record['file_offset'] for record in records])
             self.assertEqual(len(offsets), sum(1 for a, b in zip(original, patched) if a != b))
-            self.assertEqual(digest_after, hashlib.sha256(patched).hexdigest())
+            self.assertEqual(known('a10emu/gralloc-linear/vendor' + path), hashlib.sha256(patched).hexdigest())
             after = afbc.analyse(patched) if patched[4] == 2 else afbc.analyse_arm32(patched)
             self.assertEqual({'gpu': 0x188D, 'dpu': 0x807}, after['caps'])
             self.assertEqual('0x1', after['rgba8888_gpu_to_dpu_internal_format'])
@@ -2542,8 +2539,8 @@ class AdaptationLabTests(unittest.TestCase):
         self.assertEqual([], record['created_paths'])
         self.assertEqual(before, after)                                               # vendor untouched
         item = record['changes']['watchdog-scale'][0]
-        self.assertEqual('8866690209c93cec62e064ed088f5ebe7be7a58039feb8e4561fcb1a8f6d4300', item['sha256_before'])
-        self.assertEqual('1f057e8329328aa15d64da18d8eea957443a00cec84cb0824180df3c4f8722c0', item['sha256_after'])
+        self.assertEqual(known(adaptations.WATCHDOG_ODEX), item['sha256_before'])
+        self.assertEqual(known('a10emu/watchdog-scale-5' + adaptations.WATCHDOG_ODEX), item['sha256_after'])
         self.assertEqual({'version': '170', 'stored_checksum': item['oat']['stored_checksum'],
                           'compiler_filter': 'speed'}, item['oat'])
         self.assertEqual([60000, 327680], item['timeout_ms'])
@@ -2623,8 +2620,7 @@ class AdaptationLabTests(unittest.TestCase):
             elf = system.read(system.inode(system.lookup('/system/bin/init')))
         finally:
             system.source.close()
-        self.assertEqual('4b6ab848d280f07f26a1f4582bd747de9ae1f96ba9dcb46704862a298f90a559',
-                         hashlib.sha256(elf).hexdigest())
+        self.assertEqual(known('/system/bin/init'), hashlib.sha256(elf).hexdigest())
         shoff, = struct.unpack_from('<Q', elf, 0x28)
         shentsize, shnum, shstrndx = struct.unpack_from('<HHH', elf, 0x3A)
         sections = [struct.unpack_from('<IIQQQQIIQQ', elf, shoff + i * shentsize) for i in range(shnum)]
@@ -2673,10 +2669,8 @@ class AdaptationLabTests(unittest.TestCase):
             boot_oat = system.read(system.inode(system.lookup('/system/framework/arm64/boot-framework.oat')))
         finally:
             system.source.close()
-        self.assertEqual('7a04de392596a883046e9e725b57c08b37f146b317c1900856e8153256d11e60',
-                         hashlib.sha256(jar).hexdigest())
-        self.assertEqual('37d2b03494a675eaa0e9698c2d6fbd485741655f07538f14af73ce26e7c94faa',
-                         hashlib.sha256(boot_oat).hexdigest())
+        self.assertEqual(known('/system/framework/framework.jar'), hashlib.sha256(jar).hexdigest())
+        self.assertEqual(known('/system/framework/arm64/boot-framework.oat'), hashlib.sha256(boot_oat).hexdigest())
         descriptor = 'Landroid/permission/PermissionControllerManager$RemoteService;'
         dexes = dexinfo.from_bytes(jar, 'framework.jar')
         bytecode = {}
@@ -2705,7 +2699,7 @@ class AdaptationLabTests(unittest.TestCase):
         self.assertEqual(['/system/framework/arm64/boot-framework.oat'], record['changed_paths'])
         self.assertEqual(before, after)
         item = record['changes']['permctrl-timeout'][0]
-        self.assertEqual('37d2b03494a675eaa0e9698c2d6fbd485741655f07538f14af73ce26e7c94faa', item['sha256_before'])
+        self.assertEqual(known(adaptations.PERMCTRL_OAT), item['sha256_before'])
         self.assertEqual([30000, 655360], item['timeout_ms'])
         self.assertEqual('160030751000', item['jar']['dex_code'])
         site = item['sites'][0]
@@ -2737,8 +2731,7 @@ class AdaptationLabTests(unittest.TestCase):
             zygote32 = system.read(system.inode(system.lookup('/system/bin/app_process32')))[:20]
         finally:
             system.source.close()
-        self.assertEqual('cd099c40b5feb6f6b939f22f1ffcd731497979a2c01eb4b00c8dd30ca492a499',
-                         hashlib.sha256(binary).hexdigest())
+        self.assertEqual(known('/system/bin/bootanimation'), hashlib.sha256(binary).hexdigest())
         self.assertIn(b'debug.sf.nobootanimation', binary)
         self.assertIn('    disabled\n    oneshot\n', rc)
         self.assertEqual((1, 40), (zygote32[4], struct.unpack_from('<H', zygote32, 18)[0]))   # AArch32 (HVF: no)
@@ -3462,12 +3455,48 @@ class BootChainTests(unittest.TestCase):
         self.assertIn('+    if (sp->sdma_next && (s->norintstsen & SDHC_NISEN_DMA)) {', sdma)
 
 
+class DigestRecordTests(unittest.TestCase):
+    """The digests of the private firmware come from Local/firmware-digests.json, never from the sources."""
+
+    def test_no_record_no_comparison(self):
+        with tempfile.TemporaryDirectory() as folder:
+            record = Path(folder) / RECORD
+            with self.assertRaisesRegex(RuntimeError, 'boot/Image cannot be checked: no digest'):
+                known('boot/Image', folder)
+            record.write_text('not JSON', encoding='utf-8')
+            with self.assertRaisesRegex(RuntimeError, 'no digest'):
+                known('boot/Image', folder)
+            record.write_text(json.dumps({'boot/Image': 'ab' * 32, 'short': 'ab' * 31, 'upper': 'AB' * 32,
+                                          'number': 7}), encoding='utf-8')
+            self.assertEqual('ab' * 32, known('boot/Image', folder))
+            with self.assertRaisesRegex(RuntimeError, 'mcu.bin cannot be checked: no digest'):
+                known('mcu.bin', folder)
+            for name in ('short', 'upper', 'number'):
+                with self.assertRaisesRegex(RuntimeError, 'invalid digest'):
+                    known(name, folder)
+
+    @unittest.skipUnless((LOCAL / RECORD).is_file(), 'private digest record')
+    def test_sources_hold_no_recorded_digest(self):
+        """Neither whole nor cut to its first eight digits; the message names the file, not the value."""
+        values = json.loads((LOCAL / RECORD).read_text(encoding='utf-8'))
+        starts = {name: value[:8] for name, value in values.items() if not name.startswith('_')}
+        self.assertTrue(starts)
+        paths = sorted(DEV.glob('*.md'))
+        for folder in ('Automotive', 'BSP', 'Documentation', 'Emulation', 'Kernel', 'MCU', 'Scripts', 'Testbench',
+                       'Tests'):
+            paths += sorted(p for p in (DEV / folder).rglob('*') if p.is_file() and '__pycache__' not in p.parts)
+        for path in paths:
+            content = path.read_text(encoding='utf-8', errors='replace').lower()
+            found = [name for name, start in starts.items() if start in content]
+            self.assertEqual([], found, path.relative_to(DEV))
+
+
 def public_suite():
     """Explicit allowlist: no MCU, reference archives, browser, VM or downloaded tools."""
     loader = unittest.defaultTestLoader
     suite = unittest.TestSuite()
     for group in (ProtocolTests, ModelTests, StockToolTests, GraphicsToolTests, AdaptationToolTests,
-                  Pi4GicV2SourceTests, BootChainTests):
+                  Pi4GicV2SourceTests, BootChainTests, DigestRecordTests):
         suite.addTests(loader.loadTestsFromTestCase(group))
     for name in ('test_physical_mode_unavailable', 'test_panel_packet_validation',
                  'test_static_source_filter'):

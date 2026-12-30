@@ -101,6 +101,7 @@ from Emulation.graphics import afbc, ext4edit, lpmeta, profiles  # noqa: E402
 from Emulation.guest import build as guest  # noqa: E402
 import dexinfo  # noqa: E402
 import oatinfo  # noqa: E402
+from known_digests import known  # noqa: E402
 
 CONFIGURATION = 'A10_EMU'
 RECEIPT_PREFIX = 'a10emu'
@@ -112,10 +113,8 @@ CLUSTER = 65536
 
 GPU_CAPS_ORIGINAL = 0x188F
 GPU_CAPS_LINEAR = GPU_CAPS_ORIGINAL & ~afbc.CAPABILITY_AFBC_BASIC          # 0x188d
-GRALLOC_COPIES = {                      # vendor path -> SHA-256 of the original (STOCK) file
-    afbc.GRALLOC_PATH: '9d5ab7d95b67d7b4e363492b00e5988cc634f6349fe35810ce2f2b943be1f706',
-    afbc.GRALLOC32_PATH: 'f09b1aeacde6e05cab29632c778ed45b6f8d62d486b6bf0a9833918a237ccaa9',
-}
+# The original (STOCK) files are recognised by SHA-256. The digests are private: known(path on the device).
+GRALLOC_COPIES = (afbc.GRALLOC_PATH, afbc.GRALLOC32_PATH)      # paths inside the vendor image
 
 # service -> (vendor .rc file, hardware the bench does not model, failure observed in STOCK warm boot 4,
 # Local/S3.zip:stock/k706-1797616021293937900/)
@@ -147,8 +146,7 @@ SECTION_WORDS = ('service', 'on', 'import')
 # W-43: the timeout of the Android Watchdog of system_server, in the AOT code of services.jar
 WATCHDOG_ODEX = '/system/framework/oat/arm64/services.odex'     # path inside the system image (system-as-root)
 WATCHDOG_JAR = '/system/framework/services.jar'
-WATCHDOG_ORIGINALS = {WATCHDOG_ODEX: '8866690209c93cec62e064ed088f5ebe7be7a58039feb8e4561fcb1a8f6d4300',
-                      WATCHDOG_JAR: '180b0b2bb94f9472438a77cca406443a65a1453504516a230f6e4d047f2b0fc3'}
+WATCHDOG_ORIGINALS = (WATCHDOG_ODEX, WATCHDOG_JAR)
 WATCHDOG_CLASS = 'Lcom/android/server/Watchdog;'
 WATCHDOG_SITES = ('<init>()V', 'addThread(Landroid/os/Handler;)V')    # one MOVZ #60000 each
 WATCHDOG_DEFAULT_MS = 60000           # Watchdog.DEFAULT_TIMEOUT (AOSP Android 10: DB ? 10 * 1000 : 60 * 1000)
@@ -200,8 +198,7 @@ TOUCH_RC = ('# K706 NEXT A10_EMU touch-bridge (W-46, interactive demo): testbenc
 # W-47 A: PermissionController request timeout (KNOWN_ISSUES 63), AOT code of the boot image
 PERMCTRL_OAT = '/system/framework/arm64/boot-framework.oat'
 PERMCTRL_JAR = '/system/framework/framework.jar'
-PERMCTRL_ORIGINALS = {PERMCTRL_OAT: '37d2b03494a675eaa0e9698c2d6fbd485741655f07538f14af73ce26e7c94faa',
-                      PERMCTRL_JAR: '7a04de392596a883046e9e725b57c08b37f146b317c1900856e8153256d11e60'}
+PERMCTRL_ORIGINALS = (PERMCTRL_OAT, PERMCTRL_JAR)
 PERMCTRL_CLASS = 'Landroid/permission/PermissionControllerManager$RemoteService;'
 PERMCTRL_METHOD = 'getRemoteRequestMillis()J'
 PERMCTRL_DEFAULT_MS = 30000           # MESSAGE_TIMEOUT_MILLIS of the original framework (const-wide/16 #0x7530)
@@ -383,9 +380,9 @@ def quiet_state(content):
 def apply_gralloc_linear(views, settings):
     fs = views['vendor']
     records = []
-    for path, original in GRALLOC_COPIES.items():
+    for path in GRALLOC_COPIES:
         data = fs.read(fs.inode(fs.lookup(path)))
-        require(sha256(data) == original, f'/vendor{path} is not the original gralloc')
+        require(sha256(data) == known('/vendor' + path), f'/vendor{path} is not the original gralloc')
         patched, patches, before = afbc.with_gpu_capability(data, GPU_CAPS_LINEAR)
         after = afbc.analyse(patched) if data[4] == 2 else afbc.analyse_arm32(patched)
         require(before['caps']['gpu'] == GPU_CAPS_ORIGINAL, f'/vendor{path}: unexpected GPU capabilities')
@@ -400,7 +397,7 @@ def apply_gralloc_linear(views, settings):
         changed_bytes = [index for index in range(len(data)) if data[index] != patched[index]]
         require(len(changed_bytes) == len(patches), f'/vendor{path}: {len(changed_bytes)} bytes changed')
         fs.rewrite_file(path, patched)
-        records.append({'path': '/vendor' + path, 'bytes': len(data), 'sha256_before': original,
+        records.append({'path': '/vendor' + path, 'bytes': len(data), 'sha256_before': sha256(data),
                         'sha256_after': sha256(patched), 'isa': 'A64' if data[4] == 2 else 'Thumb-2',
                         'instructions_patched': patches, 'bytes_changed': len(changed_bytes),
                         'gpu_capability_word': gpu_word,
@@ -508,9 +505,9 @@ def file_block(fs, path, offset):
 def apply_watchdog_scale(views, settings):
     system = views['system']
     files = {}
-    for path, original in WATCHDOG_ORIGINALS.items():
+    for path in WATCHDOG_ORIGINALS:
         files[path] = system.read(system.inode(system.lookup(path)))
-        require(sha256(files[path]) == original, f'{path} is not the original file')
+        require(sha256(files[path]) == known(path), f'{path} is not the original file')
     odex = files[WATCHDOG_ODEX]
     oat = oatinfo.Oat(odex)
     sites, interval = watchdog_sites(odex, dexinfo.from_bytes(files[WATCHDOG_JAR], 'services.jar'))
@@ -639,9 +636,9 @@ def dex_method_code(dexes, descriptor, method):
 def apply_permctrl_timeout(views, settings):
     system = views['system']
     files = {}
-    for path, original in PERMCTRL_ORIGINALS.items():
+    for path in PERMCTRL_ORIGINALS:
         files[path] = system.read(system.inode(system.lookup(path)))
-        require(sha256(files[path]) == original, f'{path} is not the original file')
+        require(sha256(files[path]) == known(path), f'{path} is not the original file')
     image = files[PERMCTRL_OAT]
     oat = oatinfo.Oat(image)
     dexes = dexinfo.from_bytes(files[PERMCTRL_JAR], 'framework.jar')

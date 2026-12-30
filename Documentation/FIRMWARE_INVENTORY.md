@@ -35,6 +35,8 @@ Full v4 block OTA processing only: Brotli-decompress in transfer order; reject p
 
 SHA-256 values of the 13 private members (raw, 2026 and 2023) are kept in the private evidence record, not in this repository. The 2026 `product`, `vendor`, `system` and `socko` images have the same digests as the raw ones; the four 2023 images differ. `odmko` exists only as a raw image.
 
+The programs that recognise a firmware file by its digest read the expected value from the private file `Local/firmware-digests.json`, excluded from Git, through `Scripts/known_digests.py`. Without an entry the check stops; nothing is accepted unchecked. Another computer needs a copy of that file from the lab PC.
+
 ## Private software catalog
 
 Static extent walk: 6,335 paths across the five installed images; 210 unique APK package names, including 37 QF-named files, 17 kernel modules, 2,629 ELF paths. ELF class 32: 1,155 including 1,149 ARM; class 64: 1,474 including 1,472 AArch64. 1,077 ELF shared-library filenames at 32 bits and 1,057 at 64 bits. No parser exceptions in the completed catalog. 62 XML HAL declarations across scopes (56 explicitly HIDL), 188 init service declarations from 129 files; not proof of running endpoints. Prior vendor-only totals (48 declarations, 94 init services, 680 vendor ELF) have a different scope. No live Binder list or general ioctl inventory.

@@ -1,13 +1,16 @@
 from pathlib import Path
 import model08 as model, runner08 as runtime
-import hashlib, struct
+import hashlib
+import json
 payload = Path('v08.bin').read_bytes()
-assert hashlib.sha256(payload).hexdigest() == '16deac63f4c558c565f9ffae8e6a7cbc9539c35a58b8acbf5fb4d006dc7284b5'
-model.EXPECTED = hashlib.sha256(payload).hexdigest()
+# The digest is private: Local/firmware-digests.json of the bench, as for probe_uboot.py.
+recorded = json.loads(Path('Local/firmware-digests.json').read_text(encoding='utf-8'))['caros/mcu-v08.22.bin']
+if hashlib.sha256(payload).hexdigest() != recorded:
+    raise SystemExit('v08.bin is not the known carOS MCU file')
+model.EXPECTED = recorded
 model.firmware = lambda: payload
 
 import os
-import json
 import socket
 import sys
 import time

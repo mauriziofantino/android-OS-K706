@@ -24,7 +24,7 @@ def exercise_firmware(args, folder, log):
     import queue
     import threading
     sys.path.insert(0, str(DEV))
-    from MCU.runtime import FirmwareLink, EXPECTED
+    from MCU.runtime import FirmwareLink, known
     from Automotive.qf import command
 
     adapter = FirmwareLink()
@@ -61,7 +61,7 @@ def exercise_firmware(args, folder, log):
             process.stdin.flush()
         require(process.wait(timeout=15) == 0, 'Java response checks failed')
         report = adapter.vm.report()
-        require(report['firmware_sha256'] == EXPECTED and not report['unsupported'], 'MCU trace')
+        require(report['firmware_sha256'] == known('mcu.bin') and not report['unsupported'], 'MCU trace')
         port = report['uart'][0]
         require(port['rx_consumed'] == ''.join(row['ap'] for row in serial), 'RX not consumed')
         require(port['tx'] == ''.join(row['firmware'] for row in serial), 'TX provenance')

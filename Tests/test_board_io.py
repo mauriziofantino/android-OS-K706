@@ -4,7 +4,7 @@ import socket
 import unittest
 from MCU.board_io import WireBus, Unsupported, TefBoot
 from MCU.runtime import FirmwareLink, VirtualSerial, SERIAL, FIXTURE, FLASH, digest
-from MCU.qf05 import V08
+from MCU.qf05 import known
 from Automotive.qf import Decoder, command
 from Emulation.mcu_link import McuRelay
 
@@ -130,7 +130,7 @@ class FirmwareV08(unittest.TestCase):
     def test_commands_reset_and_adc(self):
         link = FirmwareLink(profile='caros')
         vm = link.vm
-        self.assertEqual(V08, digest(bytes(vm.uc.mem_read(FLASH, len(vm.data)))))
+        self.assertEqual(known('caros/mcu-v08.22.bin'), digest(bytes(vm.uc.mem_read(FLASH, len(vm.data)))))
         self.assertEqual(4683330, vm.timeline['main'])
         self.assertEqual(20, vm.saved_bytes)
         self.assertEqual(['0x22', '0x22'], [v['byte'] for v in vm.wires.transfers])

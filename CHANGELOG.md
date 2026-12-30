@@ -1,5 +1,25 @@
 # Change log
 
+## 0.3.16-pi4-1 · 2026-12-30 UTC · branch experimental/pi4-kvm-gicv2 (bench safety, Linux 6.12, private digests)
+
+Details and limits in `Agents.md` and `Documentation/BOOT_CHAIN_AUDIT.md`. Bench results, not a permission to write to
+the radio.
+
+- Original boot chain: the eMMC declares the features of the radio's card, the memory of SML and TrustOS is closed to
+  the other side, RAM can start with old contents, and every change that the radio would keep for ever is reported as
+  `PERMANENT`. `boot_chain.py run --recovery` and `--kernel-log`; `damage_map.py` for damaged partitions and updates
+  that stop halfway.
+- Found with them: a damaged `uboot` stops the normal and the recovery start, because the SPL accepts a backup of at
+  most 552 KiB and this U-Boot is larger.
+- Laboratory start of Linux 6.12.58 on the K706 model: eMMC clock tree (`emmc-clocks=on`, with a Linux module) and
+  I2C channel 5 (`hw-i2c5=on`). Off by default; not Android.
+- `qemu-io` reads pattern files as binary on Windows (patch 0012). `k706qemu.py prepare` takes changed patches off in
+  reverse order: before, a changed patch below another one could not be replaced.
+- The SHA-256 values of the original firmware files, of their copies changed for the test bench and of the carOS MCU
+  file are no longer written in programs, tests or documents, neither whole nor shortened. The programs read them from
+  the private file `Local/firmware-digests.json` (`Scripts/known_digests.py`) and stop without it. Earlier commits
+  still contain the removed values.
+
 ## 0.3.16-pi4 · 2026-12-21 UTC · branch experimental/pi4-kvm-gicv2 (not merged)
 
 - EXPERIMENTAL `-machine k706,gic-version=2` (default stays 3): QEMU GICv2 (TCG or the in-kernel KVM vGIC) at

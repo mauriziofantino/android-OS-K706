@@ -6,7 +6,8 @@ one saved device state and every layer below it into OUT/Local/... with the same
 backing-file field of each copy to a relative path (qemu-img rebase -u: no guest data is touched), proves with
 qemu-img compare that the top image of the copy shows exactly the same guest disk as the original, and writes a
 portable description of the copied state (each layer by its path below Local/, size and SHA-256), together with
-the boot files of the original firmware, the cached guest programs of the A10_EMU adaptations and a manifest.
+the boot files of the original firmware, the private digest record (Scripts/known_digests.py), the cached guest
+programs of the A10_EMU adaptations and a manifest.
 
 `start-state` freezes an empty overlay on an A10_EMU adaptation layer as a state, so that the receiving host
 starts from it without rebuilding any layer (it needs neither the full firmware archive nor LLVM).
@@ -36,6 +37,7 @@ DEV = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(DEV))
 sys.path.insert(0, str(DEV / 'Scripts'))
 from Emulation import emmc  # noqa: E402
+from known_digests import RECORD  # noqa: E402
 from verify import RAW  # noqa: E402
 
 LOCAL = emmc.LOCAL
@@ -94,6 +96,8 @@ def start_state(layer, name):
 def export(state, out, demo=None, compare=True):
     out = Path(out).resolve()
     bundle_local = out / 'Local'
+    if not (LOCAL / RECORD).is_file():
+        raise SystemExit(f'{LOCAL / RECORD} is missing: the other host could not check the firmware files')
     image, description = emmc.load_state(state)                  # verified on this host first
     chain = emmc.backing_chain(image)
     entries, copies = [], {}
@@ -159,6 +163,7 @@ def export(state, out, demo=None, compare=True):
             if source.is_file():
                 copy_into(source, bundle_local)
                 guest[name + suffix] = sha256(source)
+    copy_into(LOCAL / RECORD, bundle_local)                       # private digests, Scripts/known_digests.py
     demo_files = {}
     if demo:
         folder = LOCAL / 'k706-qemu' / 'demo' / demo
@@ -190,6 +195,8 @@ def verify(bundle):
         for member, digest in manifest['boot_files'].items():
             if hashlib.sha256(archive.read(member)).hexdigest() != digest:
                 problems.append(member)
+    if not (bundle / 'Local' / RECORD).is_file():                  # bundles exported before 28 December 2026
+        problems.append(f'{RECORD}: missing, copy it from Local/ of the lab PC')
     return {'ok': not problems, 'problems': problems, 'files': len(manifest['layers'])}
 
 

@@ -46,7 +46,7 @@ la stringa `arm,gic-400` è presente) e non ha il supporto GICv2m (nessun simbol
 | Test | `Tests/run.py` | `Pi4GicV2SourceTests` (pubblici) e `Pi4GicV2LabTests` (privati: DTB dal DTB originale, registri GIC del QEMU sperimentale con qtest, rifiuti) |
 
 Il DTB derivato predefinito (GICv3, senza KVM) è identico byte per byte a quello del checkpoint 9f95007
-(verificato: stesso SHA-256); il DTB originale resta `3cef2c55…0629`.
+(verificato: stesso SHA-256); il DTB originale resta invariato (impronta nel registro privato).
 
 ## Rischi noti prima della prova su Raspberry
 
