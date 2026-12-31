@@ -30,7 +30,11 @@ def digest(filename):
 
 
 def gpt(source, primary):
-    data = source.read_bytes()
+    return gpt_bytes(source.read_bytes(), primary)
+
+
+def gpt_bytes(data, primary):
+    """Check a captured sector range or the same range read from a virtual eMMC."""
     offset = 512 if primary else len(data) - 512
     fields = struct.unpack_from('<8s4I4Q16sQ3I', data, offset)
     magic, rev, size, crc, reserved, cur, alt, first, last, guid, index, count, width, table_crc = fields

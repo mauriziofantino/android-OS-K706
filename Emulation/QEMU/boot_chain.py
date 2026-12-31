@@ -72,15 +72,91 @@ KERNEL_AT = 0x80080000                      # U-Boot puts the kernel there and d
 STAGES = (('SPL', 'chip id :'), ('SML', 'BL31: v'), ('U-Boot', 'U-Boot 2015.07'),
           ('verified boot', 'set_root_of_trust succeeded'), ('kernel', 'Booting Linux on physical CPU'))
 # The kernel says little on the console: these are looked up in its message buffer, every few seconds.
-KERNEL_STAGES = (('partitions', ' mmcblk0: p1 p2 p3 '), ('init', 'init: init second stage started!'),
-                 ('recovery', "init: starting service 'recovery'"))
+KERNEL_STAGES = ('partitions', 'init', 'recovery')
 KERNEL_LOOK = 4
+PARTITIONS = tuple(f'p{index}' for index in range(1, 47))
+REFUSED_SUPER = 'super-rejected'             # internal verify control, never a successful Android start
+FIRST_INIT = 'init: init first stage started!'
+SECOND_INIT = 'init: init second stage started!'
+BAD_GEOMETRY = 'init: [liblp]Logical partition metadata has invalid geometry magic signature.'
 OWNERS = (('SPL', 0x5500, 0x1D000), ('SML', 0x94000000, 0x94020000), ('U-Boot', 0x9F000000, 0xA0000000),
           ('TrustOS', 0xFFFFFFFFE0000000, 0xFFFFFFFFF0000000), ('kernel', 0xFFFFFF8000000000, 0xFFFFFFC000000000))
 
 
 class ChainError(Exception):
     """The inputs are not the ones this program was written for."""
+
+
+def kernel_stages(messages):
+    """Ordered observations in one printk snapshot, not loose prefixes from different boots."""
+    tables = [(index, line.split()) for index, line in enumerate(messages)
+              if line.lstrip().startswith('mmcblk0: p')]
+    if len(tables) != 1 or tables[0][1] != ['mmcblk0:', *PARTITIONS]:
+        return ()
+    stages = ('partitions',)
+    if messages.count(FIRST_INIT) != 1 or messages.index(FIRST_INIT) <= tables[0][0]:
+        return stages
+    first = messages.index(FIRST_INIT)
+    if SECOND_INIT in messages:
+        second = messages.index(SECOND_INIT)
+        if second <= first or BAD_GEOMETRY in messages:
+            return stages
+        stages += ('init',)
+        if any(line.startswith("init: starting service 'recovery'") for line in messages[second + 1:]):
+            stages += ('recovery',)
+        return stages
+
+    # An unrelated reset, a timeout or a single unreadable copy is not the expected failure.
+    # Both geometry reads fail before init names the missing metadata and gives up the mount.
+    try:
+        primary = messages.index(BAD_GEOMETRY, first + 1)
+        backup = messages.index(BAD_GEOMETRY, primary + 1)
+        failure = messages.index('init: Failed to mount required partitions early ...', backup + 1)
+        messages.index('init: Reboot ending, jumping to kernel', failure + 1)
+    except ValueError:
+        return stages
+    if any(re.fullmatch(r'init: Could not read logical partition metadata from /dev/block/\S*/by-name/super', line)
+           for line in messages[backup + 1:failure]):
+        stages += (REFUSED_SUPER,)
+    return stages
+
+
+def mounted_volumes(messages):
+    """Tie each successful mount to the mapper actually created for this volume; dm numbers may change."""
+    created, mounted = {}, set()
+    for line in messages:
+        mapping = re.fullmatch(r'init: \[libfs_mgr\]Created logical partition (\w+) on device (/dev/block/dm-\d+)', line)
+        if mapping:
+            created[mapping[1]] = mapping[2]
+        mount = re.fullmatch(r'init: \[libfs_mgr\]__mount\(source=(/dev/block/dm-\d+),target=/(\w+),'
+                             r'type=ext4\)=0: Success', line)
+        if mount and created.get(mount[2]) == mount[1]:
+            mounted.add(mount[2])
+    return mounted
+
+
+def check_guest(messages, expected):
+    """Extra checks for P2 verify, never used to change what the guest sees or how it boots."""
+    stages = kernel_stages(messages)
+    if not stages or stages[-1] != expected or any('Kernel panic' in line for line in messages):
+        return 'missing or contradictory guest evidence for ' + expected
+    memory = [re.match(r'Memory: (\d+)K/(\d+)K available .*? (\d+)K reserved, (\d+)K cma-reserved\)', line)
+              for line in messages if line.startswith('Memory: ')]
+    if len(memory) != 1 or not memory[0]:
+        return 'missing memory accounting'
+    available, total, reserved, cma = map(int, memory[0].groups())
+    if f'{total}K' != MEMORY or not available or not reserved or available + reserved != total or cma:
+        return 'wrong memory accounting'
+    if expected == REFUSED_SUPER:
+        return 'unexpected successful volume mount' if mounted_volumes(messages) else None
+    first_stage = messages[messages.index(FIRST_INIT) + 1:messages.index(SECOND_INIT)]
+    if not any('SELinux: Loaded policy from ' in line for line in first_stage):
+        return 'no SELinux policy load before second stage'
+    if expected == 'init':
+        missing = {'system', 'vendor', 'product'} - mounted_volumes(first_stage)
+        if missing:
+            return 'missing logical mount: ' + ', '.join(sorted(missing))
+    return None
 
 
 def branch_link(site, target):
@@ -177,6 +253,28 @@ class Disk:
             if first:
                 name = entry[56:128].decode('utf-16-le').rstrip('\0')
                 self.partitions[name] = (USER_AREA + first * SECTOR, (last - first + 1) * SECTOR)
+
+    def verify_partitions(self, scratch):
+        """Validate the intact input before any destructive control runs on its own overlay."""
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from Scripts.verify import gpt_bytes
+
+        try:
+            front = gpt_bytes(self.read(*self.areas['gpt'], scratch), True)
+            tail = gpt_bytes(self.read(*self.areas['gpt_backup'], scratch), False)
+        except (ValueError, struct.error) as error:
+            raise ChainError(f'bad reference GPT: {error}') from error
+        if front[:2] != tail[1::-1] or front[2:] != tail[2:]:
+            raise ChainError('reference GPT and backup disagree')
+        if front[:2] != (1, 244252672 - 1) or USER_AREA + (front[1] + 1) * SECTOR != self.size:
+            raise ChainError('GPT does not describe the K706 eMMC user area')
+        if front[2] < 34 or front[3] >= front[1] - 32:
+            raise ChainError('GPT usable range includes reserved sectors')
+        ranges = front[-1]
+        if len(ranges) != len(PARTITIONS) or not all(name for _, _, name in ranges):
+            raise ChainError('expected 46 named K706 partitions')
+        self.partitions = {name: (USER_AREA + start * SECTOR, (stop - start + 1) * SECTOR)
+                           for start, stop, name in ranges}
 
     def overlay(self, folder, changes=()):
         """New overlay with changes: (partition, offset) flips one bit, (partition, offset, number) erases that
@@ -305,17 +403,18 @@ class Run:
                     break
                 if newest != messages:
                     messages, changed = newest, now
-                for name, mark in KERNEL_STAGES:
-                    if any(mark in line for line in messages):
-                        reached.setdefault(name, round(now - self.started, 1))
-                look = time.monotonic() + KERNEL_LOOK
+                for name in kernel_stages(messages):
+                    reached.setdefault(name, round(now - self.started, 1))
+                # The failure and automatic reboot can both happen between two ordinary log samples.
+                # Sample only this verification case more often. Never change guest timeouts.
+                look = time.monotonic() + (0.1 if last_stage == REFUSED_SUPER else KERNEL_LOOK)
             if last_stage in reached:
                 final = final or now
                 if now - final >= settle:
                     break
             elif now - changed > self.quiet or now - self.started > self.limit:
                 break
-            time.sleep(0.25)
+            time.sleep(0.1 if last_stage == REFUSED_SUPER else 0.25)
         counters = []
         if self.process.poll() is None:
             self.qmp('stop')
@@ -374,7 +473,8 @@ def controls(eight):
         f'original Android to its init, {eight} CPUs': (android, 'init', None),
         'the same, unknown GPIO levels inverted': ({**android, 'gpio': high}, 'init', None),
         'original recovery system to its program': ({**android, 'recovery': True, 'until': 'recovery'}, 'recovery', None),
-        'table of the logical partitions erased': ({**android, 'changes': [('super', 0, 1 << 20)]}, 'partitions', None),
+        'table of the logical partitions erased': (
+            {**android, 'changes': [('super', 0, 1 << 20)], 'until': REFUSED_SUPER}, REFUSED_SUPER, None),
     }
 
 
@@ -486,7 +586,7 @@ def main():
     parser.add_argument('--thread', choices=('single', 'multi'), default='single', help='TCG threads')
     parser.add_argument('--seconds', type=float, default=600, help='longest run (host time)')
     parser.add_argument('--quiet', type=float, default=45, help='give up after this many seconds without console output')
-    parser.add_argument('--until', choices=('kernel', *dict(KERNEL_STAGES)), default='kernel', help='run: last stage')
+    parser.add_argument('--until', choices=('kernel', *KERNEL_STAGES), default='kernel', help='run: last stage')
     parser.add_argument('--settle', type=float, default=0, help='run: seconds to continue after that stage')
     parser.add_argument('--console', action='store_true', help='run: show the console text, which holds private numbers')
     parser.add_argument('--compare', action='store_true', help='run: compare with the U-Boot text stored by the radio')
@@ -502,7 +602,11 @@ def main():
     output = options.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     disk = Disk(options.disk, options.exe, options.qemu_img)
-    disk.find_partitions(output)
+    if options.action == 'verify':
+        disk.verify_partitions(output)
+        print('Preflight: primary and backup GPT agree, CRCs and 46 partition ranges valid', flush=True)
+    else:
+        disk.find_partitions(output)
     spl = prepare_spl(disk.read(0, 256 * 1024, output))
 
     wanted = ('boot', 'recovery') if options.action == 'verify' else ('recovery',) if options.recovery else ('boot',)
@@ -537,8 +641,16 @@ def main():
             _, expected, holder = cases[name]
             result = results[name] = job.result()
             good = list(result['reached'])[-1:] == [expected] and holder in (None, result['in'])
+            reason = None
+            if expected in ('init', 'recovery', REFUSED_SUPER):
+                reason = check_guest(result['messages'], expected)
+                if 'verified boot' not in result['reached']:
+                    reason = 'verified boot marker missing'
+                good = good and not reason
             failures += not good
             show(name, result, 'PASS' if good else 'FAIL')
+            if reason:
+                print(f'     {reason}', flush=True)
     same = results['original images']['console'] == results['original images, repeated']['console']
     failures += not same
     print(f'{"PASS" if same else "FAIL":5}two runs print the same console text')

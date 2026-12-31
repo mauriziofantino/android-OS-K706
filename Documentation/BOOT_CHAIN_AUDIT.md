@@ -1563,6 +1563,64 @@ python Emulation/QEMU/boot_chain.py run --recovery --until recovery --thread mul
 python Emulation/QEMU/check_kernel_devices.py --exe QEMU
 ```
 
+## Closing the memory and partition checks | 2026-12-31 · P2.07
+
+**PASS on the PC bench.** This strengthens P2.06 at `66deda0`. It does not change QEMU, SPL, the DT, the guest
+kernel, the boot images or any guest timeout. A check that accepted only the beginning of the partition list could
+miss an incomplete scan. A last stage of “partitions” could also hide an unrelated hang. Neither is sufficient now.
+
+### Reference and isolation
+
+- Windows, QEMU 11.1.4, K706 `chain=on`, TCG, no survey device. Original 4.14.133 kernel. B04 limitations still
+  apply: no mask ROM, RAM-only substitute for DRAM training, laboratory fuses and keys, no electrical timing.
+- The trusted private SHA-256, length and modification time of the base QCOW2 agreed before and after the runs.
+  A separate read-only comparison checked **49/49 regions, 5,148,525,056 bytes**: both eMMC boot areas, the two
+  GPT ranges and the 45 acquired user-area partitions. No acquired `userdata` or RPMB; neither was compared.
+- The two virtual GPT copies passed header and entry-array CRC, mirror, range and overlap checks. All 46 names
+  and ranges matched the saved reference layout. The 244,252,672 sectors describe the user area only. This is not
+  a test of whether the real bootloader can repair one GPT from the other.
+- Each start used a separate disposable QCOW2 overlay. No permanent-operation alarm on accepted starts. No test
+  overlay remained. The 101 fault scenarios in P2.05 and the earlier interrupted-update tests were not rerun.
+
+### Original-chain checks
+
+`boot_chain.py verify` passed **16/16**: 14 virtual starts and two cross-run checks. All four extended cases
+below used eight Cortex-A55 vCPUs and required the verified-boot marker, one exact enumeration of p1 through p46
+on `mmcblk0`, and the kernel's available and reserved memory adding up to 6,291,452 KiB with zero CMA reservation.
+
+| Case | Kernel | All partitions | Last required observation |
+|---|---:|---:|---|
+| Normal | 31.3 s | 43.8 s | Android init, second stage at 64.6 s |
+| Unknown GPIO levels inverted | 35.8 s | 48.4 s | Android init, second stage at 73.6 s |
+| Recovery | 44.9 s | 61.7 s | Init starts the recovery service at 86.5 s |
+| First MiB of `super` zeroed on overlay only | 30.3 s | 41.8 s | Expected `super-rejected` sequence at 55.8 s |
+
+These are host observation times with two workers, not performance targets. The monitor pauses the guest to
+sample its log. It looks more often in the negative case to catch the brief diagnostics before reset. Normal and
+recovery paths require a SELinux policy load before the second init stage. Normal starts must also show successful
+ext4 mounts of `system`, `vendor` and `product` from their respective newly mapped devices. Recovery need not
+mount those volumes. The service start is not proof of a completed recovery, update or restore.
+
+**Specific refusal.** After the full GPT scan, first-stage init reports two invalid logical geometry magic values,
+identifies `super` as the unreadable metadata source, rejects the early mount and hands reboot back to the kernel.
+The second stage is absent. A short scan, a single error, the wrong device, a timeout or exit alone, a panic, or an
+unexpected working mount is not a pass. The diagnostic concerns logical metadata, not a failed AVB signature.
+
+### Reproduction and scope
+
+Use the commands in P2.06 with a fresh private directory. For the suite use `verify --exe QEMU --qemu-img QEMU_IMG
+--disk EMMC_IMAGE --output PRIVATE_FOLDER --jobs 2 --quiet 90 --seconds 325` on the same runner. The two latter
+limits are host observation limits. Keep a verified reference, not a partially written disk, as the backing file.
+Firmware-free device suites: **40/40**, **24/24**, **14/14**. Public suite: **77/77**, including five new tests
+covering synthetic GPT damage and incomplete or inconsistent guest evidence. Offline image and storage selection:
+**11/11**. The general suite initially passed 180 of 181: the saved firmware and replay browser receipts
+were for an earlier panel. Both tests passed again on loopback in disposable Edge profiles. The new captures
+were verified and the earlier records retained. The complete rerun passed **181/181** with no skips or changes
+to test expectations. These counts overlap; do not add them. The private results are under `Local/tmp/p207-20261231T104849Z` in the development root, not in Git.
+
+This closes P2 only. R01 still has to identify a recovery path independent of U-Boot and account for the missing
+backup data. No graphical Android boot, KVM run, live card, physical restore or safe-to-flash conclusion follows.
+
 ## K6.01 — 29 December 2026 — Kernel 6.12 build and handoff check (local)
 
 **Question.** Does the original lab chain start the newly built kernel? **Not

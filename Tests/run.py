@@ -3430,6 +3430,114 @@ class BootChainTests(unittest.TestCase):
             with self.assertRaises(chain.ChainError):
                 chain.prepare_spl(bytes(other))
 
+    def kernel_sample(self, recovery=False):
+        lines = ['Memory: 5862616K/6291452K available (9918K kernel code, 428836K reserved, 0K cma-reserved)',
+                 ' mmcblk0: ' + ' '.join(f'p{i}' for i in range(1, 47)), 'init: init first stage started!']
+        if not recovery:
+            for volume, mapper in [('product', 6), ('vendor', 3), ('system', 5)]:
+                lines.append(f'init: [libfs_mgr]Created logical partition {volume} on device /dev/block/dm-{mapper}')
+                lines.append(f'init: [libfs_mgr]__mount(source=/dev/block/dm-{mapper},target=/{volume},type=ext4)=0: Success')
+        lines.extend(['selinux: SELinux: Loaded policy from /sepolicy', 'init: init second stage started!'])
+        if recovery:
+            lines.append("init: starting service 'recovery'...")
+        return lines
+
+    def test_k706_needs_every_partition_in_order_on_the_same_device(self):
+        chain = self.chain
+        lines = self.kernel_sample()
+        self.assertEqual(('partitions', 'init'), chain.kernel_stages(lines))
+        parts = lines[1].split()
+        for number in range(1, 47):
+            with self.subTest(missing=number):
+                row = ' '.join(parts[:number] + parts[number + 1:])
+                self.assertEqual((), chain.kernel_stages([lines[0], row, *lines[2:]]))
+        for row in (' mmcblk0: p1 p2 p3 ', lines[1].replace('p4 p5', 'p5 p4'),
+                    lines[1].replace('p23 ', 'p24 '), lines[1] + ' p47', lines[1].replace('mmcblk0:', 'mmcblk1:')):
+            with self.subTest(row=row):
+                self.assertEqual((), chain.kernel_stages([lines[0], row, *lines[2:]]))
+        self.assertEqual((), chain.kernel_stages(lines + lines))
+
+    def test_original_init_requires_matching_live_mounts_and_policy(self):
+        lines = self.kernel_sample()
+        check = self.chain.check_guest
+        self.assertIsNone(check(lines, 'init'))
+        for index in range(len(lines)):
+            with self.subTest(missing=index):
+                self.assertIsNotNone(check(lines[:index] + lines[index + 1:], 'init'))
+        for before, after in [('target=/vendor', 'target=/mnt/vendor'), ('source=/dev/block/dm-6', 'source=/dev/block/dm-3'),
+                              ('=0: Success', '=-1: Error'), ('428836K reserved', '428835K reserved'),
+                              ('6291452K', '6291451K'), ('0K cma-', '8K cma-')]:
+            with self.subTest(before=before):
+                self.assertIsNotNone(check([row.replace(before, after) for row in lines], 'init'))
+        self.assertIsNotNone(check(lines + ['Kernel panic - not syncing'], 'init'))
+        self.assertIsNotNone(check(lines[:8] + lines[9:] + [lines[8]], 'init'))       # too late
+
+    def test_recovery_is_a_separate_path(self):
+        lines = self.kernel_sample(recovery=True)
+        check = self.chain.check_guest
+        self.assertIsNone(check(lines, 'recovery'))
+        self.assertIsNotNone(check(lines, 'init'))
+        self.assertIsNotNone(check(lines[:-1], 'recovery'))
+        self.assertIsNotNone(check(lines[:-2] + [lines[-1], lines[-2]], 'recovery'))
+        self.assertIsNotNone(check(self.kernel_sample(), 'recovery'))
+
+    def test_super_refusal_requires_the_actual_cause_not_an_exit(self):
+        chain = self.chain
+        lines = self.kernel_sample()[:3]
+        lines.extend(['init: [liblp]Logical partition metadata has invalid geometry magic signature.'] * 2)
+        lines.extend(['init: Could not read logical partition metadata from /dev/block/test/by-name/super',
+                      'init: Failed to mount required partitions early ...', 'init: Reboot ending, jumping to kernel'])
+        expected = chain.REFUSED_SUPER
+        self.assertIsNone(chain.check_guest(lines, expected))
+        for index in range(len(lines)):
+            with self.subTest(missing=index):
+                self.assertIsNotNone(chain.check_guest(lines[:index] + lines[index + 1:], expected))
+        self.assertIsNotNone(chain.check_guest(lines[:3], expected))                   # dead VM or timeout
+        self.assertIsNotNone(chain.check_guest(lines[:3] + lines[5:] + lines[3:5], expected))
+        self.assertIsNotNone(chain.check_guest([row.replace('/super', '/other') for row in lines], expected))
+        self.assertIsNotNone(chain.check_guest(lines + ['init: init second stage started!'], expected))
+        self.assertIsNotNone(chain.check_guest(lines + ['Kernel panic'], expected))
+        settings, target, _ = chain.controls(8)['table of the logical partitions erased']
+        self.assertEqual((target, settings['until']), (expected, expected))
+        self.assertEqual(settings['changes'], [('super', 0, 1 << 20)])
+
+    def test_reference_gpt_checks_both_copies_before_overlays(self):
+        from unittest.mock import patch
+        from Emulation import storage
+
+        chain = self.chain
+        sectors = 244252672
+        entries = [(34 + i, 34 + i, f'name{i}') for i in range(46)]
+
+        def geometry(rows):
+            with patch.object(storage, 'layout', return_value=(sectors, rows)):
+                return storage.sectors()[1:]
+
+        def validate(primary, backup):
+            disk = chain.Disk.__new__(chain.Disk)
+            disk.size = sectors * chain.SECTOR + chain.USER_AREA
+            disk.areas = {'gpt': (0, len(primary)), 'gpt_backup': (1, len(backup))}
+            with patch.object(disk, 'read', side_effect=[primary, backup]):
+                disk.verify_partitions(None)
+            return disk.partitions
+
+        front, tail = geometry(entries)
+        self.assertEqual(validate(front, tail)['name45'], (chain.USER_AREA + 79 * 512, 512))
+        for copy, offset in ((0, 512 + 56), (0, 1024), (1, 0), (1, len(tail) - 512 + 56)):
+            with self.subTest(copy=copy, offset=offset):
+                damaged = [bytearray(front), bytearray(tail)]
+                damaged[copy][offset] ^= 1
+                with self.assertRaisesRegex(chain.ChainError, 'CRC'):
+                    validate(*damaged)
+        with self.assertRaisesRegex(chain.ChainError, 'disagree'):
+            validate(front, geometry(entries[:-1] + [(80, 80, 'different')])[1])
+        for rows, reason in [(entries[:-1], '46 named'), (entries[1:] + [(35, 35, 'duplicate')], 'overlap'),
+                             (entries[1:] + [(33, 33, 'before')], 'GPT range'),
+                             (entries[1:] + [(80, 80, 'name1')], 'duplicate names')]:
+            with self.subTest(reason=reason):
+                with self.assertRaisesRegex(chain.ChainError, reason):
+                    validate(*geometry(rows))
+
     def test_report_helpers(self):
         chain = self.chain
         for counter, name in ((0xEF84, 'SPL'), (0x94000100, 'SML'), (0x9F038804, 'U-Boot'), (0xFFFFFFFFE00352A0, 'TrustOS'),

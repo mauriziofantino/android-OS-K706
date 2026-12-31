@@ -112,6 +112,14 @@ settings) is reported with the words `NEVER repeat this start on the radio`. `da
 a time, or stops an update halfway, and tells whether the normal and the recovery start still reach the kernel; every
 case uses a throw-away overlay.
 
+`verify` requires an intact K706 reference, not a previously damaged overlay. Give each invocation a fresh private
+output directory. Before boot it checks both GPT headers and entry arrays, their CRCs, mirror agreement, card size
+and 46 named ranges. The four deeper controls require a single ordered p1 through p46 list on `mmcblk0`, consistent
+memory accounting and the verified-boot marker. Normal starts must mount the three expected logical volumes from
+their own mapper nodes. Recovery is checked separately. `super-rejected` is a **negative** result expected only for
+the temporary copy missing logical metadata. A timeout, exit, unrelated reboot or panic cannot stand in for its
+specific init diagnostics. See the [P2.07 audit](../../Documentation/BOOT_CHAIN_AUDIT.md) for scope and results.
+
 TCG only: KVM and HVF have no EL3. The DRAM training is replaced and the keys are laboratory values; the full list of
 differences is in [the audit](../../Documentation/BOOT_CHAIN_AUDIT.md), section B04. The Android launchers do not use it.
 
