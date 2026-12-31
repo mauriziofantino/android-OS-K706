@@ -12,8 +12,10 @@ it is not a watchdog hang. Confirmed the two original executable paths: key held
 choose NO_COMMAND, clear the BCB, sync, wait 5 s and return REBOOT. This differs from AOSP's interactive
 path. In four fresh, debugger-free controls the kernel and PMIC restarted only **after** the recovery request.
 No p1 writes, no repair of the absent boot or super prefix. The first interrupted host collection remains a
-failure. The repeat is the measured result. Public 109/109, full lab 213/213; no skips. Local changes only
-on `b9b689d`. See [P3/R01c](Documentation/BOOT_CHAIN_AUDIT.md).
+failure. The repeat is the measured result. Public 109/109 locally, full lab 213/213; no skips.
+P3/R01 through R01c published and verified on GitHub at `9343d23` on `experimental/pi4-kvm-gicv2`.
+The source-only export passed 108 checks and skipped just the private digest test, which passed locally.
+See [P3/R01c](Documentation/BOOT_CHAIN_AUDIT.md).
 
 **Resume P3, virtual only:** distinguish missing USB from a present empty emulated medium before considering
 an installer. Do not present an actual OTA or wipe request. Interrupted-write work remains separate. A host
@@ -26,7 +28,7 @@ attributes without writing their data. The sensor HAL **truncates and rewrites**
 calibration bit was overwritten with and without the debugger. Of 856 p1 requests over six normal-mode
 windows, 83 were effective. Four passive recovery starts reset with zero p1 writes or erases. No automatic
 repair. The strict live-byte check is still **failed**. Public 102/102 and full offline 206/206, no skips;
-V3 and STOCK integrity rechecked. Local only on `b9b689d`. See [the audit, P3/R01b](Documentation/BOOT_CHAIN_AUDIT.md).
+V3 and STOCK integrity rechecked. Included in `9343d23`. See [the audit, P3/R01b](Documentation/BOOT_CHAIN_AUDIT.md).
 
 **R01b follow-up:** interrupted sensor rewrites remain untested. The passive recovery reset initiator
 is resolved separately in R01c. Do not experiment on the radio, change the source
@@ -37,7 +39,7 @@ interrupted repairs matched the virtual reference; 14 repaired starts reached se
 This is not automatic recovery. Four passive recovery starts requested a reset, including both intact controls.
 After normal init the strict live-byte check found `prodnv` changes even on an intact long run. Physical
 validation is suspended. The owner excludes any recovery experiment on the radio. Do not connect to it or
-propose a trial on it. Public 89/89 and offline lab 193/193; the separate strict live-byte check remains failed. Local changes on `b9b689d`, not committed or published. See [P3/R01 in the boot audit](Documentation/BOOT_CHAIN_AUDIT.md).
+propose a trial on it. Public 89/89 and offline lab 193/193; the separate strict live-byte check remains failed. First measured on `b9b689d`, then published in `9343d23`. See [P3/R01 in the boot audit](Documentation/BOOT_CHAIN_AUDIT.md).
 
 **P2.07 · Memory and partitions closed on the PC bench on 31 December.** Both GPT copies passed, the kernel listed exactly p1–p46 and all 49 acquired ranges matched. The checks cover memory accounting, Android mounts and explicit rejection of damaged logical partition metadata. Public tests: 77/77. General regression after both panel tests were repeated: 181/181. With the original loaders, device tree and kernel the chain now reaches the eMMC partitions, Android's init and, in the recovery start, the original recovery program. Unknown registers are bus errors, so nothing was made up on the way; the GPU is declared as missing. `boot_chain.py verify` 16/16, and TrustOS writes the same 139 lines as in all six logs of the radio. **Order agreed with the owner:** plan point 3 now (R01: recovery and completeness of the backup), then K6.06. **P3/R01 now: simulation only.** The owner explicitly excludes recovery trials on the radio, even after a virtual pass. Physical validation is suspended, not waived or passed.
 
@@ -67,7 +69,7 @@ propose a trial on it. Public 89/89 and offline lab 193/193; the separate strict
 
 | Question | Verifiable answer |
 |---|---|
-| Where do we work? | [K706 repository](https://github.com/mauriziofantino/android-OS-K706), branch `experimental/pi4-kvm-gicv2`, separate from `main`. Verified P2.07 technical checkpoint: `b8abefd`; this logbook follows it. Check again before making changes. |
+| Where do we work? | [K706 repository](https://github.com/mauriziofantino/android-OS-K706), branch `experimental/pi4-kvm-gicv2`, separate from `main`. Verified P3/R01c technical checkpoint: `9343d23`; this logbook follows it. Check again before making changes. |
 | What works? | RoCo and carOS can be started on the prepared Pi bench (direct kernel start, KVM). Separately, **the original boot chain runs from SPL to Android's init and to the recovery program** with TCG and eight CPUs on the PC: SPL, SML, TrustOS, U-Boot, kernel 4.14.133, original partitions. The Pi still has the build of 28 December, which ends at the first kernel console. |
 | Where does it stop? | The original chain: Android does not finish, because the GPU has no model and `userdata` is in no backup. K6.05 reaches direct ARM PID 1 and synthetic eMMC. Mailbox GPR and calibration remain unresolved. Not Android, real HS400, or an original-loader boot of 6.12. |
 | Important limit | It is not a native boot. No mask ROM; the DRAM training function of SPL is replaced; laboratory keys and fuses; 495 registers only keep what was written. Full list in the audit, section B04. |
@@ -764,3 +766,4 @@ Next action / owner / authorization if needed:
 
 - **2026-12-31 19:43 UTC · GitHub checkpoint requested.** Publish only the reviewed P3/R01, R01b and R01c sources, automated tests, bench guide, boot audit, risks and handoff on experimental/pi4-kvm-gicv2, starting at b9b689d. Matched the four Python sources against the versions tested last session. No changes to the inspection or guest logic. The three private evidence directories are ignored, and neither local VM probes, binary media, per-unit identifiers, raw reports nor firmware digests are in the proposed changes. Keep the failed observation documented; P3 is not a physical release gate passed.
 - **2026-12-31 19:44 UTC · Source-only export check.** The clean export of the staged tree had 191 tracked files and no Local inputs. The suite reported OK, with 108 passes and one explicit skip for the private digest record. A first wrapper expected no skips and a second expected the test name on the same line as the skip; unittest printed the docstring there instead. No tests or checks were changed. Verify exact test IDs through the result object and run the private leakage check in the actual worktree. The private record must remain off GitHub.
+- **2026-12-31 19:46 UTC · GitHub delivery verified.** Source-only index export: 108 passed and one expected skip, confirmed by test ID (the private digest record is intentionally absent). The actual worktree passed all 109 including the firmware-digest disclosure check. Full offline lab 213/213 before publication on the same tested sources. Pushed `9343d23` as a fast-forward from `b9b689d` and verified the exact branch tip by reading the GitHub ref. Only the eight reviewed Python and Markdown files changed. No firmware, media, private evidence, identity data or probe sent. Main and CM3588 refs unchanged. This follow-up changes only the handoff. P3 remains open: the next proposed check is empty virtual USB media, not an install or any physical trial.
