@@ -4,6 +4,36 @@
 
 ## Recovery readiness · W-19/W-20
 
+**31 December 2026 · P3/R01, Windows TCG.** The owner rules out recovery trials on the radio. No manufacturer
+recovery route is established. Physical validation is suspended and W-19/W-20 remain blocked. The virtual host
+rebuilt the acquired eMMC ranges into a fresh image and completed seven interrupted-copy repairs; this proves
+only that the host can supply those bytes while the guest is off. `userdata`, real RPMB and hardware state
+are not part of the reconstruction. U-Boot, the primary GPT, DTBO and audio DSP damage each kept recovery from
+starting. Even intact recovery restarted in the passive test. Original Android also wrote to the filesystem
+on `prodnv` in intact and damaged VM children, so keep a strict pre-boot reference and measure live changes
+separately. Do not treat every change as lost calibration, or waive byte mismatches. See the [P3/R01
+observations](BOOT_CHAIN_AUDIT.md). No automatic repair, verified hardware restore or safe installation follows.
+
+**31 December 2026 · R01b, first-boot overwrite risk.** The normal guest writes to `prodnv`, even without a
+repair. Do not normalise timestamps in a reference image. Keep the acquisition and the offline restored state
+immutable and use a separate disposable child for each boot. A **matched executable and file operation** in
+that VM showed the sensor HAL opening both MMC3630 files with truncation before rewriting them. One synthetic
+bit in a disposable copy of the 144-byte calibration file did not survive, with or without a debugger.
+Four passive recovery starts had no p1 writes up to reset; no installer ran. This is **not** evidence
+of corruption on the radio or proof of the values that a physical sensor should have. Identical final hashes
+in an unperturbed run cannot establish preservation of other values, nor atomicity. Keep this risk open;
+no automatic repair, disabling of checks, physical calibration change or flash is authorised. Test interrupted
+writes only in isolated virtual descendants. See [R01b in the audit](BOOT_CHAIN_AUDIT.md).
+
+**31 December 2026 · P3/R01c, original recovery on the Windows VM.** Entering recovery does not request
+restoration. The held key selects the vendor USB search path; the empty boot message skips it. Both intact
+paths reached NO_COMMAND with no package and selected a normal reboot after finalisation. No permanent menu
+or unattended fallback was demonstrated. Even a genuine guest-initiated reset is **not** evidence of a crash,
+watchdog timeout fault or successful repair. Do not mask resets, force a menu or infer what a real installer
+would write. The VM has no USB update medium in this test. A key held low by the model could select the same
+path on a subsequent power-up; a repeating boot was not verified. No physical recovery trial is authorised.
+See [P3/R01c](BOOT_CHAIN_AUDIT.md).
+
 Protect both GPTs and all original images, BOOT0/1, SPL, U-Boot, secure monitor, TrustOS, TEE config, calibration, MCU and device-specific data. Current V3 is not a verified restore and lacks userdata and RPMB. Existing analysis describes raw arm64 boot header v2, DT and recovery overlay, DHTB boot containers, stock OTA and AVB. U-Boot strings referencing Fastboot, download and unlocking establish neither physical access nor a supported install. Only evaluate manufacturer-supported releases, signing and documented owner processes. No bootloader alteration, bypass, partition change, physical connection or recovery trial.
 
 Future independent gates: (1) obtain authoritative compatibility, authorization and licensed recovery materials; (2) validate supported format, partition fit, rollback behavior, per-unit dependencies and unmodified reference hashes offline; (3) separately authorize and demonstrate a traceable restoration on an appropriate non-production equivalent; (4) verify power loss, rollback checkpoints and preservation of per-unit state under approved conditions; (5) independent product review and separate explicit owner authorization. No approved loader, eMMC recovery route or hard-brick recovery has been established. Do not infer that downgrade support extends to unsigned software.

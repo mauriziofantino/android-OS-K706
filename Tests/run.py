@@ -3576,6 +3576,493 @@ class BootChainTests(unittest.TestCase):
         self.assertIn('+    if (sp->sdma_next && (s->norintstsen & SDHC_NISEN_DMA)) {', sdma)
 
 
+class ProdnvAuditTests(unittest.TestCase):
+    """Synthetic, standard library only. No image, USB connection or QEMU needed."""
+
+    @classmethod
+    def setUpClass(cls):
+        from Emulation import userdata
+        from Emulation.QEMU import prodnv_audit
+        cls.audit = prodnv_audit
+        blocks, info = userdata.make_ext4(2 << 20, {'/audio/private-test': b'private sample text'})
+        cls.before = b''.join(blocks.get(i, bytes(4096)) for i in range(info['blocks'] + 1))
+        cls.fs = cls.audit.filesystem(cls.before)
+        cls.offset = prodnv_audit.USER_AREA + (1 << 20)
+        cls.capacity = cls.offset + len(cls.before) + 4096
+
+    def fixture(self, writes):
+        """Each row is a byte offset, relative to prodnv, and an XOR mask for one byte."""
+        state = bytearray(self.before)
+        raw = bytearray(512)
+        events = []
+        for offset, mask in writes:
+            start = offset // 512 * 512
+            state[offset] ^= mask
+            header = struct.pack('<QQQQ', (self.offset + start) // 512, 1, 0, 0)
+            raw.extend(header.ljust(512, b'\0'))
+            raw.extend(state[start:start + 512])
+            user = self.offset + start - self.audit.USER_AREA
+            events.append(f'sdcard_write_block addr {user:#x} size 0x200')
+        raw.extend(struct.pack('<QQQQ', 0, 0, 1, 0).ljust(512, b'\0'))
+        struct.pack_into('<QQQI', raw, 0, self.audit.MAGIC, 1, len(writes) + 1, 512)
+        return bytes(state), bytes(raw), '\n'.join(events)
+
+    def analyse(self, after, log, trace, errors=''):
+        return self.audit.analyse(self.before, after, self.offset, self.capacity, io.BytesIO(log), trace, errors)
+
+    def inode_offset(self, path):
+        block, pos = self.fs.inode_location(self.fs.lookup(path))
+        return block * 4096 + pos
+
+    def test_directory_ctime_is_not_permission_content_or_mtime(self):
+        node = self.inode_offset('/audio')
+        proof = self.analyse(*self.fixture([(1068, 1), (node + 12, 1), (node + 132, 4)]))
+        self.assertEqual({'s_mtime': 1, 'i_ctime': 1, 'i_ctime_extra': 1}, proof['fields'])
+        self.assertEqual(0, proof['ctime_epoch_changes'])
+        self.assertEqual(1, proof['regular_files'])
+        self.assertEqual(0, proof['unclassified_bytes'])
+        self.assertEqual([node + 12], proof['directories'][0]['i_ctime'])
+        self.assertTrue(proof['unchanged_file_manifest'])
+        self.assertFalse(proof['strict_equal'])
+        self.assertNotIn('private', json.dumps(proof))
+        for pos in (node, node + 16, self.inode_offset('/audio/private-test') + 12):
+            proof = self.analyse(*self.fixture([(pos, 1)]))
+            self.assertEqual([pos], proof['unclassified_offsets'])
+            self.assertFalse(proof['strict_equal'])
+
+    def test_identical_and_transient_writes_are_not_lost(self):
+        proof = self.analyse(*self.fixture([(1076, 1), (1076, 0), (1076, 1), (4096, 0)]))
+        self.assertEqual(4, proof['requests'])
+        self.assertEqual(2, proof['effective_requests'])
+        self.assertEqual({0: 3, 1: 1}, proof['sectors_by_block'])
+        self.assertEqual([1076], proof['returned_to_baseline'])
+        self.assertEqual(0, proof['different_bytes'])
+        self.assertTrue(proof['strict_equal'])
+
+    def test_file_and_partition_tail_writes_remain_visible_even_if_undone(self):
+        file_inode = self.fs.inode(self.fs.lookup('/audio/private-test'))
+        block = self.fs.extents(file_inode)[0][1]
+        pos, tail = block * 4096, len(self.before) - 1
+        proof = self.analyse(*self.fixture([(pos, 1), (pos, 1), (tail, 4), (tail, 4)]))
+        self.assertEqual([block], proof['targeted_payload_blocks'])
+        self.assertEqual([pos, tail], proof['unclassified_offsets'])
+        self.assertFalse(proof['untouched_tail'])
+        self.assertTrue(proof['strict_equal'])
+        self.assertNotIn('private', json.dumps(proof))
+
+    def test_replay_needs_exact_disk_and_complete_ordered_controller_evidence(self):
+        after, log, events = self.fixture([(1068, 1), (4096, 0)])
+        wrong = bytearray(after)
+        wrong[-1] ^= 1
+        with self.assertRaisesRegex(self.audit.AuditError, 'replay differs'):
+            self.analyse(wrong, log, events)
+        for bad in ('', events.splitlines()[0], '\n'.join(reversed(events.splitlines())),
+                    events + '\n' + events, events.replace('0x100400', '0x900400'),
+                    events.replace('size 0x200', 'size 0x100')):
+            with self.assertRaises(self.audit.AuditError):
+                self.analyse(after, log, bad)
+        with self.assertRaisesRegex(self.audit.AuditError, 'I/O failed'):
+            self.analyse(after, log, events, 'sd_blk_write: write error on host side')
+
+    def test_reject_incomplete_uncommitted_and_unknown_block_log_records(self):
+        after, log, events = self.fixture([(1400, 1)])
+        for bad in (log[:11], log[:-1], log + bytes(512)):
+            with self.assertRaises(self.audit.AuditError):
+                self.analyse(after, bad, events)
+        for offset in (0, 8, 16, 25, 512, 520, 528, 536, 1536):
+            bad = bytearray(log)
+            bad[offset] ^= 4
+            with self.assertRaises(self.audit.AuditError):
+                self.analyse(after, bad, events)
+
+    def test_sensor_times_and_payload_writes_are_separate(self):
+        from Emulation import userdata
+        files = {path: b'synthetic' for path in self.audit.SENSOR_FILES}
+        blocks, summary = userdata.make_ext4(2 << 20, files)
+        self.before = b''.join(blocks.get(i, bytes(4096)) for i in range(summary['blocks']))
+        self.fs = self.audit.filesystem(self.before)
+        path = next(iter(files))
+        node = self.inode_offset(path)
+        block = self.fs.extents(self.fs.inode(self.fs.lookup(path)))[0][1]
+        sequence = [(node + 12, 1), (node + 16, 1), (node + 132, 4), (node + 136, 4), (block * 4096, 0)]
+        proof = self.analyse(*self.fixture(sequence))
+        self.assertEqual({'i_ctime': 1, 'i_ctime_extra': 1, 'i_mtime': 1, 'i_mtime_extra': 1}, proof['fields'])
+        self.assertEqual([block], proof['targeted_payload_blocks'])
+        self.assertEqual(0, proof['unclassified_bytes'])
+        self.assertEqual(0, sum(x['data_block_bytes_ever_changed'] for x in proof['sensor_files']))
+        self.assertTrue(proof['unchanged_file_manifest'])
+        written = self.analyse(*self.fixture(sequence + [(block * 4096, 1)]))
+        self.assertFalse(written['unchanged_file_manifest'])
+        self.assertEqual([block * 4096], written['unclassified_offsets'])
+        self.assertEqual(1, sum(x['data_block_bytes_ever_changed'] for x in written['sensor_files']))
+
+    def test_clean_bit_transitions_and_mount_count_remain_visible(self):
+        proof = self.analyse(*self.fixture([(1076, 1), (1082, 1), (1076, 1), (1082, 1)]))
+        first, dirty, cleared, clean = proof['writes']
+        self.assertEqual('increment', first['mount_count'])
+        self.assertFalse(dirty['clean_bit'])
+        self.assertEqual('reset', cleared['mount_count'])
+        self.assertTrue(clean['clean_bit'])
+        self.assertFalse(clean['other_state_bits_changed'])
+        self.assertTrue(proof['strict_equal'])
+        self.assertEqual(2, proof['temporary_bytes'])
+
+    def test_display_profile_ctime_does_not_excuse_new_payload_or_mtime(self):
+        from Emulation import userdata
+        profile = next(iter(self.audit.DISPLAY_FILES))
+        blocks, summary = userdata.make_ext4(2 << 20, {profile: b'synthetic display'})
+        self.before = b''.join(blocks.get(i, bytes(4096)) for i in range(summary['blocks']))
+        self.fs = self.audit.filesystem(self.before)
+        base = self.inode_offset(profile)
+        block = self.fs.extents(self.fs.inode(self.fs.lookup(profile)))[0][1]
+        proof = self.analyse(*self.fixture([(base + 12, 1), (base + 132, 4)]))
+        self.assertFalse(proof['strict_equal'])
+        self.assertEqual(0, proof['unclassified_bytes'])
+        self.assertEqual(0, proof['display_files'][0]['sectors_written'])
+        self.assertTrue(proof['unchanged_file_manifest'])
+        failed = self.analyse(*self.fixture([(base + 16, 1), (block * 4096, 1)]))
+        self.assertFalse(failed['unchanged_file_manifest'])
+        self.assertEqual([base + 16, block * 4096], failed['unclassified_offsets'])
+        self.assertEqual(1, failed['display_files'][0]['sectors_written'])
+
+    def test_marker_requires_the_single_expected_file_and_stays_inside_it(self):
+        from Emulation import userdata
+        expected = next(p for p, role in self.audit.SENSOR_FILES.items() if role == 'MMC3630 calibration')
+
+        def image(length):
+            blocks, summary = userdata.make_ext4(2 << 20, {expected: bytes(length), '/audio/example': b'a'})
+            return bytearray(b''.join(blocks.get(i, bytes(4096)) for i in range(summary['blocks'])))
+
+        data = image(144)
+        original = bytes(data)
+        position, number = self.audit.calibration_probe(data)
+        fs = self.audit.filesystem(data)
+        self.assertEqual(original, data)
+        self.assertEqual(fs.lookup(expected), number)
+        self.assertEqual(fs.extents(fs.inode(number))[0][1] * 4096 + 143, position)
+        with self.assertRaises(ValueError):
+            self.audit.calibration_probe(self.before)
+        with self.assertRaises(ValueError):
+            self.audit.calibration_probe(image(143))
+        block, offset = fs.inode_location(fs.lookup('/audio/example'))
+        struct.pack_into('<I', data, block * 4096 + offset + 0x28, position // 4096)
+        with self.assertRaisesRegex(ValueError, 'shared sensor extent'):
+            self.audit.calibration_probe(data)
+
+    def test_mount_and_fsck_evidence_do_not_infer_a_success_from_another_volume(self):
+        logs = ['init: check_fs(): mount(/by-name/prodnv,/mnt/vendor,ext4)=0: Success',
+                'init: check_fs(): unmount(/mnt/vendor) succeeded',
+                'init: Running /system/bin/e2fsck on /dev/block/mmcblk0p1',
+                'init: __mount(source=/by-name/prodnv,target=/mnt/vendor,type=ext4)=0: Success']
+        yes = self.audit.signals(logs)
+        no = self.audit.signals([s.replace('mmcblk0p1', 'mmcblk0p10').replace('/mnt/vendor', '/mnt/vendor2')
+                                 for s in logs])
+        for item in ('check_mount', 'check_unmount', 'fsck_p1', 'normal_mount'):
+            self.assertTrue(yes[item])
+            self.assertFalse(no[item])
+
+    def test_cross_boundary_erase_is_clipped_and_visible(self):
+        log = struct.pack('<QQQI', self.audit.MAGIC, 1, 1, 512).ljust(512, b'\0')
+        first = self.offset - 512
+        log += struct.pack('<QQQQ', first // 512, 2, 0, 0).ljust(512, b'\0') + bytes(1024)
+        sector = (first - self.audit.USER_AREA) // 512
+        event = f'sdcard_erase addr first {sector:#x} last {sector + 1:#x}'
+        proof = self.analyse(self.before, log, event)
+        self.assertEqual(512, proof['bytes_requested'])
+        self.assertTrue(proof['writes'][0]['erase'])
+        with self.assertRaisesRegex(self.audit.AuditError, 'nonzero erase'):
+            self.analyse(self.before, log[:-1] + b'a', event)
+
+    def test_no_prodnv_request_is_different_from_no_recorder(self):
+        after, log, events = self.fixture([(0, 0)])
+        other = (self.offset - 512) // 512
+        stream = bytearray(log)
+        struct.pack_into('<Q', stream, 512, other)
+        proof = self.analyse(after, stream, events.replace('0x100000', '0xffe00'))
+        self.assertEqual([], proof['writes'])
+        self.assertTrue(proof['strict_equal'])
+        self.assertEqual(1, proof['sd_requests_matched'])
+
+    def test_inconsistent_filesystem_can_never_clear_a_write(self):
+        for place in (1024 + 0x38, 4096 + 8, 2 * 4096, 3 * 4096, self.inode_offset('/audio') + 128):
+            changed = bytearray(self.before)
+            changed[place] = 0
+            with self.assertRaises(ValueError):
+                self.audit.annotate(changed, {1068})
+
+
+class VirtualRestoreTests(unittest.TestCase):
+    """Synthetic P3 checks. No V3 images, firmware, QEMU or hardware."""
+
+    def setUp(self):
+        from Emulation.QEMU import restore_trials
+        self.lab = restore_trials
+
+    def test_interruption_is_in_live_content_not_the_zero_tail(self):
+        sector = bytes(512)
+        content = b'a' * 512 + sector + b'b' * 512 + sector * 12
+        self.assertEqual(1024, self.lab.interrupted_at(content))
+        for invalid in (b'', sector * 4, b'a' * 512 + sector, content[:-1]):
+            with self.assertRaises(self.lab.TrialError):
+                self.lab.interrupted_at(invalid)
+
+    def test_comparison_failure_is_not_a_data_difference(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        left = SimpleNamespace(size=1024, path='left', qemu_img='unused')
+        right = SimpleNamespace(size=1024, path='right')
+        with patch.object(self.lab.subprocess, 'run') as run:
+            run.return_value.returncode = 0
+            self.lab.compare(left, right)
+            run.return_value.returncode = 1
+            with self.assertRaisesRegex(self.lab.TrialError, 'unexpected virtual contents'):
+                self.lab.compare(left, right)
+            self.lab.compare(left, right, equal=False)
+            run.return_value.returncode = 2
+            with self.assertRaisesRegex(self.lab.TrialError, 'comparison failed'):
+                self.lab.compare(left, right, equal=False)
+            right.size = 2048
+            with self.assertRaisesRegex(self.lab.TrialError, 'virtual size'):
+                self.lab.compare(left, right)
+
+    def test_a_fresh_base_is_not_a_resumed_repair(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as scratch:
+            first, middle, last = [Path(scratch) / name for name in ('base', 'interrupted', 'restored')]
+            for path in (first, middle, last):
+                path.touch()
+            parent = SimpleNamespace(path=middle, exe=None, qemu_img=None, size=1024, partitions={})
+            with patch.object(self.lab.chain, 'Disk') as create:
+                image = create.return_value
+                image.format = 'qcow2'
+                image.size = 1024
+                image.tool.return_value = json.dumps({'full-backing-filename': str(first)})
+                with self.assertRaisesRegex(self.lab.TrialError, 'not a child'):
+                    self.lab.inspect_layer(parent, last, parent)
+                image.tool.return_value = json.dumps({'full-backing-filename': str(middle),
+                                                      'backing-filename': str(middle)})
+                self.assertIs(image, self.lab.inspect_layer(parent, last, parent))
+                with self.assertRaisesRegex(self.lab.TrialError, 'unexpected backing'):
+                    self.lab.inspect_layer(parent, last)
+
+    def test_a_timeout_exit_wrong_stage_or_alarm_is_not_a_bootloader_refusal(self):
+        check = self.lab.negative_evidence
+        evidence = {'reached': {'SPL': 1}, 'in': 'SPL', 'pc': [0xEFE8], 'permanent': []}
+        self.assertTrue(check('uboot', 'normal', evidence, ''))
+        for delta in ({'pc': []}, {'pc': [0xEFE0]}, {'in': 'QEMU ended'}, {'permanent': ['alarm']},
+                      {'reached': {}}, {'reached': {'SPL': 1, 'kernel': 20}}):
+            self.assertFalse(check('uboot', 'normal', {**evidence, **delta}, ''))
+
+    def test_damage_requires_the_expected_mode_and_specific_evidence(self):
+        check = self.lab.negative_evidence
+        gpt = {'reached': {'SPL': 1, 'SML': 2, 'U-Boot': 3}, 'in': 'U-Boot',
+               'pc': [0x9F065408], 'permanent': []}
+        message = 'enter boot mode 2\ninvalid vbmeta header'
+        self.assertTrue(check('gpt', 'normal', gpt, message))
+        self.assertFalse(check('gpt', 'normal', gpt, 'enter boot mode 2'))
+        self.assertFalse(check('gpt', 'recovery', gpt, message))
+        secure = {**gpt, 'in': 'TrustOS', 'pc': [0xFFFFFFFFE00352A0]}
+        for area in ('dtbo', 'l_agdsp', 'boot'):
+            self.assertTrue(check(area, 'normal', secure, 'enter boot mode 2'))
+            self.assertFalse(check(area, 'normal', gpt, message))
+            self.assertFalse(check(area, 'normal', {**secure, 'pc': [1]}, message))
+
+    def test_guest_child_restored_bytes_must_be_exact(self):
+        actual = self.lab.observed_target
+        donor = b'\x81' + bytes(511) + b'\x52' + bytes(511)
+        self.assertEqual('still zero', actual(bytes(1024), donor))
+        self.assertEqual('changed, not V3', actual(donor[:512] + bytes(512), donor))
+        self.assertEqual('matches V3', actual(donor, donor))
+        with self.assertRaisesRegex(self.lab.TrialError, 'missing'):
+            actual(donor[:-1], donor)
+        with self.assertRaisesRegex(self.lab.TrialError, 'empty'):
+            actual(bytes(1024), bytes(1024))
+
+    def test_guest_child_not_parent_is_checked_after_clean_shutdown(self):
+        from unittest.mock import Mock, patch
+
+        run, parent, child = Mock(), Mock(), Mock()
+        run.folder = Path('guest')
+        run.process.poll.return_value = None
+        run.process.wait.return_value = 0
+        protected = ('prodnv', 'persist', 'qfdata', 'qfdata2', 'l_fixnv1', 'l_fixnv2',
+                     'l_runtimenv1', 'l_runtimenv2')
+        parent.partitions = {name: (i * 512, 512) for i, name in enumerate(protected)}
+        parent.partitions['boot'] = (4096, 512)
+        child.read.return_value = bytes(512)
+        donor = bytes([19]) * 512
+        with patch.object(self.lab, 'inspect_layer', return_value=child) as layer, \
+                patch.object(self.lab, 'region_equal', side_effect=[True, False] + [True] * 6) as equal:
+            result = self.lab.guest_effect(run, parent, Path('temp'), 'boot', donor)
+            run.qmp.assert_called_once_with('quit')
+            layer.assert_called_once_with(parent, run.folder / 'disk.qcow2', parent)
+            child.read.assert_called_once_with(4096, 512, Path('temp'))
+            parent.read.assert_not_called()
+            self.assertEqual('still zero', result['target'])
+            self.assertEqual(['persist'], result['protected_differences'])
+            self.assertEqual(8, equal.call_count)
+            for n, check in enumerate(equal.call_args_list):
+                self.assertEqual((child, parent, n * 512, 512, Path('temp')), check.args)
+            run.process.wait.return_value = 1
+            with self.assertRaisesRegex(self.lab.TrialError, 'did not close'):
+                self.lab.guest_effect(run, parent, Path('temp'), 'boot', donor)
+            layer.assert_called_once()
+
+    def test_region_comparison_errors_cannot_clear_protected_data(self):
+        from unittest.mock import Mock
+
+        child, parent = Mock(size=8192), Mock(size=8192)
+        for left, right, expected in ((b'abc', b'abc', True), (b'abc', b'abb', False)):
+            child.read.return_value = left
+            parent.read.return_value = right
+            self.assertIs(self.lab.region_equal(child, parent, 2048, 3, None), expected)
+            parent.read.assert_called_with(2048, 3, None)
+            child.read.assert_called_with(2048, 3, None)
+        for left, right in ((b'', b''), (b'ab', b'ab'), (b'abc', b'ab'), (b'ab', b'abc')):
+            child.read.return_value = left
+            parent.read.return_value = right
+            with self.assertRaisesRegex(self.lab.TrialError, 'short guest'):
+                self.lab.region_equal(child, parent, 2048, 3, None)
+        for offset, length in ((-1, 1), (8192, 1), (0, 0), (8191, 2)):
+            with self.assertRaisesRegex(self.lab.TrialError, 'invalid comparison'):
+                self.lab.region_equal(child, parent, offset, length, None)
+        child.read.side_effect = OSError('read error')
+        with self.assertRaisesRegex(OSError, 'read error'):
+            self.lab.region_equal(child, parent, 2048, 3, None)
+
+    def test_superblock_fields_do_not_hide_a_byte_in_a_data_block(self):
+        original = bytearray(8192)
+        original[1080:1082] = b'\x53\xef'
+        changed = original.copy()
+        for field in (0x2c, 0x30, 0x34, 0x3a):
+            changed[1024 + field] ^= 1
+        delta = self.lab.prodnv_delta(original, changed)
+        self.assertEqual({'mount_time', 'write_time', 'mount_count', 'state'}, set(delta['fields']))
+        self.assertTrue(delta['outside_superblock_equal'])
+        self.assertEqual(delta['changed_bytes'], 4)
+        changed[1024 + 0x68] ^= 1
+        changed[4096 + 7] ^= 1
+        delta = self.lab.prodnv_delta(original, changed)
+        self.assertEqual(delta['fields']['other'], 2)
+        self.assertEqual([0, 1], delta['blocks_4k'])
+        self.assertFalse(delta['outside_superblock_equal'])
+
+    def test_unrecognised_or_truncated_prodnv_is_not_classified_as_mount_activity(self):
+        with self.assertRaisesRegex(self.lab.TrialError, 'unknown'):
+            self.lab.prodnv_delta(bytes(4096), bytes(4096))
+        with self.assertRaisesRegex(self.lab.TrialError, 'short'):
+            self.lab.prodnv_delta(bytes(4096), bytes(4095))
+
+    def test_kernel_requested_restart_needs_both_guest_and_pmic_evidence(self):
+        check = self.lab.reset_evidence
+        kernel = "reboot: Restarting system with command ''"
+        hardware = 'sprd-adi: PMIC watchdog expired: guest reset 1, reboot mode 0x40'
+        for console, log in (('', ''), (kernel, ''), ('', hardware)):
+            self.assertFalse(check(console, log, [])['kernel_and_pmic'])
+        data = check(kernel, hardware, ["init: Service 'recovery' exited", 'init: sys.powerctl'])
+        self.assertTrue(data['kernel_and_pmic'])
+        self.assertTrue(data['recovery_exit_seen'])
+        self.assertTrue(data['power_control_seen'])
+        self.assertFalse(data['kernel_panic'])
+        self.assertTrue(check(kernel, hardware, ['Kernel panic'])['kernel_panic'])
+
+    init_start = (2_000_000_000, "init: starting service 'recovery'...")
+    request = (7_000_000_000, "init: qf.Received sys.powerctl='reboot,' from pid: 404 (/system/bin/recovery)")
+    term = (7_100_000_000, "init: Sending signal 15 to service 'recovery' (pid 404) process group...")
+    restart_line = "[    8.250000] c0 reboot: Restarting system with command ''\r\n"
+
+    def requester(self, events, console=restart_line, *, ended=True, pmic=True, panic=False):
+        reset = {'kernel_and_pmic': pmic, 'kernel_panic': panic}
+        return self.lab.recovery_requester(events, console, reset, ended=ended)
+
+    def test_normal_reboot_source_and_intervals_from_overlapping_samples(self):
+        body = [self.init_start, self.request, self.term]
+        result = self.requester(body + body)
+        self.assertEqual('recovery', result['source'])
+        self.assertEqual(5.0, result['service_to_request_guest_s'])
+        self.assertEqual(1.25, result['request_to_restart_guest_s'])
+        self.assertTrue(result['term_after_request'])
+        self.assertNotIn('404', json.dumps(result))
+        self.assertNotIn('/system/bin', json.dumps(result))
+        self.assertNotIn('powerctl', json.dumps(result))
+
+    def test_reboot_target_or_caller_cannot_be_inferred_from_powerctl(self):
+        stamp, row = self.request
+        for line in (row.replace('/system/bin/recovery', '/system/bin/init'),
+                     row.replace('reboot,', 'reboot,recovery'), row.replace('reboot,', 'shutdown,'),
+                     'init: sys.powerctl', row + ' unexpected', row.replace('qf.Received', 'message: Received')):
+            proof = self.requester([self.init_start, (stamp, line), self.term])
+            self.assertEqual('unresolved', proof['source'])
+
+    def test_inconsistent_or_repeated_chain_is_unresolved(self):
+        started = [self.init_start, self.request]
+        for events in ([self.request], [self.init_start], started + [(1, self.init_start[1])],
+                       [(9_000_000_000, self.init_start[1]), self.request],
+                       started + [(6_000_000_000, self.term[1])],
+                       started + [(6_000_000_000, "init: Service 'recovery' exited")],
+                       started + [(7_500_000_000, self.request[1])]):
+            self.assertEqual('unresolved', self.requester(events)['source'])
+        for text in ('', self.restart_line * 2, self.restart_line.replace('8.25', '6.25'),
+                     self.restart_line.replace("''", "'recovery'")):
+            self.assertEqual('unresolved', self.requester(started, text)['source'])
+
+    def test_power_control_needs_guest_reset_not_a_forced_stop_or_a_panic(self):
+        for options in ({'pmic': False}, {'ended': False}, {'panic': True}):
+            result = self.requester([self.init_start, self.request, self.term], **options)
+            self.assertEqual('unresolved', result['source'])
+
+    def test_another_pid_cannot_confirm_signal_order(self):
+        signals = [(self.term[0], self.term[1].replace('404', '405'))]
+        info = self.requester([self.init_start, self.request] + signals)
+        self.assertFalse(info['term_after_request'])
+
+    def test_recovery_qmp_close_requires_clean_exit_and_both_independent_reset_markers(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        done = self.lab.chain.Run.completed_guest_reset
+        marker = 'sprd-adi: PMIC watchdog expired: guest reset 1, reboot mode 0x40'
+        with tempfile.TemporaryDirectory() as tmp:
+            guest = SimpleNamespace(folder=Path(tmp), process=Mock(), console=Mock())
+            guest.process.wait.return_value = 0
+            guest.console.return_value = self.restart_line
+            log = guest.folder / 'qemu.log'
+            log.write_text(marker)
+            for error in (ConnectionResetError(), BrokenPipeError(), self.lab.chain.ChainError('QEMU ended')):
+                self.assertTrue(done(guest, error))
+            for bad in ('', marker + marker):
+                log.write_text(bad)
+                self.assertFalse(done(guest, ConnectionResetError()))
+            log.write_text(marker)
+            for text in ('', 'Kernel panic' + self.restart_line, self.restart_line * 2):
+                guest.console.return_value = text
+                self.assertFalse(done(guest, ConnectionResetError()))
+
+    def test_unexpected_qmp_failure_is_not_a_reset(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        guest = SimpleNamespace(process=Mock())
+        done = self.lab.chain.Run.completed_guest_reset
+        for error in (OSError('short read'), self.lab.chain.ChainError('other QMP error')):
+            self.assertFalse(done(guest, error))
+        guest.process.wait.assert_not_called()
+        guest.process.wait.return_value = 2
+        self.assertFalse(done(guest, ConnectionResetError()))
+        guest.process.wait.side_effect = subprocess.TimeoutExpired('QEMU', 5)
+        self.assertFalse(done(guest, ConnectionResetError()))
+
+    def test_rebuild_refuses_to_overwrite_an_existing_target(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            target = folder / 'rebuilt.qcow2'
+            target.write_bytes(b'keep')
+            with self.assertRaisesRegex(self.lab.TrialError, 'reused target'):
+                self.lab.rebuild(None, {}, folder)
+            self.assertEqual(b'keep', target.read_bytes())
+
+
 class DigestRecordTests(unittest.TestCase):
     """The digests of the private firmware come from Local/firmware-digests.json, never from the sources."""
 
@@ -3617,7 +4104,7 @@ def public_suite():
     loader = unittest.defaultTestLoader
     suite = unittest.TestSuite()
     for group in (ProtocolTests, ModelTests, StockToolTests, GraphicsToolTests, AdaptationToolTests,
-                  Pi4GicV2SourceTests, BootChainTests, DigestRecordTests):
+                  Pi4GicV2SourceTests, BootChainTests, VirtualRestoreTests, ProdnvAuditTests, DigestRecordTests):
         suite.addTests(loader.loadTestsFromTestCase(group))
     for name in ('test_physical_mode_unavailable', 'test_panel_packet_validation',
                  'test_static_source_filter'):

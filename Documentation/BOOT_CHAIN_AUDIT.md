@@ -1621,6 +1621,578 @@ to test expectations. These counts overlap; do not add them. The private results
 This closes P2 only. R01 still has to identify a recovery path independent of U-Boot and account for the missing
 backup data. No graphical Android boot, KVM run, live card, physical restore or safe-to-flash conclusion follows.
 
+## P3/R01 — virtual reconstruction and interrupted repairs | 2026-12-31
+
+**PC only.** The owner excludes testing a recovery on the radio. No physical connection or deployment. This is a
+host-side reconstruction experiment on the original 4.14 boot path, not a flash procedure, installer run, OTA,
+full Android boot or proof that a bricked unit can be recovered. The limitations in B04 and P2.07 still apply.
+The operator's additional installer material is not a source for any run or part of this change.
+
+### Reference and coverage
+
+- The canonical V3 check verified 47 images, 46 GPT entries, 5,368 historical entries and 10,710 original files.
+  The linked worktree's historical validator rejected the resolved path outside the alias. The same validation
+  logic ran at the canonical root without weakening its containment check. All 49 source ranges matched the
+  read-only stock image. Both GPT headers, arrays, CRCs, geometry and mirrors passed.
+- The host populated a **new blank QCOW2 with no backing file** from 5,148,525,056 bytes: BOOT0/1, two GPT
+  captures and 45 acquired partitions. Its 125,065,756,672 guest-visible bytes compared equal to the reference
+  before and after the two control boots. This includes sparse zeros, not recovery of missing `userdata` or
+  RPMB. This is not a full dump of the radio's live eMMC. Mask ROM, physical fuses, DRAM training and live
+  calibration are not reproduced. No MCU update was involved.
+- Windows, QEMU 11.1.4 K706 `chain=on`, TCG, eight Cortex-A55 vCPUs, two concurrent starts at most. In the
+  stand-alone control, Android reached the second init stage at 54.8 s and the requested recovery service at
+  67.2 s. Times are host observations of these runs, not performance comparisons. The normal check requires
+  verified boot, the 46 partitions, RAM accounting, policy load and the three matching logical volume mounts.
+  Recovery requires its service after second init, not merely kernel entry. No accepted start raised a
+  permanent-operation alarm.
+
+### Damage → interrupted host repair → resume
+
+For each case the VM was started twice from the same erased state, never from the previous VM's writes.
+Recovery used the emulated key rather than a `misc` request on the damaged disk. For the interrupted copy,
+the host persisted a prefix stopping before the median occupied sector, verified the exact prefix followed by
+zeros and reopened it as the backing of a fresh child. That child received **only the remaining suffix** from
+V3. The interrupted parent remained incomplete. All seven finished logical disks matched the entire reference,
+including unaffected ranges and gaps, and passed QCOW2 and both GPT checks. Fourteen separate post-repair
+starts reached their requested observation point. The erased and repaired parents remained unchanged by VM
+children. This simulates a stopped copy at one sector boundary, not controller write reordering, torn sectors,
+physical power loss or filesystem durability.
+
+| Erased range | Bytes erased | Prefix persisted | Normal before | Recovery before | Second init after | Recovery service after |
+|---|---:|---:|---|---|---:|---:|
+| `uboot` | 1,048,576 | 321,024 | SPL | SPL | 43.9 s | 55.0 s |
+| GPT, first 34 sectors of user area | 17,408 | 3,584 | U-Boot | U-Boot | 67.1 s | 68.1 s |
+| `dtbo` | 8,388,608 | 4,096 | TrustOS | TrustOS | 38.0 s | 45.2 s |
+| `l_agdsp` | 6,291,456 | 1,273,856 | TrustOS | TrustOS | 48.1 s | 54.6 s |
+| `boot` | 36,700,160 | 9,389,568 | TrustOS | recovery service | 36.9 s | 48.1 s |
+| `recovery` | 41,943,040 | 12,940,288 | second init | TrustOS | 37.0 s | 44.3 s |
+| `super`, first MiB only | 1,048,576 | 77,824 | liblp refusal | recovery service | 37.9 s | 45.5 s |
+
+SPL stopped at the known fallback loop; the primary GPT case failed before verified boot. TrustOS denotes
+the observed stop location after U-Boot, not an assertion about the cause inside secure code. The `super`
+control required both geometry failures, the explicit liblp metadata and mount errors, and the reboot request.
+Timeout alone did not qualify. P2.05's larger matrix was not rerun.
+
+### Live child readback: a separate test
+
+The closed **guest-written** overlay, not just its unchanged parent, was inspected after 15 additional host
+seconds on the surviving path. No installation, repair command or package was supplied. Recovery with `boot`
+erased and recovery with the first MiB of `super` erased left the corresponding range at zero. Normal Android
+with `recovery` erased also left it at zero. None of these is evidence of automatic repair. The observation
+window cannot rule out later writes or a separate interactive repair.
+
+The first comparison targeted eight selected unit-specific ranges (`prodnv`, `persist`, `qfdata`, `qfdata2`, both
+`l_fixnv` and both `l_runtimenv` copies). It reported no changes for both recovery-service samples but a
+`prodnv` difference for normal init with `recovery` erased. **The first strict live-byte preservation check failed.** Its report and
+nonzero exit were retained; they do not invalidate the pre-boot whole-disk comparisons. The first readback did
+not retain the changed bytes. A separate matched observation is needed to classify live writes.
+
+### Why the first protected-range result was discarded
+
+Do not attribute the initial discrepancy to Android. The first paired measurement reported eight different
+ranges on an intact VM child, while explicitly rereading all of `prodnv` on the same closed images produced
+**zero differing bytes**. An empty QCOW2 child of a standalone parent then reproduced eight false differences
+without launching a guest. The issue was specific to the nested raw region views of QCOW2 backing chains with
+`qemu-img compare --image-opts` on this bench. This observation alone does not establish a QEMU defect at a
+particular source line. Both positive and negative results of that method for live children are inconclusive.
+The initial exit and four original reports are retained. The restored whole-disk comparison does not use
+nested region views; neither did the direct read of the erased target in the guest child.
+
+The replacement reads the complete logical interval at the top of each disk through the QCOW2 driver, requires
+both lengths to match and compares the bytes. It never treats an error as a difference or accepts two short
+reads. Eight ranges on each of four offline controls gave **32/32** expected outcomes: no guest writes, a write
+outside those ranges, one changed bit in `persist`, and erasure of `recovery`. Direct base reads also matched
+the raw V3 sources. The four top-level whole-disk comparisons identified exactly the unchanged child and three
+changed children. The interrupted Android repair repeats also require the full disk to differ at the midpoint.
+No changed field (including an ext4 mount field) is exempted from exact equality. The diagnostic field names
+follow the [Linux ext4 on-disk description](https://docs.kernel.org/filesystems/ext4/super.html).
+
+### Corrected matched control: normal init with and without recovery
+
+Each observation used a new guest overlay. The recovery image was compared with the actual 40 MiB V3 range.
+This is a passive observation of a normal boot with a separate recovery partition; no recovery code was invoked
+in these four controls. The time window starts at observation of second init. An intact boot and the damaged
+boot were run as a pair; the repaired boot and a second intact boot were the next pair.
+
+| Guest parent | Second init | Further observation | Recovery partition at stop | Selected areas |
+|---|---:|---:|---|---|
+| intact-a | 41.5 s | 15.2 s | matches V3 | 8/8 identical |
+| erased | 41.4 s | 15.2 s | still zero | 8/8 identical |
+| restored | 56.5 s | 15.3 s | matches V3 | 8/8 identical |
+| intact-b | 56.8 s | 15.3 s | matches V3 | 8/8 identical |
+
+All 32 selected area comparisons were exact, including `prodnv`. Each trial checked 23,068,672 bytes of
+unit-specific ranges on the closed guest child. None of these results explains unobserved later activity.
+The preliminary `prodnv` indication was not reproduced with complete reads; it is not evidence of calibration
+loss. The first four observations with the invalid comparator are not included here. Independently, direct
+logical reads of all 49 ranges against the raw V3 files passed over 144 chunks, including the entire 4,100 MiB
+`super`. This last check used 1 MiB I/O, with exact per-region slicing, not a byte sample or a nested slice.
+
+### Direct repeat and recovery lifetime
+
+The preceding seven-case table reports the first campaign. The three Android repairs were repeated in full
+using the corrected protected-range reader. All three incomplete disks differed, all completed disks matched,
+and all six starts reached their P2.07 targets. The normal `super` refusal was again explicit. The preceding
+four critical cases did not use the faulty live-slice measurement and did not need rerunning.
+
+| Erased | Surviving path | Observed after target | Erased range at stop | Repaired normal | Repaired recovery |
+|---|---|---:|---|---:|---:|
+| `boot` | recovery | 13.4 s | still zero | 36.1 s | 43.2 s |
+| `recovery` | normal | 15.1 s | still zero | 35.8 s | 42.0 s |
+| `super` | recovery | 14.3 s | still zero | 35.8 s | 43.3 s |
+
+**Strict live-byte preservation: FAIL in one of three cases.** This time direct reads actually showed three
+changed bytes in `prodnv` on normal init with `recovery` erased. All three were in the primary superblock:
+one byte each of `s_mtime`, `s_wtime` and `s_kbytes_written`. Every byte outside those fields was unchanged.
+The other seven selected areas were identical. Both recovery-mode samples had eight exact matches. The
+strict comparison deliberately returned a nonzero exit. The earlier false-positive mechanism is not being used
+to excuse this real metadata write. Host restore equality and guest write activity are separate results.
+
+The two shorter windows ended in a Linux restart and the emulated PMIC reset, not in a 15 s observation.
+The separate `recovery-watch` mode then observed recovery up to 45 s beyond service start, without an install
+or repair command. The control paths used either GPIO 124 or the stock boot-control request in the VM's own
+`misc` child. The target column compares `boot` for the first three rows, the first MiB of `super` for the last.
+
+| Recovery entry | Service | Until stop | Target at stop | Selected areas |
+|---|---:|---:|---|---|
+| key-intact | 41.9 s | 15.6 s | matches V3 | 8/8 identical |
+| key-boot-erased | 41.9 s | 16.1 s | still zero | 8/8 identical |
+| request-intact | 39.4 s | 9.8 s | matches V3 | 8/8 identical |
+| key-super-erased | 40.5 s | 16.0 s | still zero | 8/8 identical |
+
+**All four restarted**, including the intact software-request and key controls. Each had the kernel restart
+line and the emulated SC2730 PMIC watchdog reset; no sampled panic. That watchdog is the original kernel's
+restart mechanism, not by itself evidence of a hang. `-no-reboot` ends each QEMU instance at that point. Only
+the intact programmatic request captured a `sys.powerctl` reference in the last sampled kernel messages.
+This R01 sample did not identify the sender (resolved in R01c) or establish a reboot loop. Nothing proves that the recovery UI
+would stay usable, apply an update or repair missing bytes. The direct host restore is independent of the
+**guest** U-Boot only because the host can write an offline virtual child. It is not a physical rescue route.
+
+### Later normal init: does an untouched control write `prodnv`?
+
+Yes. Three sequential normal boots, always in separate children, were observed for 40 host seconds after the
+second init stage. One used the untouched stock reference, the next a child with `recovery` erased and the last
+a V3-repaired child of that erased state. All guest processes remained present to the end of the window. The
+comparison was made **after stopping** each individual VM, not on a disk still open by QEMU.
+
+| Parent | Second init | Additional observation | Recovery range | `prodnv` changed bytes | Changed 4 KiB blocks |
+|---|---:|---:|---|---:|---|
+| intact | 28.8 s | 40.1 s | matches V3 | 53 | 0, 4, 5 |
+| erased | 28.7 s | 40.1 s | still zero | 53 | 0, 4, 5 |
+| restored | 33.3 s | 40.3 s | matches V3 | 53 | 0, 4, 5 |
+
+- All three had the same counts and block set. Exactly three differences per run were identified in the
+  superblock fields described above. The other 50 byte changes were not decoded individually. Matching
+  counts do not establish matching field values, file contents or the root cause of each write.
+- The V3 filesystem has one block group (1,280 blocks, 4,096 bytes each). The group descriptor identifies
+  inode table start 4, with 1,280 inodes of 256 bytes; its 80 blocks are 4 through 83. Blocks 4 and 5 therefore
+  belong to the inode table. Block 0 contains the primary superblock. No other block changed in the complete
+  10 MiB partition. The seven other selected ranges remained identical. See the Linux [group descriptor](https://docs.kernel.org/filesystems/ext4/group_descr.html) and [inode layout](https://docs.kernel.org/filesystems/ext4/inodes.html).
+- **Finding:** the fault is not necessary for these writes. The observed pattern on the repaired child also
+  occurs on a clean start. The live partition is not byte-invariant; neither loss of calibration nor a
+  calibration-preservation guarantee can be inferred. The original captures, reference and offline repair
+  state are distinct from the live child. No byte was silently exempted from the check.
+
+### Scope for the next operator
+
+Reproduce with [the virtual restore runner](../Emulation/QEMU/README.md#virtual-restore-trials-p3r01).
+Evidence is private under `Local/tmp/p3-restore-20261231T121233Z` in the development root. The primary evidence
+is `rebuild`, `critical`, `direct-android`, `direct-activity`, `recovery-watch` and `mount-watch`. Initial
+`android` and `activity` reports are retained for diagnosis of the invalid comparator and must not be used
+for live-byte conclusions. The six primary reports represent **41 starts**, not 41 successful restorations.
+Count each measured interval once, not as several independent tests. The reports contain aggregate results;
+throw-away disks and guest logs are not part of the checkout.
+
+At R01 the next steps were: attribute the write offsets (see R01b below) without printing per-unit data;
+trace why the passive recovery requests a restart; extend the persisted-prefix control to interruptions during
+actual guest writes. A new live observation must retain the raw equality result even if a difference is expected.
+P3 is not a hardware release gate passed. The physical route remains suspended; no experiment on the owner's
+radio. Missing `userdata`, RPMB and the unmodelled physical boot source remain explicit limitations.
+
+### Final regression and isolation
+
+Public 89/89, full offline laboratory 193/193, no skips. The 12 new `VirtualRestoreTests` are in both
+suites; their counts overlap. The offline module ran through the same unittest loader as P2.07 without
+adding to a historical archive. These are code/record regressions, **not** a replacement for the nonzero
+live-byte result above. On completion the stock SHA-256, length and modification time still matched P2.07.
+The repeated canonical V3 check returned the same verified inventory. All experiment QEMU processes and
+temporary images had exited or been removed. No code or firmware was deployed. No physical restore was tried.
+
+### P3/R01b — write attribution on `prodnv` | 2026-12-31 · Windows, virtual only
+
+**Question.** Do the 53 changed bytes indicate loss of unit data during restoration? They do not show
+that. A later observation, however, reveals a file overwrite that a final hash alone cannot detect. The
+strict **live** partition equality test still fails. Offline comparison of the repaired disks is a separate
+result. No firmware input changed and no physical recovery was attempted.
+
+#### Coverage and failure controls
+
+- Only original V3 inputs, Windows QEMU 11.1.4 K706 TCG, eight vCPUs, original loader chain and 4.14 guest,
+  guest-facing temporary QCOW2 child. No writable backing file or original image as the VM disk. The same
+  DDR-training surrogate, placeholder data area, simulated peripherals and separate temporary RPMB as R01.
+  The inspector, recorder and synthetic control do not run on the radio. The CPU and timing of these tests
+  must not be used to estimate physical service latency.
+- The canonical inventory and recorded STOCK digest were checked first. Double-check the GPT range against
+  the acquisition: `mmcblk0p1`, user LBAs 2,048–22,527 inclusive. The logical QCOW2 offset is 9,437,184,
+  **not** the SD trace offset 1,048,576. The pinned `sd.c` logs the user address before adding the two 4 MiB
+  boot regions. A preliminary live display used the wrong space and selected addresses from `great`;
+  superseded. QMP `wr_bytes` on sd0 was zero even while writes were recorded, and is not evidence.
+- The reader compares **every** controller write and erase command against the ordered guest-facing
+  `blklogwrites` stream. It validates size, sector framing, flags and sequence, clips intersections, replays
+  without modifying a disk and requires an exact 10 MiB reread of the closed guest child. This includes the
+  5 MiB beyond the filesystem. No switch of boot region, unrecorded discard or incomplete log is accepted.
+  A pure synthetic write, same-value rewrite and reset with flush all appeared in the observer. A matching
+  final image alone would have missed them. No payload, timestamp value, private identifier or digest is
+  included in the public evidence.
+- Cross-check the group descriptor against ext4 allocations. One group, 1,280 blocks of 4 KiB, 1,280 inodes
+  of 256 bytes. The inode table spans blocks 4–83. The mapper follows allocated directory entries, inode
+  extensions and extents from the reference, not a list of trusted absolute offsets. Compare the **raw
+  bytes** as well as the tree manifest (names, owner, group, mode, size, labels and file contents).
+  The original short runs retained counts, not a list of all byte positions. The detailed mapping below is
+  from new runs reproducing those stages; it does not retroactively recover a deleted child.
+
+#### Three matched starts
+
+110 additional host seconds from the original second-stage init marker. For the damaged run only `recovery`
+was erased. The third uses a V3 repair on top of that same damaged state. Each guest has a fresh child.
+
+| Parent | Init / end (host s) | SD operations checked, all eMMC | 512-byte requests to `prodnv` | Requests changing bytes | Net byte positions | Other seven protected areas |
+|---|---:|---:|---:|---:|---:|---|
+| Intact | 61.0 / 171.3 | 786 | 112 | 12 | 73 | Equal |
+| Recovery missing | 52.2 / 162.5 | 808 | 136 | 12 | 73 | Equal |
+| Recovery restored | 56.6 / 166.8 | 802 | 136 | 12 | 73 | Equal |
+
+The controller and block logs agreed on 2,396 operations. Of 384 sector requests to this partition, 36
+changed at least one byte at that point. The three **sets of 73 net positions** are identical, not necessarily
+the values at those positions. Each guest touched blocks 0, 1, 2, 4, 5, 513 and 519. Additional requests in the
+two longer sequences rewrote blocks 1, 2 and 5 unchanged; do not infer a fault-specific writer from timing.
+Both sensor blocks received eight sector writes each in each of these runs. Not one of their bytes changed
+on disk, even transiently. All ten regular file contents, modes, owners and the remaining 5 MiB matched. No
+other protected range differed. Recovery remained zero in the damaged guest: this is not self-repair.
+
+#### Complete p1 sector ledger for the six normal-mode windows
+
+Cells are **submitted / changing** 512-byte requests in each 4 KiB block, relative to p1. The first three
+columns are the matched starts above. The last three are a longer intact observation with the debugger,
+a synthetic marker with the debugger, and a synthetic marker without it. No p1 erase in these six windows.
+
+| Block | Area | Intact | Missing | Repaired | Longer | Marker + debugger | Marker only |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 0 | Superblock | 48/5 | 48/5 | 48/5 | 48/5 | 48/5 | 48/5 |
+| 1 | Group descriptor | 16/0 | 24/0 | 24/0 | 24/0 | 24/0 | 24/0 |
+| 2 | Block bitmap | 8/0 | 16/0 | 16/0 | 16/0 | 16/0 | 16/0 |
+| 4 | Inode table | 8/2 | 8/2 | 8/2 | 8/2 | 8/2 | 8/2 |
+| 5 | Inode table | 16/5 | 24/5 | 24/5 | 48/9 | 56/9 | 32/6 |
+| 513 | MMC3630 profile | 8/0 | 8/0 | 8/0 | 8/0 | 8/0 | 8/0 |
+| 519 | MMC3630 calibration | 8/0 | 8/0 | 8/0 | 8/0 | 8/1 | 8/1 |
+| **Total** | | 112/12 | 136/12 | 136/12 | 160/16 | 168/17 | 144/14 |
+
+Over these six windows only (excluding the preliminary pilots), all 5,242 eMMC controller operations
+matched the recorder. There were 856 sector submissions to p1. Of those, 83 changed bytes at the time of
+the request; 773 wrote identical data. Each window is counted once, not once per recorder. These totals
+include both synthetic inputs and intervals of different lengths. They are **not** an estimate per boot.
+
+No other p1 block was targeted. The group descriptor and block bitmap were rewritten identically,
+even when timing changed. In particular, no request touched the inode bitmap at block 3 or the spare
+partition tail. A changed sector can contain updates to several inodes. The controller trace identifies
+the requests; the VFS observer below identifies logical callers. Buffered writeback, coalescing and repeated
+identical writes prevent reliable attribution of each physical request to a single PID.
+
+#### Which fields, which callers?
+
+An additional, disposable guest used the TCG debugger **only** for observation; it is not a performance
+measurement. No guest driver, init command, disk agent or instruction patch. Kernel entry points from the
+original symbol table were verified in the running VM. The observer connected only to that VM through an
+already paired local stream. It used TCG hardware breakpoints at `ext4_commit_super`, `blkdev_write_iter`,
+`ext4_setattr` and `ext4_file_write_iter` after second init. It restricted evidence to the mounted device
+179:1, or the equivalent raw block inode, using the 4.14 ARM64 structure layout, call stacks, operation type,
+file position, size and task role. No task addresses or original times are exported. The debugger changes
+scheduling; verify all outputs again against the independent block recorder, not debugger timing alone.
+
+1. **Superblock, 3 net positions plus 2 transient.** The V3 filesystem has no ext4 journal and starts with
+   `EXT4_VALID_FS` clear, not the same as the error bit being set. The ext4 allocation checks pass; this flag
+   alone is not a corruption diagnosis. The normal fstab requests an ext4 check on `/mnt/vendor`. `init`
+   made three `ext4_commit_super` calls on p1: setup, put, setup. Between unmount and the regular mount,
+   `e2fsck` issued a 4,096-byte write at partition offset 4,096 and four 2-byte writes at 1,072, 1,076,
+   1,082 and 1,400. The first group descriptor remained byte-identical. Final changed offsets 1,068
+   (`s_mtime`), 1,072 (`s_wtime`) and 1,400 (`s_kbytes_written`). The recorded count incremented, reset
+   and incremented; only the clean flag toggled on and back off. Offsets 1,076 (`s_mnt_count`) and 1,082
+   (`s_state`) returned to their original values. A prior shorter pilot stopped here: 48 sector requests,
+   five effective, **three** net bytes. This is not grounds to skip the integrity check.
+2. **Ten directories, 50 net positions.** Inodes 2, 14, 17–24: mount root, productinfo, great, sensorhub,
+   sensor calibration, enhance, battery, battery calibration, product OTP and audio. The original vendor common
+   init rules at post-fs and post-fs-data re-apply the mode and owner on directories that already exist.
+   Measured 13 `chmod_common` and 13 `chown_common` operations by `init` via `notify_change2` on these inodes.
+   The last observed ctime seconds and nanoseconds matched the final inode values for **10/10**. One differing
+   byte in `i_ctime` (inode offset 0x0c) plus four in `i_ctime_extra` (0x84) each. No change in epoch bits,
+   file permissions or content. This explains the 53-byte pattern, including the superblock.
+3. **Two MMC3630 sensor files, 20 more positions.** Inodes 25 and 26 reference blocks 513 and 519, with
+   logical sizes 255 and 144 bytes. The task opened both with truncation (`do_truncate2`), then submitted
+   144 bytes to inode 26 and 255 bytes to inode 25, both at file offset zero. The on-disk timestamps changed
+   at inode offsets 0x0c and 0x84 (`ctime`) and 0x10 and 0x88 (`mtime`). The blocks were rewritten with
+   identical payloads in the intact and repair comparison. A final hash cannot rule out loss of other input,
+   or a risk between truncation and the replacement write.
+4. **Display profile attributes.** A later instrumented interval reached 97 differing bytes. The additional
+   24 positions in inodes 27–31 were all `ctime`, for CMS, 3D LUT, ABC, BLD and gamma. One byte of the BLD
+   subsecond field happened to remain the same. No data block for these profiles was written. The number
+   of differing bytes in a timestamp is not a fixed invariant or a count of actual filesystem operations.
+
+#### Separating service names from process-name prefixes
+
+The first instrumented guest supplied 38 p1 VFS observations up to the two file writes. Its follow-on disk
+read also covered later display activity. A shortened Linux task name such as `android.hardwar` cannot identify
+a HAL. A **separate** instrumented guest also watched `do_execveat_common` and associated the invoking task
+with the exact executable from the acquired vendor service definition. The observer discards a match on a
+new exec. It saw both expected service executions. Do not infer the process from its ABI or from a library
+string. The event counts below are VFS-level actions, **not** one-to-one 512-byte operations.
+
+| Observed task | Evidence on p1 | Calls in the marked observation |
+|---|---|---:|
+| `init` | temporary mount, unmount, final mount; reapply modes and owners on the ten directories | 3 commits + 26 attribute calls |
+| `e2fsck` | group descriptor and four short raw superblock writes | 5 |
+| `vendor.sensors-hal-1-0` | both truncation requests, 144/255-byte writes, then two mode changes | 6 |
+| `vendor.enhance-hal-1-0` | five `chmod` calls on CMS, 3D LUT, ABC, BLD and gamma | 5 |
+
+All 17 last observed change times matched the closed disk down to the nanosecond. The known service tasks
+were matched independently for all six sensor operations and all five display operations. No sensor data or
+per-unit strings were exported. Initial guest evidence passed up to second init. In the **late** debugger
+sample the separate combined boot-evidence check returned false; its exact missing condition was not retained.
+This is **not** counted as a successful full boot or a successful repeat of that combined check. It does not
+negate the matched I/O evidence. Keep ordinary uninstrumented observations separate.
+
+#### Synthetic input, not firmware or calibration repair
+
+The test reads the directory entry, checks the file size, link count, group and exclusive single-block extent,
+then inverts only the low bit of the last byte of the 144-byte MMC3630 calibration fixture in a **disposable
+parent**. Its partition-relative offset here is 2,125,967. No fixed address is used for the perturbation.
+The file is not a real calibration measurement. Android boots in a separate child; the host never edits the
+acquisition, the standalone reference or the marked parent after preparation.
+
+In the instrumented case, 1,034 card operations matched the block recorder. Of 168 requests to `prodnv`,
+17 changed bytes at the time of writing. The 99 net differences from the marked parent included **98 metadata
+bytes and the one deliberately changed byte**. That position was the only change outside the time/mount
+classifier. Both complete sensor files equalled their V3 versions after the guest boot; the parent still
+contained the marker. No other payload changed. The counter and clean flag returned to baseline. The display
+HAL wrote no data blocks. This demonstrates overwrite of this one alternate input on this bench, not a promise
+of unconditional replacement, successful calibration or recovery of arbitrary device-specific content.
+
+#### Repeat without debugger
+
+The independent 145 s post-init test reached second init at 63.7 s and was still running at 209.1 s;
+no restart or kernel panic was observed. The guest checks passed through that init milestone. **Not** a
+launcher or stability test. The card and block logs matched on 866 operations. Of 144 sector requests to
+p1, 14 changed at least one byte at the time. The full 10 MiB replay matched the closed child. Of 79 net
+byte differences, 78 were metadata (the usual 73 plus 5 `ctime` bytes in CMS); the only data difference
+was precisely the test byte. The complete 144-byte file matched V3 again. The other sensor block never
+changed and no display data block received a write. The marked parent retained the bit, the underlying
+reference matched V3 and the other seven protected areas were unchanged. The whole partition did **not**
+match the marked parent. The result is `measured`, not a preservation pass. This confirms that overwriting
+the synthetic input did not require debugger intervention.
+
+Keep the original receipts. The early decoder had labelled 20 positions in the normal trio and 24 in the
+first late instrumented run as unknown. Replaying those recorded **positions** against the acquired inode
+layout classified all of them (sensor times and display `ctime`, respectively). The same classifier leaves
+one non-metadata position in **each** marked run and no unexplained positions in the unmarked runs. The
+two instrumentation paths have different report schemas. No missing fields were inferred or treated as a
+successful comparison.
+
+#### Passive recovery controls: stop at the observed reset
+
+These are four new **passive** starts, not installations. The requested 45 s post-service window was cut
+short by a recorded kernel restart and PMIC reset in all four. Times below are seconds from the start of
+each VM, measured on the host. The endpoint is not proof of another successful boot.
+
+| Entry and parent | Recovery service | End | Matched eMMC operations | p1 requests | Net changed bytes on p1 |
+|---|---:|---:|---:|---:|---:|
+| Key, intact | 83.6 | 108.5 | 258 | 0 | 0 |
+| Key, boot missing | 83.8 | 108.5 | 255 | 0 | 0 |
+| Boot message, intact | 70.8 | 88.8 | 274 | 0 | 0 |
+| Key, first MiB of super missing | 74.8 | 97.1 | 258 | 0 | 0 |
+
+All 1,045 controller operations matched the block recorder in order. **No p1 write or erase**, not just a
+zero final delta. The closed child in each test matched all 10 MiB of its parent. The other protected ranges
+matched as well. There was no p1 ext4 mount message or panic. No recovery instruction to install, wipe or
+repair was sent. The erased `boot` and erased `super` prefix remained zero. These results do not identify
+the reset initiator or establish the behaviour during a real installation; they rule out p1 writes up to
+these observed resets and nothing beyond them.
+
+#### Scope and handoff
+
+The normal VM fails strict live-byte preservation even without a preceding repair. The original 53-byte
+pattern was reproduced in an intact run (64 sector requests, 11 effective, no payload block targeted).
+The later sensor overwrite is an additional finding. Preserve the immutable source and pre-boot restore;
+use independent test children. Do not suppress filesystem checks, skip a service, normalise an image or
+infer corruption of the physical unit from this. Pending: test interruption between truncate and rewrite
+on disposable virtual storage. The recovery reset is investigated in R01c below. Neither operation has been tried on
+the owner's hardware, where recovery testing remains excluded.
+
+Private aggregate receipts and the local observer remain outside the worktree under
+`Local/tmp/p3-prodnv-20261231T163544Z` in the development checkout. The two early instrumented runs are
+observer evidence, not additional regression passes. No guest disk, raw write log, service output, private
+calibration values or identity information goes to the repository.
+
+#### Regression and integrity after all guests stopped
+
+Public 102/102 (6.5 s) and the complete offline module 206/206 (172.7 s), zero failures, errors or skips.
+The public tests are a subset, not a second independent population. Thirteen new synthetic cases cover
+recorder framing and order, replay, field classification, identical and transient writes, the marker guard,
+a cross-boundary erase, no p1 request versus missing evidence, and invalid filesystem evidence. The
+archive-free unittest loader did not append to the historical test archive. The tests validate the detector;
+they **do not** turn the live-byte failure into a pass.
+
+The recorded STOCK SHA-256, size and modification time matched after the runs. Canonical V3 returned
+`VERIFIED`: 47 images, 46 GPT entries with matching copies, 5,368 historic checks and 10,710 original files
+rechecked. No experiment VM or disposable disk remains. No OTA, deployment, radio access or publication.
+
+Cross-checks: [Linux ext4 superblock](https://docs.kernel.org/filesystems/ext4/super.html),
+[inodes](https://docs.kernel.org/filesystems/ext4/inodes.html), [Linux 4.14 chmod/chown](https://github.com/torvalds/linux/blob/v4.14/fs/open.c),
+[Android 10 check_fs](https://android.googlesource.com/platform/system/core/+/refs/tags/android-10.0.0_r39/fs_mgr/fs_mgr.cpp)
+and [Android 10 do_mkdir](https://android.googlesource.com/platform/system/core/+/refs/tags/android-10.0.0_r39/init/builtins.cpp).
+The source references explain why these operations are plausible; the V3 layout, observed calls and
+reconciled writes are the evidence for the K706.
+
+### P3/R01c — why the original recovery restarts | 2026-12-31 · Windows TCG only
+
+**Finding.** Entering this recovery is not a request to restore the system. Both intact entries produced
+**no command**. The original QF recovery finalised that state, waited 5 guest seconds and deliberately
+requested a normal reboot. The held-key entry first searched for USB media and waited an additional 6 s.
+This is a difference from the AOSP interactive path, not a reason to change a watchdog, input driver,
+display, partition, bootloader or recovery binary. This finding closes the initiator question for the
+observed passive starts, not P3. No installation or physical test.
+
+#### Reproducing and attributing the reset
+
+The stock chain and the same Windows K706 TCG limitations as R01 apply: original V3 guest kernel and
+recovery, RAM-only DDR-training substitute in the loader, eight vCPUs, an independent QCOW2 child per
+start, no guest network, no real device or update medium. The virtual button means **GPIO 124 held low**
+by the existing lab model. The comparison used an Android bootloader control block (BCB) requesting only
+recovery, no operation arguments, with the button released. The full image remains immutable. The older
+4 s kernel sample often missed the short power-control message. It was not evidence of its absence.
+
+The stock cache has 128-byte inodes and its original feature flags indicate pending journal replay. It was
+read only as a historical pre-replay view. Five of the six old `last_log` entries mention update arguments
+and the other a wipe argument; **none** was used to drive a guest. In the first new BCB-only observation
+there was no new or changed recovery log in the closed child's cache, no cache command file in the original
+view, and both BCB fields were empty after the reset. The original log files would have been misleading.
+The cache journal was not replayed against any original. Use the live printk record and the actual instruction
+path instead. The full original boot and recovery kernel payloads compared byte for byte equal.
+
+On the first new intact BCB observation, guest times from the kernel were:
+
+| Guest s | Event |
+|---:|---|
+| 32.2529 | `init` starts the recovery service. |
+| 46.6476 | `init` identifies the sender as `/system/bin/recovery` and the property as `sys.powerctl=reboot,` with an empty target. |
+| 46.6759 | `init` reports its 6,000 ms shutdown timeout **after** receiving the request. |
+| 46.6799 | `init` sends SIGTERM to that service, with the sender PID matching. |
+| 47.3830 | `init` reports termination of that service by signal 15. |
+| 48.642906 | Kernel reports restart with an empty command. SC2730 reset follows in the virtual hardware. |
+
+This is not a process crash followed by watchdog recovery. The kernel's restart mechanism uses the SC2730
+watchdog. The board's `sprd_adi_expire` then requests a QEMU guest reset. The bench stops at that reset
+because of `-no-reboot`. A **repeating loop** was not tested. The BCB clearing and a continuously asserted
+key must be distinguished when designing a multi-boot test. The pilot had 274 reconciled card operations,
+zero p1 requests, and unchanged boot and protected areas. Two setup attempts that did not reach a verified
+user decision were discarded: a virtual kernel field was not accessible on the initially selected vCPU;
+then a kernel-only task check was mistakenly used at EL0. Neither is a recovery failure.
+
+#### Original program: two instrumented intact guests
+
+A separate local-only TCG observer followed the recovery exec in each VM. It checked kernel function bytes
+and the original ELF header, identified the address space for the running recovery, and verified the active
+translation table and corresponding original instruction on every reported EL0 decision hit. The task check
+uses the EL1 view, not the user stack pointer. Only debug execution stops and reads, no instruction writes,
+property injection or changed guest registers. Timing is affected by the observer. Neither an isolated string
+nor the existence of an AOSP code path was accepted as proof. Both guests passed the original recovery-stage
+checks, recorded the requesting executable, rebooted through `init` (RESTART2 with an empty command), had
+no sampled panic or permanent-operation alert and left p1 and the original STOCK image unchanged.
+
+| Selected observation (relative to this recovery ELF only) | Virtual key | BCB request only |
+|---|---|---|
+| Kernel `androidboot.recovery.type` and decision at `0x249f0` | 2, forced USB | 0, normal |
+| `0x25538`, `0x2554c`, `0x25580` | Wait 6 s, neither USB partition nor whole disk accessible | Not executed |
+| `0x258cc`, `0x258e8` | `/udisk1/update.zip` check negative, missing package branch | Not executed |
+| `0x24b34`, `0x25b8c` | No package; no-operation path | Same |
+| `0x25bd8`, `0x25c04`, `0x26308` | Debuggable flag true; background 3, status 3 | Same |
+| `0x26498`, `0x2649c`, `0x26510`, `0x26534` | BCB clear succeeded; command-file unlink reported ENOENT | Same |
+| `0x26584`, `0x265ac`, `0x265b0` | Sync; sleep argument 5 s, returned with zero remaining | Same |
+| `0x2661c`, `0x217b4`, `0x218a0`, `0x2191c` | Return action 1; default normal reboot | Same |
+
+No package installation, wipe, sideload or 20 s error-wait site was observed. Code 3 here denotes the
+no-command state, not a successful installation. The background selection does not prove that pixels were
+visible. The final 5 s are **not** the entire startup time or a wait for user input. In particular the
+forced path's USB delay and the shutdown timeout are different, even though both mention six seconds.
+
+For comparison, [Android 10 r39 recovery](https://android.googlesource.com/platform/bootable/recovery/+/refs/tags/android-10.0.0_r39/recovery.cpp)
+would call `prompt_and_wait` for `INSTALL_NONE`. The observed vendor paths went directly through cleanup,
+the 5 s wait and return to the [main dispatch](https://android.googlesource.com/platform/bootable/recovery/+/refs/tags/android-10.0.0_r39/recovery_main.cpp).
+Reference names: [INSTALL_NONE](https://android.googlesource.com/platform/bootable/recovery/+/refs/tags/android-10.0.0_r39/install/include/install/install.h),
+[NO_COMMAND](https://android.googlesource.com/platform/bootable/recovery/+/refs/tags/android-10.0.0_r39/recovery_ui/include/recovery_ui/ui.h),
+[REBOOT](https://android.googlesource.com/platform/bootable/recovery/+/refs/tags/android-10.0.0_r39/recovery_ui/include/recovery_ui/device.h).
+This is a behavioural comparison, not evidence that QF compiled the exact tag or that all recovery entry
+paths behave the same.
+
+#### Independent control without the debugger
+
+`restore_trials.py` has an opt-in `recovery-reset` measurement. The four original passive controls retain
+both the card and `blklogwrites` recordings. Only after the recovery service starts does this mode request
+a faster host-side printk sample. It deduplicates by guest timestamp and line. The sender test requires a
+unique service start, the exact empty-target request and its sender in the subsequent init record, no prior
+observed exit, a single later empty-target kernel restart, a PMIC reset and no sampled panic. A matching
+SIGTERM is checked separately, by PID, without recording the PID. Unknown evidence stays `unresolved`.
+The report distinguishes guest printk/console seconds from the host time used to run each instance. The
+reported duration includes QEMU scheduling effects; it is not a physical boot-time claim.
+
+The first parallel diagnostic set was **failed**, not counted. On a key entry with missing boot, QMP closed
+when the guest restarted. Windows still reported the process alive briefly; a second host stop failed with
+connection reset 10054. The previous code incorrectly tried to stop the closing connection. The new trace
+accepts this order of events **only** on an already observed recovery start, with an actual closed connection,
+a clean process exit within 5 host seconds, one kernel restart, one PMIC reset and no console panic. An I/O
+failure, live process, missing marker, duplicate reset or failed exit remains a failure. Host observation is
+now capped at 90 s after service detection only in this mode (the first pair needed over 43 s). This cap
+neither triggers nor delays a reboot in the guest. The failed receipt is retained separately, not overwritten.
+
+The repeat completed with a fresh receipt after checking all 49 acquired ranges. Two concurrent guests at
+most. The intervals are measured **from the start of the recovery service**, not from power-on. Host columns
+are cumulative seconds per QEMU process; guest intervals use the kernel clock. Do not add host and guest
+times or combine sector counts from R01b, the pilot, the failed run and this repeat.
+
+| Passive entry and disk | Type | Service to request, guest s | Request to kernel restart, guest s | Service / end, host s | Matched card operations | Watched range at exit |
+|---|---:|---:|---:|---:|---:|---|
+| Key, intact | 2 | 22.297 | 2.124 | 89.1 / 126.5 | 258 | matches V3 |
+| Key, boot missing | 2 | 22.421 | 2.060 | 88.9 / 126.2 | 255 | still zero |
+| Boot message, intact | 0 | 15.840 | 2.235 | 82.8 / 111.2 | 258 | matches V3 |
+| Key, first MiB of super missing | 2 | 22.263 | 1.815 | 89.0 / 122.7 | 258 | still zero |
+
+In **all four** cases: one service start, one empty-target reboot request from recovery, SIGTERM only
+afterwards, one kernel restart and PMIC reset, no sampled panic and no permanent-operation alert. The
+command and recovery fields in the BCB were empty after exit. All 1,029 card commands in this repeat were
+reconciled. No write or erase intersected p1 and all eight protected areas per guest matched their parents.
+The missing ranges remained zero, not repaired. This is **not** evidence of installation readiness or a
+functional emergency recovery procedure. The two instruction traces on intact guests explain the internal
+branch; the four independent controls confirm the initiator without debugger timing. They do not prove the
+USB controller works with real media or that an installer would preserve identity and calibration.
+
+Private workspace `Local/tmp/p3-reset-20261231T180928Z` in the development checkout (outside Git):
+`recovery_route_probe.py` is the original-image-specific observer, `reset.json` is the failed collection,
+`reset-verified.json` is the completed four-case measurement. Re-run the passive collector as documented
+in the [QEMU guide](../Emulation/QEMU/README.md) with a **new** private report. Do not publish raw logs,
+image bytes or private identifiers. No guest disk or live guest was retained.
+
+**Next virtual question:** distinguish a missing USB mass-storage device from a present, empty medium in a
+separate controlled trial. Use neither a real package nor a write instruction. A persistent menu, an install,
+rollback, interrupted writes and any physical recovery remain outside this result.
+
+#### R01c checks and limits
+
+The guard tests passed 32/32. Public suite 109/109; full offline lab 213/213, no skips, failures or errors.
+The lab used the standard loader, with 193 independent cases and 20 in the two idle-only classes after VM
+exit. Counts overlap; the public and focused suites are not additional independent lab cases. No update
+to the historical test archive. After the guests exited the STOCK SHA-256, size and modification time still
+matched, and V3 verification returned `VERIFIED` (47 images, 46 GPT entries with matching copies, 5,368
+historic checks, 10,710 original files rechecked). No kernel, firmware, factory artifact or physical device
+was altered. W-19/W-20 and physical validation are not cleared by this finding.
+
 ## K6.01 — 29 December 2026 — Kernel 6.12 build and handoff check (local)
 
 **Question.** Does the original lab chain start the newly built kernel? **Not

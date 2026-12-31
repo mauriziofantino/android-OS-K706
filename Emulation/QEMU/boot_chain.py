@@ -316,7 +316,7 @@ class Run:
     """One start of the chain in its own folder."""
 
     def __init__(self, folder, options, disk, spl, cpus=1, changes=(), unique_key=UNIQUE_KEY, gpio=GPIO_LEVELS,
-                 used_memory=False, thread=None):
+                 used_memory=False, thread=None, log_emmc=False):
         shutil.rmtree(folder, ignore_errors=True)
         folder.mkdir(parents=True)
         self.folder, self.quiet, self.limit = folder, options.quiet, options.seconds
@@ -334,15 +334,27 @@ class Run:
             'sprd-sec-efuse.blocks=' + ':'.join(f'{block}={word:#x}' for block, word in fuses.items()),
             'k706-aon-gates.gpio-inputs=' + ':'.join(f'{line}={level}' for line, level in gpio.items()),
         ]
+        # Optional host-side recorder on the guest-facing side of the disposable
+        # QCOW2 child. No boot, RPMB or reference path is redirected to the log.
+        child = disk.overlay(folder, changes)
+        medium = f'format=qcow2,file={child}'
+        self.emmc_log = None
+        diagnostics = 'guest_errors,unimp'
+        if log_emmc:
+            self.emmc_log = folder / 'emmc-writes.bin'
+            self.emmc_log.touch(exist_ok=False)
+            diagnostics += ',trace:sdcard_write_block,trace:sdcard_erase'
+            medium = (f'driver=blklogwrites,file.driver=qcow2,file.file.driver=file,file.file.filename={child},'
+                      f'log.driver=file,log.filename={self.emmc_log},log-sector-size={SECTOR}')
         self.command = [
             str(options.exe), '-object', f'memory-backend-ram,id=ddr,size={MEMORY}' + SPARSE,
             '-machine', f'k706,el3=on,chain=on,kernel-entry={SPL_ENTRY:#x},memory-backend=ddr',
             '-accel', f'tcg,thread={thread or options.thread}', '-cpu', 'cortex-a55', '-smp', str(cpus),
             '-nodefaults', '-no-user-config', '-display', 'none', '-nic', 'none', '-no-reboot',
             '-serial', 'null', '-serial', f'file:{folder / "uart1.txt"}',
-            '-qmp', f'tcp:127.0.0.1:{listener.getsockname()[1]}', '-d', 'guest_errors,unimp', '-D', str(folder / 'qemu.log'),
+            '-qmp', f'tcp:127.0.0.1:{listener.getsockname()[1]}', '-d', diagnostics, '-D', str(folder / 'qemu.log'),
             '-device', f'loader,file={folder / "spl.bin"},addr={SPL_BASE:#x},force-raw=on',
-            '-drive', f'if=sd,index=0,format=qcow2,file={disk.overlay(folder, changes)}',
+            '-drive', f'if=sd,index=0,{medium}',
             '-drive', f'if=sd,index=1,format=raw,file={folder / "rpmb.img"}',
         ]
         for setting in settings:
@@ -381,10 +393,30 @@ class Run:
         path = self.folder / 'uart1.txt'
         return path.read_bytes().decode(errors='replace') if path.exists() else ''
 
-    def wait(self, last_stage='kernel', settle=0, kernel=None):
+    def completed_guest_reset(self, error):
+        """A guest reset with -no-reboot can close QMP before Popen.poll sees the exit.
+
+        Do not send a second stop to a closing socket. Never turn a host-side error,
+        an unexplained disconnect or a non-zero QEMU exit into an observed reboot.
+        """
+        if not (isinstance(error, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)) or
+                isinstance(error, ChainError) and str(error) == 'QEMU ended'):
+            return False
+        try:
+            if self.process.wait(timeout=5) != 0:
+                return False
+        except subprocess.TimeoutExpired:
+            return False
+        console = self.console()
+        log = (self.folder / 'qemu.log').read_text(encoding='utf-8', errors='replace')
+        return (console.count('reboot: Restarting system') == 1 and 'Kernel panic' not in console and
+                log.count('PMIC watchdog expired: guest reset ') == 1)
+
+    def wait(self, last_stage='kernel', settle=0, kernel=None, *, trace_reset=False):
         """Follow console and kernel messages up to one stage, or until nothing new is said; then stop the machine."""
         reached, size, changed, final = {}, -1, self.started, None
         messages, look = [], self.started
+        fast = last_stage == REFUSED_SUPER
         while self.process.poll() is None:
             now, text = time.monotonic(), self.console()
             if len(text) != size:
@@ -399,30 +431,38 @@ class Run:
                     self.qmp('stop')
                     newest = kernel.messages(self)
                     self.qmp('cont')
-                except (ChainError, OSError):       # the machine has reset itself: -no-reboot ends QEMU
+                except (ChainError, OSError) as error:
+                    if trace_reset and ('recovery' not in reached or not self.completed_guest_reset(error)):
+                        raise
                     break
                 if newest != messages:
                     messages, changed = newest, now
                 for name in kernel_stages(messages):
                     reached.setdefault(name, round(now - self.started, 1))
                 # The failure and automatic reboot can both happen between two ordinary log samples.
-                # Sample only this verification case more often. Never change guest timeouts.
-                look = time.monotonic() + (0.1 if last_stage == REFUSED_SUPER else KERNEL_LOOK)
+                # For recovery diagnostics sample faster only after the service starts.
+                # No interrupt, input or timeout inside the guest is changed.
+                fast = last_stage == REFUSED_SUPER or (trace_reset and 'recovery' in reached)
+                look = time.monotonic() + (0.1 if fast else KERNEL_LOOK)
             if last_stage in reached:
                 final = final or now
                 if now - final >= settle:
                     break
             elif now - changed > self.quiet or now - self.started > self.limit:
                 break
-            time.sleep(0.1 if last_stage == REFUSED_SUPER else 0.25)
+            time.sleep(0.1 if fast else 0.25)
         counters = []
         if self.process.poll() is None:
-            self.qmp('stop')
-            registers = self.qmp('human-monitor-command', **{'command-line': 'info registers -a'})
-            (self.folder / 'registers.txt').write_text(registers, encoding='utf-8')
-            counters = [int(value, 16) for value in re.findall(r'PC=([0-9a-f]+)', registers)]
-            if kernel and 'kernel' in reached:
-                messages = kernel.messages(self)
+            try:
+                self.qmp('stop')
+                registers = self.qmp('human-monitor-command', **{'command-line': 'info registers -a'})
+                (self.folder / 'registers.txt').write_text(registers, encoding='utf-8')
+                counters = [int(value, 16) for value in re.findall(r'PC=([0-9a-f]+)', registers)]
+                if kernel and 'kernel' in reached:
+                    messages = kernel.messages(self)
+            except (ChainError, OSError) as error:
+                if not trace_reset or 'recovery' not in reached or not self.completed_guest_reset(error):
+                    raise
         return {'reached': reached, 'pc': counters, 'in': owner(counters[0]) if counters else 'QEMU ended',
                 'permanent': self.permanent_changes(), 'messages': messages}
 
@@ -443,7 +483,7 @@ class Run:
             self.process.kill()
         self.link.close()
         self.messages.close()
-        for name in ('disk.qcow2', 'spl.bin', 'noise.bin'):
+        for name in ('disk.qcow2', 'spl.bin', 'noise.bin', 'emmc-writes.bin'):
             (self.folder / name).unlink(missing_ok=True)
 
 
@@ -543,10 +583,12 @@ class KernelLog:
         target.unlink()
         return data if length > 4 else struct.unpack('<I', data)[0]
 
-    def messages(self, run):
+    def snapshot(self, run):
         ring = self.read(run, '__log_buf', self.read(run, 'log_buf_len'))
-        records = self.records(ring, self.read(run, 'log_first_idx'), self.read(run, 'log_next_idx'))
-        return [record.text.rstrip() for record in records]
+        return self.records(ring, self.read(run, 'log_first_idx'), self.read(run, 'log_next_idx'))
+
+    def messages(self, run):
+        return [record.text.rstrip() for record in self.snapshot(run)]
 
 
 def compare_kernel(saved_logs, bench):

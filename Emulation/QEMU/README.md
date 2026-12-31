@@ -123,6 +123,112 @@ specific init diagnostics. See the [P2.07 audit](../../Documentation/BOOT_CHAIN_
 TCG only: KVM and HVF have no EL3. The DRAM training is replaced and the keys are laboratory values; the full list of
 differences is in [the audit](../../Documentation/BOOT_CHAIN_AUDIT.md), section B04. The Android launchers do not use it.
 
+## Virtual restore trials (P3/R01)
+
+The host rebuilds or repairs **disposable virtual images only** from the private V3 acquisition. No device is
+attached. The acquisition, the standalone stock reference and all earlier states are read-only inputs. Never use
+an Android launcher, an OTA or a physical storage device for these trials. Check the V3 manifest and the trusted
+base fingerprint first. Use the canonical acquisition root for the historical manifest: a linked worktree may
+resolve paths outside its alias, which the historical validator correctly refuses.
+
+From the repository root, with the verified bench and a new private report location, run:
+
+```text
+python Emulation/QEMU/restore_trials.py --exe QEMU --jobs 2 --report PRIVATE_FOLDER/rebuild.json --case rebuild
+python Emulation/QEMU/restore_trials.py --exe QEMU --jobs 2 --report PRIVATE_FOLDER/critical.json --case uboot gpt dtbo l_agdsp
+python Emulation/QEMU/restore_trials.py --exe QEMU --jobs 2 --report PRIVATE_FOLDER/direct-android.json --case boot recovery super
+python Emulation/QEMU/restore_trials.py --exe QEMU --jobs 2 --report PRIVATE_FOLDER/direct-activity.json --case activity
+python Emulation/QEMU/restore_trials.py --exe QEMU --jobs 2 --report PRIVATE_FOLDER/recovery-watch.json --case recovery-watch
+python Emulation/QEMU/restore_trials.py --exe QEMU --jobs 1 --report PRIVATE_FOLDER/mount-watch.json --case mount-watch
+```
+
+Use one worker on a smaller host. The program refuses an existing report. It compares all 49 source ranges,
+uses a new temporary directory and checks the base fingerprint again at the end. A rebuild has no backing
+file. A repair uses separate layers for erasure, a persisted prefix and a resumed suffix. A complete match
+includes gaps and the zero placeholder for missing `userdata`; it does not recover that data or RPMB. Every
+boot writes to one more temporary child. An interrupted copy is a model of a persisted prefix, not a live
+power failure or a claim about sector atomicity. The host, not Android, supplies the missing bytes.
+
+Read the per-case observations as well as the exit status: a failed preservation check is not a failed byte
+comparison of the restored medium. Each check is independent. In the Android cases the strict preservation check
+also covers the **running VM's own child** on the path that can still reach init or recovery. A changed byte in
+any of the eight selected areas causes a nonzero result, even when all seven host repairs succeeded. Do not
+replace that result with the result of the separate `activity` measurement. It records two intact normal starts,
+one with recovery erased and one after a V3 repair. The program reports `measured`, not `pass`, for this mode.
+For changed `prodnv` bytes it records the ext4 field names and counts, never field values or original bytes.
+Run each diagnostic by itself. `recovery-watch` compares two ways of starting the intact recovery and
+two missing-data cases. A 45 s maximum post-service window distinguishes a running guest from an early kernel
+restart confirmed by the PMIC model. `-no-reboot` ends that individual run, so this is not a reboot-loop test.
+`mount-watch` uses sequential normal boots, each with 40 extra host seconds after second init. Neither a
+measurement exit code of zero nor a stopped VM means that Android repaired the medium. Check `still_running`,
+`reset`, and the closed-child measurements. An observed metadata change is still a byte change. Keep the
+reports outside Git. See the [boot audit](../../Documentation/BOOT_CHAIN_AUDIT.md) for boundaries and results.
+
+### Trace every eMMC request to `prodnv` (P3/R01)
+
+Use the same verified PC bench, a new **private** report for each measurement and an idle host. The first
+command observes three normal boots for 110 host seconds after second init; the second observes the original
+recovery on two intact paths and with `boot` or the start of `super` missing. The optional third test is a
+**synthetic perturbation** in a throw-away parent plus one guest child, not a repair. It flips just the low
+bit of the last byte in the disposable MMC3630 calibration fixture and watches a 145 s post-init window. There is
+no arbitrary write address, input file or physical destination. Do not export or reuse a marked disk.
+
+```text
+python -B Emulation/QEMU/restore_trials.py --exe QEMU --jobs 1 --report PRIVATE_FOLDER/normal.json --case prodnv-writes
+python -B Emulation/QEMU/restore_trials.py --exe QEMU --jobs 1 --report PRIVATE_FOLDER/recovery.json --case prodnv-recovery
+python -B Emulation/QEMU/restore_trials.py --exe QEMU --jobs 1 --report PRIVATE_FOLDER/marker.json --case prodnv-marker
+python -B -m unittest Tests.run.ProdnvAuditTests Tests.run.VirtualRestoreTests
+```
+
+- The three `prodnv-` cases require the private reference digest, both GPTs, the original V3 sources, the
+  `blklogwrites` driver and the `log` trace backend of the pinned QEMU. No host device, networked guest,
+  filesystem mount on the PC or guest agent. Other launch modes use their existing disk arguments.
+- Run one case at a time. `sdcard_write_block` reports user-area byte offsets and `sdcard_erase` reports
+  inclusive LBAs. The separate RPMB is not in the user disk. Add the two boot areas (8 MiB) exactly once
+  to the SD coordinates. The block recorder already includes them. Validate all requests in order, then
+  replay the overlapping bytes against the input in memory and compare to the **closed child**. This is
+  not an estimate from changed QCOW2 clusters or QMP byte counters. A missing event, unsupported discard,
+  truncated log, inconsistent frame, reorder, I/O error or readback mismatch cannot clear a test.
+- Read `prodnv_trace` for each guest. `requests` includes unchanged writes. `effective_requests` counts
+  operations that changed at least one byte compared to the previous write, not the number of files.
+  `returned_to_baseline` records transient positions. `fields` is the net delta; `unclassified_bytes` counts
+  *all* distinct positions outside the recognised timestamp and mount fields, including data and synthetic
+  markers. Per-event offset lists and the two summary offset lists are capped at 128; always check counts
+  before using a saved list for complete attribution. File-sector contacts are distinct from payload changes.
+  The file manifest includes lengths, modes, owners, SELinux labels and content, **not** inode timestamps.
+- The expected V3 geometry is one ext4 group of 1,280 4 KiB blocks in a 10 MiB partition. Validate the
+  descriptor, allocations, directory entries, extent locations and inode extension before assigning roles.
+  Unknown differences remain visible. `strict_equal` compares the entire partition, including trailing space.
+  The original `protected_unchanged` gate is unchanged. A `measured` report means that the observation ran,
+  not that preservation, full Android boot, or a recovery on the radio has passed.
+- The raw block stream is sensitive: the recorder sits above the guest disk, not just this partition. The
+  runner removes it with the temporary VM. Do not publish traces, proprietary media or private identifiers.
+  The ordinary runner records filesystem-level evidence, not process identities. Separate PC-only VFS
+  observations and timing caveats are documented in the [boot audit](../../Documentation/BOOT_CHAIN_AUDIT.md).
+
+### Trace the passive recovery reset (P3/R01c)
+
+Use the same idle, isolated PC bench and a fresh private report. There is **no** update package, USB disk,
+ADB session, erase command or interactive input. The two missing-range controls are generated only on
+throw-away virtual parents; every guest writes to a distinct disposable child. Leave the original recovery,
+its boot arguments and timers alone. The default runs one VM at a time; use `--jobs 2` only with enough RAM.
+
+```text
+python -B Emulation/QEMU/restore_trials.py --exe QEMU --jobs 1 --report PRIVATE_FOLDER/reset.json --case recovery-reset
+python -B -m unittest Tests.run.VirtualRestoreTests Tests.run.ProdnvAuditTests
+```
+
+The four inputs are the same as for `prodnv-recovery`. There is no debugger in this command. It additionally
+reads the guest printk ring more often **after** init starts recovery. Each snapshot momentarily stops the VM;
+therefore host elapsed times include sampling overhead. `restart_trace` gives guest printk/console seconds,
+entry path, recognised recovery type, sender, ordering of termination, and readback of the two BCB fields.
+No process ID, raw property value, command line or log is exported. Only the request for a normal, empty-target
+reboot from the original recovery executable, followed by a kernel restart and PMIC reset without a sampled
+panic or prior service exit, can be attributed to `recovery`. An ambiguous observation is `unresolved`.
+`measured` only means the experiment ran. The service start, elapsed time, watchdog line, BCB becoming empty,
+or initiator alone cannot prove an install, an automatic repair, or the reason inside the recovery executable.
+The separate, instruction-level decisions are documented in [R01c](../../Documentation/BOOT_CHAIN_AUDIT.md).
+
 ## Tests
 
 `check_boot_chain.py --exe QEMU` checks the devices of `chain=on` and the eMMC clocks with QTest, without firmware: 40
