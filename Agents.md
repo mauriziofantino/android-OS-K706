@@ -6,8 +6,8 @@
 
 ## Resume point · 31 December 2026
 
-**P3.2 · Empty USB FAT32 mounted by the original recovery on Windows TCG.** Local worktree
-`experimental/pi4-kvm-gicv2`, based on `410a6d3`, including the unpublished P3.1 work. The optional MUSB
+**P3.2 · Empty USB FAT32 mounted by the original recovery on Windows TCG.** Published and verified on
+GitHub: `experimental/pi4-kvm-gicv2`, technical commit `6f5df88` on `410a6d3`, including P3.1. The optional MUSB
 model now implements the SPRD global DMA pause handshake. Without it the driver could outwait the
 original recovery search despite a healthy disk. No guest delay, image, kernel, DT, key, boot policy or
 radio change. The eight-CPU virtual SPL chain still simulates DDR training. This is not a Pi or KVM result.
@@ -862,3 +862,4 @@ Next action / owner / authorization if needed:
 ### 31 December 2026 · P3.1 and P3.2 GitHub delivery
 
 - **2026-12-31 21:35 UTC · GitHub checkpoint requested for P3.2.** Publish the reviewed P3.1 USB host prerequisite together with its P3.2 DMA correction, FAT32 generator, recovery trials, tests, guide, risk notes and audit. One technical checkpoint avoids distributing a standalone model missing the handshake. Remote preflight matched 410a6d3 on experimental/pi4-kvm-gicv2. The twelve selected files are text only. The synthetic master, guest disks, logs, private measurements, firmware, backups, keys and build outputs remain outside Git. No change requested to main or CM3588.
+- **2026-12-31 21:36 UTC · GitHub technical checkpoint verified.** Remote experimental/pi4-kvm-gicv2 returned 6f5df8835d901d62895a5931732739f26aa32600 after the fast-forward from 410a6d3. The exact source-only index export contained 194 text files with no private folder: isolated file import passed, 118 public cases passed, only the test requiring the private digest record skipped. The worktree passed 119/119 including that test. Only the 12 reviewed source, test and documentation paths changed. No images, backups, device records or binary artifacts were pushed. The main and CM3588 references did not change. This follow-up records delivery only; the remaining scope of P3 is unchanged.
