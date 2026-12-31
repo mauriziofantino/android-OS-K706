@@ -1,0 +1,31 @@
+From: K706 NEXT Engineering <k706-engineering@localhost.invalid>
+Subject: [PATCH] hw/usb: build the optional K706 recovery MUSB host
+
+The USB core supplies the packet engine. A drive is not created by the
+machine; the isolated test uses the standard QEMU USB storage device.
+
+SPDX-License-Identifier: GPL-2.0-or-later
+---
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -184,6 +184,8 @@
+     select SD
+     select SPRD_UART
+     select SPRD_SYSTIMER
++    select USB
++    select USB_STORAGE_CLASSIC
+     select SPLIT_IRQ
+     select UNIMP
+ 
+diff --git a/hw/usb/meson.build b/hw/usb/meson.build
+--- a/hw/usb/meson.build
++++ b/hw/usb/meson.build
+@@ -13,6 +13,7 @@
+ stub_ss.add(files('bus-stub.c'))
+ 
+ # usb host adapters
++system_ss.add(when: 'CONFIG_K706', if_true: files('sprd_musb.c'))
+ system_ss.add(when: 'CONFIG_USB_UHCI', if_true: files('hcd-uhci.c'))
+ system_ss.add(when: 'CONFIG_USB_OHCI', if_true: files('hcd-ohci.c'))
+ system_ss.add(when: 'CONFIG_USB_OHCI_PCI', if_true: files('hcd-ohci-pci.c'))

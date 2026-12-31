@@ -37,6 +37,16 @@ import sys
 import time
 from pathlib import Path
 
+if __package__:
+    from . import recovery_fat
+else:
+    # Standalone script, qtest helper or file-spec import from another cwd.
+    # File-spec loaders do not put the script directory on sys.path.
+    project = str(Path(__file__).resolve().parents[2])
+    if project not in sys.path:
+        sys.path.insert(0, project)
+    from Emulation.QEMU import recovery_fat
+
 SECTOR = 512
 USER_AREA = 8 * 1024 * 1024                 # the image starts with the two 4 MiB boot partitions
 RPMB_BYTES = 4 * 1024 * 1024 + SECTOR       # partition plus the sector with key and counter (patch 0009)
@@ -312,13 +322,40 @@ class Disk:
         return target
 
 
+# P3.1: no filename, host USB redirection, partition table or package input.
+# A null-co medium is deterministic only with read-zeroes explicitly enabled.
+USB_BYTES = 64 << 20
+
+
+def recovery_usb_args(mode):
+    if mode not in ('absent', 'blank'):
+        raise ChainError('only an absent or blank recovery USB device is supported')
+    args = ['-global', 'sprd-musb.diagnostics=on']
+    if mode == 'blank':
+        args += ['-blockdev', f'driver=null-co,node-name=empty-stick,size={USB_BYTES},read-zeroes=on,read-only=on',
+                 '-device', 'usb-storage,bus=usb-bus.0,port=1,drive=empty-stick,removable=on']
+    return args
+
+
 class Run:
     """One start of the chain in its own folder."""
 
     def __init__(self, folder, options, disk, spl, cpus=1, changes=(), unique_key=UNIQUE_KEY, gpio=GPIO_LEVELS,
-                 used_memory=False, thread=None, log_emmc=False):
-        shutil.rmtree(folder, ignore_errors=True)
-        folder.mkdir(parents=True)
+                 used_memory=False, thread=None, log_emmc=False, recovery_usb=None):
+        usb_args = []
+        if recovery_usb is not None:
+            if changes or gpio != {**GPIO_LEVELS, 124: 0} or used_memory or cpus != 8:
+                raise ChainError('recovery USB requires an intact key-entry control with eight CPUs')
+            if recovery_usb not in recovery_fat.MODES:
+                usb_args = recovery_usb_args(recovery_usb)
+        self.usb_medium = None
+        if recovery_usb is None:
+            shutil.rmtree(folder, ignore_errors=True)
+        # USB trials must never reuse or remove a previous guest directory.
+        folder.mkdir(parents=True, exist_ok=False)
+        if recovery_usb in recovery_fat.MODES:
+            self.usb_medium = recovery_fat.Medium(folder, recovery_usb, disk.tool)
+            usb_args = self.usb_medium.args()
         self.folder, self.quiet, self.limit = folder, options.quiet, options.seconds
         self.echo = options.console and options.action == 'run'
         (folder / 'spl.bin').write_bytes(spl)
@@ -340,15 +377,21 @@ class Run:
         medium = f'format=qcow2,file={child}'
         self.emmc_log = None
         diagnostics = 'guest_errors,unimp'
+        if usb_args:
+            diagnostics += (',trace:scsi_req_parsed,trace:scsi_req_parsed_lba,trace:usb_msd_cmd_complete'
+                            ',trace:usb_msd_send_status,trace:usb_msd_cmd_cancel,trace:usb_msd_fatal_error')
         if log_emmc:
             self.emmc_log = folder / 'emmc-writes.bin'
             self.emmc_log.touch(exist_ok=False)
             diagnostics += ',trace:sdcard_write_block,trace:sdcard_erase'
             medium = (f'driver=blklogwrites,file.driver=qcow2,file.file.driver=file,file.file.filename={child},'
                       f'log.driver=file,log.filename={self.emmc_log},log-sector-size={SECTOR}')
+        machine = f'k706,el3=on,chain=on,kernel-entry={SPL_ENTRY:#x},memory-backend=ddr'
+        if usb_args:
+            machine += ',recovery-usb=on'
         self.command = [
             str(options.exe), '-object', f'memory-backend-ram,id=ddr,size={MEMORY}' + SPARSE,
-            '-machine', f'k706,el3=on,chain=on,kernel-entry={SPL_ENTRY:#x},memory-backend=ddr',
+            '-machine', machine,
             '-accel', f'tcg,thread={thread or options.thread}', '-cpu', 'cortex-a55', '-smp', str(cpus),
             '-nodefaults', '-no-user-config', '-display', 'none', '-nic', 'none', '-no-reboot',
             '-serial', 'null', '-serial', f'file:{folder / "uart1.txt"}',
@@ -357,6 +400,7 @@ class Run:
             '-drive', f'if=sd,index=0,{medium}',
             '-drive', f'if=sd,index=1,format=raw,file={folder / "rpmb.img"}',
         ]
+        self.command += usb_args
         for setting in settings:
             self.command += ['-global', setting]
         if used_memory:
@@ -483,6 +527,8 @@ class Run:
             self.process.kill()
         self.link.close()
         self.messages.close()
+        if self.usb_medium is not None:
+            self.usb_medium.cleanup()
         for name in ('disk.qcow2', 'spl.bin', 'noise.bin', 'emmc-writes.bin'):
             (self.folder / name).unlink(missing_ok=True)
 

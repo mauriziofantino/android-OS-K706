@@ -130,6 +130,7 @@ struct K706MachineState {
     bool spl_scratch;
     bool pmic_reset;            /* ADI controller with the SC2730 model */
     bool chain;                 /* original boot chain, from SPL on */
+    bool recovery_usb;          /* opt-in MUSB host for recovery trials */
     bool scout;                 /* chain only: log unknown MMIO, no bus errors */
     bool tee_guard;             /* no chain: close the DRAM of SML and TrustOS */
     char *scout_force;
@@ -203,6 +204,7 @@ struct K706MachineState {
 #define K706_SEC_TIMER          0x32840000
 #define K706_AON_SEC            0x32880000
 #define K706_RVBARADDR0         0x40
+#define K706_MUSB               0x5fff0000
 #define K706_HW_I2C5            0x32060000
 #define K706_AON_TIMER          0x32050000      /* channels 0 and 1, 0x20 apart */
 #define K706_I2C0               0x70300000      /* ports 0 to 4, 1 MiB apart */
@@ -237,6 +239,7 @@ struct K706MachineState {
 #define K706_SPI_WATCHDOG       79
 #define K706_SPI_EIC            72
 #define K706_SPI_DMA            24
+#define K706_SPI_MUSB           69              /* INTID 101, level high */
 #define K706_SPI_HW_I2C5        68              /* INTID 100, level high */
 #define K706_SPI_AON_TIMER0     71              /* original device tree */
 #define K706_SPI_GSP            26
@@ -670,8 +673,8 @@ static void k706_create_chain_devices(K706MachineState *kms, MemoryRegion *secur
      * from RPLL), in the encoding of the public driver drivers/clk/sprd/pll.c. The
      * other PLLs have left no trace in the logs and read zero.
      *
-     * The USB controller is here too: with nothing connected the driver only sets it
-     * up and puts it to sleep.
+     * The legacy USB latch remains the default. Only recovery-usb opts into a
+     * host controller, using the original interrupt and address, not an extra bus.
      */
     static const K706Latch latches[] = {
         { 0x20200000, 0x1000, "ap-clk" },
@@ -699,7 +702,6 @@ static void k706_create_chain_devices(K706MachineState *kms, MemoryRegion *secur
         { 0x3350d000, 0x100, "audio-apb", 0x100 },
         { 0x335e0000, 0x100, "audio-ahb", 0x100 },
         { 0x33750000, 0x1000, "audio-codec" },
-        { 0x5fff0000, 0x2000, "usb", .bytes = true },   /* no cable, no device */
     };
     DeviceState *aon = sysbus_create_simple("k706-aon-sec", K706_AON_SEC, NULL);
     DeviceState *timer = k706_create_timer(K706_SEC_TIMER, "secure", NULL);
@@ -734,6 +736,14 @@ static void k706_create_chain_devices(K706MachineState *kms, MemoryRegion *secur
                                 qdev_get_gpio_in(gate, 0));
     for (unsigned i = 0; i < ARRAY_SIZE(latches); i++) {
         k706_create_latch(&latches[i]);
+    }
+    if (kms->recovery_usb) {
+        sysbus_create_simple("sprd-musb", K706_MUSB,
+                             qdev_get_gpio_in(kms->gic, K706_SPI_MUSB));
+    } else {
+        static const K706Latch usb = { K706_MUSB, 0x2000, "usb", .bytes = true };
+
+        k706_create_latch(&usb);
     }
     /*
      * The Mali-G52 has no model. Its registers read zero, so the original driver finds
@@ -947,6 +957,10 @@ static void k706_init(MachineState *machine)
         exit(1);
     }
 
+    if (kms->recovery_usb && (!kms->chain || !(tcg_enabled() || qtest_enabled()))) {
+        error_report("k706: recovery-usb requires chain=on and TCG or qtest");
+        exit(EXIT_FAILURE);
+    }
     if (kms->hw_i2c5 &&
         (kms->chain || kms->v3_regs || kms->el3 || kms->gic_version != 3 ||
          !(tcg_enabled() || qtest_enabled()))) {
@@ -1324,6 +1338,16 @@ static void k706_set_chain(Object *obj, bool value, Error **errp)
     K706_MACHINE(obj)->chain = value;
 }
 
+static bool k706_get_recovery_usb(Object *obj, Error **errp)
+{
+    return K706_MACHINE(obj)->recovery_usb;
+}
+
+static void k706_set_recovery_usb(Object *obj, bool value, Error **errp)
+{
+    K706_MACHINE(obj)->recovery_usb = value;
+}
+
 static bool k706_get_tee_guard(Object *obj, Error **errp)
 {
     return K706_MACHINE(obj)->tee_guard;
@@ -1552,6 +1576,10 @@ static void k706_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_bool(oc, "chain", k706_get_chain, k706_set_chain);
     object_class_property_set_description(oc, "chain",
         "Original boot chain: CPU 0 enters EL3 at kernel-entry (SPL: 0x5700)");
+    object_class_property_add_bool(oc, "recovery-usb", k706_get_recovery_usb,
+                                   k706_set_recovery_usb);
+    object_class_property_set_description(oc, "recovery-usb",
+        "MUSB host port for virtual recovery media (chain=on, no VM migration)");
     object_class_property_add_bool(oc, "tee-guard", k706_get_tee_guard, k706_set_tee_guard);
     object_class_property_set_description(oc, "tee-guard",
         "direct kernel start: refuse any access to 0x94000000-0x97ffffff, the memory "

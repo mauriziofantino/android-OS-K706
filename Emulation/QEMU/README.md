@@ -229,10 +229,104 @@ panic or prior service exit, can be attributed to `recovery`. An ambiguous obser
 or initiator alone cannot prove an install, an automatic repair, or the reason inside the recovery executable.
 The separate, instruction-level decisions are documented in [R01c](../../Documentation/BOOT_CHAIN_AUDIT.md).
 
+### Detect an empty USB medium in the original recovery (P3.1)
+
+This is an isolated Windows TCG test of the original **host driver and recovery**, not a USB passthrough
+feature. From the experimental worktree root, with the usual complete private lab inputs and an idle bench,
+use a **new, private** report in an existing directory outside Git. The first build assumes the configured
+11.1.4 build cache; `bin-p31` must be unused by any running process. Never replace the control binary.
+
+```powershell
+python -B Emulation/QEMU/k706qemu.py prepare
+python -B Emulation/QEMU/k706qemu.py build --jobs 4 --stage bin-p31
+$exe = 'Local/k706-qemu/bin-p31/qemu-k706-system-aarch64.exe'
+python -B Emulation/QEMU/check_boot_chain.py --exe $exe RecoveryUsb
+python -B -m unittest Tests.run.VirtualRestoreTests Tests.run.ProdnvAuditTests
+$private = (Resolve-Path 'Local').Path
+$report = Join-Path $private ('p31-usb-' + [guid]::NewGuid().ToString('N') + '.json')
+python -B Emulation/QEMU/restore_trials.py --exe $exe --report $report --jobs 1 --case recovery-usb
+```
+
+Use a short, writable, private project scratch directory for `$private` if the worktree has only selected
+links to the local lab. Stop on a failed command. No USB path, ISO, package, host block device, device ID,
+bootloader request or untrusted input can be supplied as the test medium. The stock image digest must
+match the private record. The 49 acquired areas are compared with the reference. The runner rejects
+non-empty command or recovery fields in the initial BCB. Both boots start fresh, with separate temporary
+QCOW2 children and RPMB scratch space, GPIO 124 held low and no guest debugger. The controller is the same
+for both cases. They run serially even if a larger worker count is given.
+
+* `absent`: controller, root hub, role switch; no connected device, EP0, SCSI disk or payload.
+* `blank`: one `usb-storage` on port 1 backed by a zero-reading, read-only 64 MiB `null-co` node; **no**
+  partition table, filesystem or package. Expect an enumerated high-speed disk, capacity, write protection,
+  and a completed READ(10) beginning at sector zero. Verify the tag, LBA, data count and status; a driver
+  registration, an EP0 descriptor, or a read request alone is not sufficient.
+
+Require `status=measured`, `base_unchanged=true` and `cases.recovery-usb.controls_confirmed=true`. Check
+`usb.guest_s` (guest printk seconds), `usb.transport` (transactions), `restart_trace` and `prodnv_trace`
+for **each** case. As in R01c, a service exit or reboot alone proves nothing. The expected outcome on an
+unformatted disk is **not** a successful mount. The extra direct tracing of the recovery executable in the
+[audit](../../Documentation/BOOT_CHAIN_AUDIT.md) was a separate, local diagnosis, not part of this runner.
+
+`recovery-usb=on` is optional, requires `chain=on` (EL3, GICv3, TCG or qtest) and does not support VM
+migration. The default remains the no-cable register bank. The model implements the single high-speed
+MUSB recovery port, EP0 via PIO and serialized bulk transfers via bounded SPRD V3 list DMA. DMA is restricted
+to ordinary non-secure DDR. No gadget, hub, low/full-speed transport, isochronous, physical PHY, analog
+VBUS or precise timing claim. Firmware, boot checks, original DT and kernel do not change. Never use
+`usb-host`, real disks or update packages for this test.
+
+### Mount one empty FAT32 partition without a package (P3.2)
+
+Use the **same private inputs and safety rules as P3.1**. No USB device on the host, physical radio,
+installer, archive argument, wipe command, manual keystroke or external FAT driver is needed. There is
+no arbitrary disk-image input. Use the worktree root, on an idle Windows bench, and an unused stage.
+Stop on any error. Do not reuse the report name or any leftover scratch folder.
+
+```powershell
+python -B Emulation/QEMU/k706qemu.py prepare
+python -B Emulation/QEMU/k706qemu.py build --jobs 4 --stage bin-p32
+$exe = 'Local/k706-qemu/bin-p32/qemu-k706-system-aarch64.exe'
+python -B Emulation/QEMU/check_boot_chain.py --exe $exe RecoveryUsb
+python -B -m unittest Tests.run.VirtualRestoreTests Tests.run.ProdnvAuditTests
+$private = (Resolve-Path 'Local').Path
+$report = Join-Path $private ('p32-fat32-' + [guid]::NewGuid().ToString('N') + '.json')
+python -B Emulation/QEMU/restore_trials.py --exe $exe --report $report --jobs 1 --case recovery-fat32
+```
+
+`recovery_fat.py` builds a 64 MiB synthetic disk with one 63 MiB primary MBR partition. It validates
+**all** bytes before use, including spare sectors and empty space, both BPBs, both FSInfo sectors,
+both FATs, and an empty root. No bootable flag, partition number other than 1, or directory entry.
+The fresh USB fixture is distinct from the private eMMC. The seed is never open for guest writes.
+A local, read-only reference image `Local/k706-qemu/media/P3.2-empty-FAT32.img` was also exported for
+inspection on this bench. It is not required by the runner, is not tracked in Git, and is not boot or
+recovery media for the radio. To verify its contents, compare it with `recovery_fat.empty_image()` and
+pass its bytes to `recovery_fat.validate()`; no external volume needs to be mounted.
+
+1. `fat32-ro`: QEMU read-only block device. Require a write-protected disk, only `sda1`, a completed
+   read of LBA 0, no root read and no writes. This is a recognition control, not evidence of the result
+   of a particular system call. Recovery requests a synchronous **writable** mount.
+2. `fat32-cow`: identical seed behind a separate, expendable USB QCOW2 and block-write recorder.
+   Require `sda1`, completed reads covering the MBR, BPB, FSInfo and root, a FAT state transition,
+   all writes matched between USB and block layer, and a byte-exact replay against the closed child.
+   Only the primary BPB's state byte can change. `state_history` of `[0,1,0]` means clean again;
+   `[0,1]` records a mount with a **dirty** final volume and must not be reported as a clean exit.
+
+Require `status=measured`, `ranges=49`, `base_unchanged=true` and `cases.recovery-fat32.controls_confirmed=true`.
+Check both `measurements` for the original request and restart, empty BCB fields, unchanged protected ranges,
+unchanged `prodnv` with zero writes, `usb.media.seed_unchanged`, `usb.media.read_regions` and, separately,
+`usb.media.final_equal`. The test checks the closed child, not just the final seed or a printk message.
+The P3.2 binary must expose a complete `usb.clock` trace with the real DMA pause requests, grants and
+releases in order and as many packet completions as dispatches. No time threshold is inferred: queue delay
+in virtual microseconds is distinct from the interval between acknowledging EP0 and the next request.
+Earlier builds without `MUSB_DMA_PAUSE` handshaking can miss the original 6 s search. A disk attached
+later, one read at LBA 0, or a normal reboot alone is insufficient. Keep any failed
+report; do not extend the delay or infer a bad FAT. See the [P3.2 audit](../../Documentation/BOOT_CHAIN_AUDIT.md)
+for the separate confirmation of the actual recovery calls and the remaining limitations. The unattended
+runner does not attach a debugger and deliberately cannot install anything from the synthetic medium.
+
 ## Tests
 
-`check_boot_chain.py --exe QEMU` checks the devices of `chain=on` and the eMMC clocks with QTest, without firmware: 40
-tests with standard vectors and Python's own library as the reference, including a saved state, the closed memory, the
+`check_boot_chain.py --exe QEMU` checks the devices of `chain=on` and the eMMC clocks with QTest, without firmware: 49
+tests (including nine for recovery USB) with standard vectors and Python's own library as the reference, including a saved state, the closed memory, the
 `PERMANENT` reports and an RPMB that survives a restart. `check_kernel_devices.py --exe QEMU` does the same for the
 blocks that the original kernel needs on the way to its partitions (24 tests), and `check_hw_i2c5.py --exe QEMU` for
 I2C channel 5 (14 tests). `probe_hw_i2c5.py` runs the laboratory Linux 6.12 with that channel and needs a private probe folder;

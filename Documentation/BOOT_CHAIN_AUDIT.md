@@ -2193,6 +2193,338 @@ matched, and V3 verification returned `VERIFIED` (47 images, 46 GPT entries with
 historic checks, 10,710 original files rechecked). No kernel, firmware, factory artifact or physical device
 was altered. W-19/W-20 and physical validation are not cleared by this finding.
 
+### P3.1 — virtual USB mass storage for the original recovery | 2026-12-31 · Windows TCG
+
+**Question.** On the held-key path, can the original kernel and the original recovery distinguish no
+medium from an accessible but empty drive? This is a device-detection experiment, **not** an installation,
+a successful mount, an unattended restore, or evidence of a usable physical unbrick path.
+
+#### What was added
+
+The original recovery DTB describes a SharkL5/SharkL5Pro dual-role MUSB block at `0x5fff0000`, length
+`0x2000`, level-high SPI 69 (INTID 101). It starts in peripheral mode. The acquired kernel has the MUSB
+SPRD glue, dual role, SPRD DMA V3 without link FIFO, USB mass storage, SCSI and SD disk support built in.
+Six historical physical recovery logs show the controller and root hub, not a successful USB update.
+The physical logs also contain the deferred supply and PMU regmap warnings. Those messages by themselves
+are not a diagnosis of the missing medium.
+
+* Start from `410a6d3` on `experimental/pi4-kvm-gicv2`. This experiment uses **neither KVM nor the Pi**.
+  Pinned QEMU 11.1.4 has a USB core and SCSI storage but no matching MUSB host. Patch 0018 builds the
+  controller supplied in `src/hw/usb/sprd_musb.c`. `k706.c` replaces only the no-cable latch, only with
+  `recovery-usb=on` and the original chain. Direct boot and ordinary chain runs keep the old behavior.
+  No new controller was inserted into the DTB. No firmware bytes, authentication, AVB, boot options,
+  recovery decisions or guest timers were altered. The existing SPL DDR training approximation remains.
+* Reference for the register interface: [UNISOC Linux MUSB sources](https://github.com/strongtz/linux-sprd/tree/d834a127aa46356c63bd5a59bc6d86c66ea371be/drivers/usb/musb),
+  in particular `musb_regs.h`, `musb_sprd.c`, `musb_host.c`, `sprd_musbhsdma.c` and `sprd_musbhsdma.h`.
+  The public driver is a reference, not a claim of source identity. Checked the actual guest's writes
+  to DEVCTL.SESSION and OTG_EXT_CSR.HOST_FORCE_EN. A pre-attached virtual device does not trigger a
+  connection while the core is in peripheral mode. The guest enables interrupts, resets the port,
+  addresses the device, reads its descriptors, chooses a configuration and issues SCSI commands.
+* One high-speed root port. EP0 PIO, indexed/flat views, read-to-clear core IRQ status, channel masks and
+  completion clears, serialized bulk IN/OUT via 16-byte V3 list nodes with 36-bit addressing. Actual QEMU
+  USB packets, including asynchronous completions, cross the device boundary; there is no fabricated
+  SCSI answer or block node. Restrict descriptor and buffer accesses to non-secure ordinary DDR; reject
+  MMIO, gaps, span crossings, the SML/TrustOS carve-out and invalid lists. No passthrough. No RAM state
+  migration for this experimental device. ConfigData, version, 10 ms settling, transaction pacing and
+  resource limits are assumptions. No physical PHY/VBUS, analog timing, clock/reset gating, hub, gadget,
+  offload, alternate speed, concurrent bulk or isochronous validation.
+
+#### Failures and discrimination
+
+1. Previous control binary: key entry led to the original recovery at 75.6 host seconds; a root hub and
+   host mode already existed with the legacy register bank. A service-requested reboot with no disk is
+   the baseline, not proof of a broken driver. First staging and one-shot monitor issues were excluded
+   from the results. HMP subsequently identified one high-speed QEMU MSD on the new controller.
+2. First attached guest enumerated the actual high-speed device and bound `usb-storage`, then reset the
+   device instead of creating a disk. TX channel 5 rejected its first transaction. The four passing
+   synthetic USB tests were insufficient: a fifth reproduced the rejection on TX1 without any firmware.
+   A Windows scratch-cleanup race in that attempt also disqualified it. No raw log was needed for replay.
+3. Selecting the non-secure address space explicitly was appropriate but **did not fix the failure**.
+   The pinned `ldl_le_p` returns signed `int`. Combining that value with a high nibble before converting
+   the low word to `uint32_t` sign-extended bit 31, exactly where K706 DDR begins. The 36-bit address
+   check then correctly rejected the wrong value. Fixed both list and data addresses, not the limits.
+   The next SCSI guard reported UNIT ATTENTION, sense 06/29/00, expected once after power-on. The test
+   now checks that response and REQUEST SENSE before requiring ready, capacity and two-sector data.
+   No guest-side workaround. The next cold guest reached recovery at 77.5 host seconds, with a read-only
+   removable `sda`, 131072 sectors of 512 bytes and no controller error. Host times include observation.
+
+#### Which branch did the original executable take?
+
+A **separate** local, cold, instrumented boot reused the R01c observer, adding the two mount returns
+`0x255e8` and `0x25764` (ELF offsets). Matched the executable bytes and active page-table context at the
+executed sites. Hardware execution stops only, no guest code patch, command, file or register injection.
+The debugger perturbs timing. Do not use this run for throughput or count it as the unattended pair.
+
+| Original decision | R01c key, no device | P3.1 key, unformatted USB disk |
+|---|---|---|
+| Forced media search | type 2, 6 s wait | type 2, 6 s wait |
+| Partition access, `0x2554c` | negative | negative: no `sda1` |
+| Whole-disk access, `0x25580` | negative | **zero**: `sda` accessible |
+| Whole-disk mount, `0x25764` | not reached | negative, as expected for raw zeros; no errno claim |
+| Package check, `0x258cc` | no usable medium | negative, package absent |
+| Outcome | NO_COMMAND, REBOOT | NO_COMMAND, BCB cleared, sync, 5 s wait, REBOOT |
+
+The independent observation correlated a completed 4096-byte READ(10) at LBA zero. Recovery itself
+requested the restart, followed by init, the kernel and the PMIC. No install, wipe, sideload or automatic
+repair was observed. The negative mount on a disk with no filesystem says nothing about a valid FAT volume.
+
+#### Matched cold boots, no debugger
+
+`restore_trials.py --case recovery-usb --jobs 1` compared all 49 V3 areas before boot. Same controller,
+GPIO 124 held low, eight virtual CPUs, original verified boot path, fresh eMMC child and scratch RPMB for
+each case, no command in the starting BCB. No USB path argument: `null-co` with read-zeroes **and**
+read-only enabled, 64 MiB, no MBR or filesystem. Recovery and eight protected areas were read back after
+clean VM exit. The report finished `measured` with `controls_confirmed` and `base_unchanged` true. The
+full run including input and closed-child checks took 312.2 host seconds. These are observations, not
+timing claims about the radio. As in R01c, kernel log reads briefly pause the VM.
+
+| Observation | Port empty | Blank device |
+|---|---:|---:|
+| Host seconds from QEMU launch to recovery first observed / end of guest observation | 78.1 / 108.2 | 83.4 / 116.5 |
+| Recovery service start, guest s | 36.816 | 39.908 |
+| Forced host, guest s | 44.215 | 49.670 |
+| High-speed device / `usb-storage`, guest s | absent | 49.945 / 54.040 |
+| Capacity / removable disk attached, guest s | absent | 55.575 / 55.921 |
+| USB CONNECT / high-speed port reset completions | 0 / 0 | 1 / 2 |
+| EP0 / bulk IN / bulk OUT completions | 0 / 0 / 0 | 34 / 32 / 20 |
+| Successful capacity / READ(10) commands | 0 / 0 | 3 / 1, 4096 bytes from LBA 0 |
+| USB writes / transport faults / unfinished tracked commands | 0 / 0 / 0 | 0 / 0 / 0 |
+| Recovery reboot request / kernel restart, guest s | 56.168 / 58.143 | 61.967 / 64.149 |
+| Controller-to-block eMMC requests reconciled / `prodnv` writes | 258 / 0 | 258 / 0 |
+| Recovery and protected ranges unchanged | yes, 8/8 protected | yes, 8/8 protected |
+
+The high-speed port resets are initial USB negotiation, not VM restarts. Capacity and reads are joined
+by tag across parsed SCSI requests, actual bulk bytes, successful completion and status wrappers. The
+kernel identified the read-only removable disk with the expected geometry. Both boots were type 2;
+one normal request from recovery, no prior unexpected exit, kernel and PMIC restart, no panic or permanent
+alarm, BCB command and recovery fields empty. Matched `prodnv` replay and closed-child bytes do **not**
+mean that the whole throw-away eMMC was unwritten. The base passed SHA-256, size and mtime checks.
+
+**Timing caveat:** 6.252 guest seconds separated the host-mode log and the final disk attachment log. The
+latter preceded the reboot request by 6.046 s. Neither marker is the precise start or end of the userspace
+6 s wait. The separate traced access succeeded; the unattended pair proves disk enumeration and traffic,
+not a timing margin or a successful userspace mount on every boot. Keep the original timeout. Recheck the
+actual access and mount path on the empty partitioned medium in P3.2 before considering any package tests.
+
+#### P3.1 outcome and limits
+
+**PASS on this Windows TCG bench: absent vs present, block recognition and real reads.** The removable
+medium has no partitions, no filesystem and no package. A partition mount, valid installation, recovery
+from interruption, rollback, MCU behavior and physical recovery are **not tested**. This result makes no
+claim about any particular physical USB port or power supply. No change to the stock image or to the radio.
+
+| Check | Result |
+|---|---|
+| Focused synthetic recovery and prodnv tests | 35/35 |
+| Public suite in this checkout / full offline lab | 112/112 and 216/216, no skips; lab 184.652 s |
+| QTest chain, kernel devices, HW-I2C5 on the new binary | 45/45, 24/24, 14/14; five USB cases included in the first group |
+| V3 integrity after guest exit | VERIFIED: 47 images, both GPTs (46 entries), 5368 historic checks, 10710 original files |
+| STOCK image | private SHA-256 matched again after all guest exits |
+
+Counts overlap; the public and focused sets are not extra laboratory cases. No historic results archive
+was modified. The isolated binary is in the private `bin-p31` stage. In the development checkout, the
+ignored `Local/tmp/p31-usb-20261231T195644Z` contains `paired1.json` (matched controls) and `decision.json`
+(instrumented observation). Early filtered diagnostics are separate and do not constitute acceptance.
+Do not publish these records. No temporary guest overlay or real media retained. Reproduce the unattended
+case using the [QEMU guide](../Emulation/QEMU/README.md) and a new private report. P3 remains open.
+
+### P3.2 — one empty FAT32 partition and the recovery mount | 2026-12-31 · Windows TCG
+
+**Question:** can the stock K706 recovery find a partition, mount it, and handle a missing package?
+Do not substitute an Android UI, a successful boot or a kernel disk message for this test. This is a
+virtual-only storage test, not an attempt to update, restore or interact with a physical unit. No media
+from the owner, no installer, real USB, OTA, wipe request, special BCB command or boot-check changes.
+The existing in-memory SPL DDR assumption, eight virtual CPUs, key levels, type 2 entry, verified boot,
+original kernel/DT and original recovery remain as in P3.1. No change to the guest waits or to the USB
+transaction schedule. A separate `bin-p32` stage adds bounded virtual-clock diagnostics only.
+
+#### Medium, controls and acceptance limits
+
+`Emulation/QEMU/recovery_fat.py` constructs **all** bytes inside a fresh trial directory, without mounting
+a filesystem on the PC or accepting a media path. Geometry follows the FAT32 on-disk layout (Microsoft
+[FAT specification](https://aeb.win.tue.nl/linux/fs/fat/fatgen103.pdf)). Sector numbers below are absolute.
+
+| Structure | Value |
+|---|---|
+| Disk | 131072 sectors of 512 bytes, 64 MiB, MBR, one inactive primary type 0x0c |
+| Partition | LBA 2048–131071 inclusive, 129024 sectors (63 MiB), no other partition |
+| BPB and FSInfo / backups | 2048 and 2049 / 2054 and 2055, 32 reserved sectors |
+| FATs | 2080 and 3073, 993 sectors each, identical at creation |
+| Data | one sector per cluster; 127006 clusters, 127005 free; root cluster 2 at 4066 |
+| Contents | no label entry, no files, no directory entries, all unused data zero |
+
+The validator checks the structures and the complete image. A separate USB BOT QTest reads seven key
+sectors, including both FAT starts, over the virtual bus. The fixture is immutable at the block backend.
+`fat32-ro` exposes it as write protected; `fat32-cow` adds a fresh writable QCOW2 over **the USB seed only**,
+inside its own write recorder. Neither uses the guest eMMC as the USB disk. Each boot has a different
+temporary eMMC overlay and RPMB scratch space. Test all of the following independently:
+
+- Guest USB enumeration, actual capacity, protection and only `sda1`; join completed SCSI commands to their
+  data and status. On the negative control this establishes discovery only, not that userspace tried a mount.
+- On the positive control read the MBR, BPB, FSInfo and root, and record a FAT state transition. Match every
+  WRITE(10) to its block record; reject any changed bytes outside the primary volume state, including a
+  transient change subsequently undone. Compare the replay to a fresh readback of the entire closed USB disk.
+  A dirty final volume is not a clean exit. The seed is rechecked separately.
+- Re-read the recovery partition and eight protected areas after guest exit; reconcile controller and eMMC
+  block writes and the `prodnv` replay, require no `prodnv` writes. Check the BCB, initiator, kernel and PMIC
+  restart, panic and permanent-operation alarms. Verify the reference before and after. None of these tests
+  claims a write-free eMMC overlay or an ability to recover real hardware.
+
+A separate synthetic reference copy was exported **after** the tests to the ignored local path
+`Local/k706-qemu/media/P3.2-empty-FAT32.img`, re-read in full, checked against the generated geometry
+and marked read-only. It contains no device-specific data and is not a radio recovery disk. It is not
+an input to the automated controls. Each trial still regenerates its own clean seed.
+
+#### Why read-only is not equivalent to an empty writable stick
+
+Original recovery first waits 6 s and checks whether `/dev/block/sda1` exists. Only if absent does it try
+`/dev/block/sda`. The partition call requests `vfat` at `/udisk1` with `iocharset=utf8` and flags `0x10`
+(`MS_SYNCHRONOUS`, **not** `MS_RDONLY`). It later checks the existence of `/udisk1/update.zip`. A negative
+existence check after a failed mount is not proof that the root of the medium was inspected.
+
+The Linux 4.14 reference paths are [mount_bdev](https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/v4.14/fs/super.c#1075),
+[blkdev_get_by_path](https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/v4.14/fs/block_dev.c#1685)
+and [fat_set_state](https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/v4.14/fs/fat/inode.c#652).
+The first requests write access unless the mount is read-only. The second can reject that on a protected
+block device. On a writable FAT32 mount Linux sets bit 0 at offset 65 in the primary BPB; that bit can be
+cleared at unmount or on remount read-only. A dirty-to-clean transition alone does not distinguish those paths.
+The vendor kernel and original executable are checked separately, not assumed identical to upstream.
+
+#### Enumeration race: a missing hardware response
+
+The first protected and writable boots occasionally showed `sda1` **after** both userspace `access` calls
+had failed. Even with the key held and no error reported by the USB core, a kernel announcement later in
+the same boot does not establish that userspace saw the partition. Initial host-role to `sda1` log intervals
+were 6.390 and 11.172 guest seconds. Separate diagnostics with virtual-clock stamps and the old register
+behavior found 5.417–6.507 s in four samples. An occasional successful mount without a debugger
+was also possible. Neither a missing filesystem nor an issue with the original 6 s wait explains the
+large variability on its own. The timer delay to dispatch summed across **all** packets was 72–112 ms;
+most of the interval was between transfers, particularly after EP0 IRQ acknowledgement.
+
+1. The recovery DT contains `sprd,sharkl5pro-musb`. In the actual 4.14 `musb_sprd_probe` the matching
+   compatible enables the same flag tested in both `musb_default_read_fifo` and `musb_default_write_fifo`.
+   This agrees with [the SPRD glue](https://github.com/strongtz/linux-sprd/blob/d834a127aa46356c63bd5a59bc6d86c66ea371be/drivers/usb/musb/musb_sprd.c#L1079),
+   [the EP0 FIFO workaround](https://github.com/strongtz/linux-sprd/blob/d834a127aa46356c63bd5a59bc6d86c66ea371be/drivers/usb/musb/musb_core.c#L127)
+   and [the register map](https://github.com/strongtz/linux-sprd/blob/d834a127aa46356c63bd5a59bc6d86c66ea371be/drivers/usb/musb/sprd_musbhsdma.h#L14).
+   To avoid losing FIFO data, request global DMA pause, poll for quiescence, move PIO bytes and release.
+   The bounded loop permits up to 262145 reads **per transfer**. This is a software bound, not a measured
+   poll count on the radio.
+2. In the prior *optional* MUSB model, `MUSB_DMA_PAUSE` at `0x5fff1000` was just a latch. Writing bit 0
+   returned `0x00000001` even after 250 ms with an idle controller: bit 16 never became set. This is
+   distinct from a per-channel cancel or an interrupt. It explains how the driver can eventually move data
+   despite an incorrect device response; it is not a firmware defect.
+3. The corrected model returns `0x00010001` on an idle request, and zero again on release. The grant bit
+   is read-only and conditional. Outstanding asynchronous packet data completes first; new descriptor reads,
+   new bulk packets and continuation packets wait while paused. Release re-arms only pending work. EP0 PIO
+   remains available. No controller IRQ is invented. Lost sessions and cleared channels cannot resume a stale
+   transfer. The idle/packet-boundary behavior is a model, not a silicon latency measurement. Multiple
+   simultaneously active independent channels remain outside this serialized BOT subset.
+4. A targeted QTest proved that a held list cannot fetch an invalid placeholder, the real list can start on
+   release, a two-packet read stops halfway with the second half untouched, and release finishes the transfer
+   with the right tag and intact guard bytes. Additional controls cover a software attempt to write ACK,
+   PIO and disconnect, repeated release and cancellation while parked. These tests use no guest firmware.
+
+#### Direct confirmation in the original executable (separate from the unattended runner)
+
+Use the same private, loopback-only TCG observation method as P3.1. Confirm the original recovery ELF,
+current task/address space and the instructions at the observed sites. Observe, do not change, system
+call arguments, return values, guest clock or decisions. Two new boots of the corrected build matched
+all sites; both reached `sda1` before the check. Neither took the whole-disk fallback. A previous host-only
+diagnostic failed its own final check because its code reused the variable holding the input stamp for a USB
+sector. An independent reread agreed with the private SHA-256, size and mtime. That diagnostic is **not**
+counted as a pass. The replacement collector and both independent final runs checked the parent again.
+
+| Observation | Read-only FAT32 | Identical seed + writable USB child |
+|---|---|---|
+| Controller host role / single `sda1`, guest seconds | 39.728 / 42.404 | 47.253 / 49.557 |
+| Interval using unrounded timestamps | 2.676 s | 2.303 s |
+| DMA pause sequences requested / observed / released | 22 / 22 / 22 | 22 / 22 / 22 |
+| Userspace wait / partition existence | 6 s / return 0 | 6 s / return 0 |
+| `mount_bdev` opening the device for write | **-30, EROFS** | opened; block device not read-only |
+| Recovery `mount` return | negative | **0** |
+| Successful READ(10) / WRITE(10) | 1 / 0 | 5 / 2 |
+| Root inspected on the synthetic partition | no | yes, LBA 4066 |
+| Expected pathname `F_OK` / package pointer | negative / null | negative / null |
+| BCB cleared, p1 equal, original parent unchanged | yes | yes |
+
+In the protected guest **the observed error is EROFS**, not a prediction of EACCES from a later branch
+in the reference source. The block open had already failed. The writable path emitted the stock UTF-8
+charset warning about case sensitivity. This is not a mount failure. Only the expected lowercase pathname
+was tested. Both followed the absent-package path, NO_COMMAND, BCB finalisation, sync, a 5 s final wait
+and a normal restart request to init. No install, wipe, sideload or fallback to whole-disk mount. There
+is no basis to call the deliberate reboot a crash or the protected failure a corrupt filesystem.
+
+#### Independent cold pair without a debugger
+
+`--case recovery-fat32` completed in 348.6 s wall time including preflight, two boots, post-mortem
+readbacks and input checks. All 49 acquired ranges checked against the V3 reference; private STOCK
+SHA-256, size and mtime matched again after the run. No real `userdata` or RPMB is inferred. The matched
+pair observes the unmodified driver, bus and block traffic without tracing the recovery executable.
+`measured` and both controls confirmed. Use guest printk differences **only** as discovery intervals,
+not a benchmark of hardware speeds or an exact measure of the userspace search window.
+
+| Measurement | Protected control | Fresh writable child |
+|---|---:|---:|
+| Wall time from VM creation to exit observation, s | 127.7 | 106.6 |
+| Guest host role / storage / only `sda1`, s | 57.908 / 58.492 / 59.900 | 43.285 / 43.812 / 45.176 |
+| Host role to `sda1`, guest s | **1.993** | **1.891** |
+| DMA pause request / ACK observed / release | 22 / 22 / 22 | 22 / 22 / 22 |
+| Interrupt ACK to next EP0 submission, 32 intervals total | 1.140 s | 1.121 s |
+| Dispatched / completed USB packets | 95 / 95 | 121 / 121 |
+| High-speed resets / EP0 / bulk IN / bulk OUT | 2 / 34 / 33 / 21 | 2 / 34 / 47 / 33 |
+| READ(10) commands and data | 1, 4096 B (MBR region) | 5, 6144 B (MBR, BPB, FSInfo, FAT 1, root) |
+| WRITE(10) / block writes / USB recorder flushes | 0 / 0 / not recorded | 2 / 2 / 2 |
+| Transport faults / tracked unfinished requests | 0 / 0 | 0 / 0 |
+| Volume state byte / sectors different at exit | 0 / 0 | 0 → 1 → 0 / 0 |
+| Recovery reboot request / kernel restart, guest s | 71.037 / 73.292 | 55.920 / 57.754 |
+| eMMC requests reconciled / `prodnv` writes | 258 / 0 | 258 / 0 |
+| Final recovery image / protected ranges matching V3 | yes / 8 of 8 | yes / 8 of 8 |
+
+In the writable case the kernel also emitted the UTF-8 diagnostic at 49.322 guest seconds. The two
+512-byte writes both targeted USB LBA 2048; only byte 65 changed during the run. Independent block
+replay agreed with the closed QCOW2 and the entire 64 MiB logical view returned to the exact synthetic
+seed. No unexpected file, extra payload or root entry. The empty BCB, key entry, type 2, one restart
+request **from recovery**, and subsequent kernel/PMIC restart were confirmed twice; no kernel panic or
+permanent-operation alarm. Do not infer that the eMMC was never written: it was the base that remained
+immutable, and the disposable eMMC children were checked separately from the USB recorder.
+
+#### P3.2 disposition and regression evidence
+
+**PASS for this specific Windows TCG experiment:** partition detection, real writable VFAT mount of a
+synthetic empty medium, missing-file handling and normal reboot by the original recovery. Write protection
+was a deliberately negative control. With the corrected model the four FAT32 observations (two traced,
+two unattended) had host-role to `sda1` intervals between 1.891 and 2.676 guest seconds. This does not
+set a universal timing bound, and a missing archive is not an installation or a successful recovery.
+
+**Earlier controls re-run, not reused:** after the fix the debugger-free P3.1 pair was repeated (318.9 s
+including all checks). No device produced no USB traffic. The zero-filled read-only medium still produced
+a removable disk with no partition, one completed 4096-byte READ(10) at LBA 0 and no writes. Both guests
+requested a normal reboot. The 49 inputs matched; 258 eMMC requests reconciled per case, zero `prodnv`
+writes and no recovery or protected-area differences. No host disk, firmware ZIP or physical unit was used.
+
+| Check on the resulting sources or binary | Result |
+|---|---|
+| Recovery and `prodnv` synthetic tests | 42/42 |
+| Public suite in the worktree | 119/119, no skips |
+| Final complete offline lab | 223/223, 0 failures, 0 errors, 0 skipped; 121.764 s |
+| Source-only copy, no inputs or Git state | 118 passed, 1 private-record test skipped by design; that test passed locally |
+| QTest boot chain / kernel devices / HW-I2C5 | 49/49 (9 USB included), 24/24, 14/14; 87 total |
+| V3 source integrity after the trials | VERIFIED: 47 images, mirrored GPT with 46 entries, 5368 historical checks, 10710 original files |
+| STOCK eMMC image | private SHA-256 verified again after both pairs |
+
+The first complete run had 10 errors: a file-spec loader did not have the sibling Python module on the
+search path. Test order hid the dependency in the earlier public subset. Fixed the standalone loader,
+not the tests. All 10 existing cases then passed alone, as did isolated imports from a fresh source-only
+tree, the repeated public and complete lab suites, and all 9 USB QTests again. The package-import path of
+the original trials and the emulated hardware did not change in that correction.
+
+Counts overlap, do not add them. Private summaries under the development checkout's ignored
+`Local/tmp/p32-usb-20261231T204143Z`: `paired-fat32.json` (unattended pair), `ro-ack.json` and
+`cow-ack.json` (separate matched observations) and `p31-after-ack.json` (fresh earlier pair). The
+pre-fix timing data are diagnostic only. No trial overlay is a deployable image. Reproduce the paired
+checks using the [QEMU guide](../Emulation/QEMU/README.md) and fresh, private reports. P3 remains open:
+no payload acceptance, recovery from interruption, rollback or physical validation. No owner-device test.
+
 ## K6.01 — 29 December 2026 — Kernel 6.12 build and handoff check (local)
 
 **Question.** Does the original lab chain start the newly built kernel? **Not

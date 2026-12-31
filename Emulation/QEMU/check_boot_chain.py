@@ -158,6 +158,266 @@ class Machine:
         return result[1], self.load(RAM + 0x20000, output or len(data))
 
 
+class RecoveryUsb(unittest.TestCase):
+    """P3.1/P3.2: real USB packets and BOT commands without loading any firmware."""
+    MACHINE = 'k706,el3=on,chain=on,kernel-entry=0x5700,recovery-usb=on'
+    USB = 0x5fff0000
+    LL = RAM + 0x8000
+    DATA = RAM + 0x10000
+
+    def machine(self, medium='blank'):
+        if __package__:
+            from . import boot_chain
+        else:
+            import boot_chain
+        self.m = self.enterContext(Machine(*boot_chain.recovery_usb_args(medium), machine=self.MACHINE))
+        return self.m
+
+    def rd(self, reg, size='b'):
+        return self.m.read(self.USB + reg, size)
+
+    def wr(self, reg, value, size='b'):
+        self.m.write(self.USB + reg, value, size)
+
+    def host(self, present=True):
+        self.assertEqual(0x80, self.rd(0x60))
+        self.assertTrue(self.rd(0x1f) & 4)
+        self.wr(0x0b, 0xf7)
+        self.wr(6, 0xffff, 'w')
+        self.wr(8, 0xfffe, 'w')
+        self.wr(1, 0x20)
+        self.wr(0x60, 1)
+        self.m.step(20_000_000)
+        self.assertEqual(0, self.rd(10))  # no connection without host force
+        self.wr(0x34b, 0x41)
+        self.m.step(20_000_000)
+        self.assertEqual(0x10 if present else 0, self.rd(10))
+        self.assertEqual(0, self.rd(10))
+        self.assertEqual(0x5d if present else 0x1d, self.rd(0x60))
+        self.wr(1, 0x28)
+        self.m.step(50_000_000)
+        self.wr(1, 0x20)
+        self.assertEqual(0x30 if present else 0x20, self.rd(1))
+
+    def ep0(self, command, expected):
+        self.wr(0x12, command, 'w')
+        self.m.step(250_000)
+        self.assertEqual(1, self.rd(2, 'w'))
+        self.assertEqual(0, self.rd(2, 'w'))
+        self.assertEqual(expected, self.rd(0x102, 'w'))  # same register through flat view
+
+    def control(self, kind, request, value, length=0):
+        setup = struct.pack('<BBHHH', kind, request, value, 0, length)
+        for word in struct.unpack('<II', setup):
+            self.wr(0x20, word, 'l')
+        self.ep0(0x0a, 0)
+        if length:
+            self.ep0(0x20, 1)
+            count = self.rd(0x18, 'w')
+            self.assertLessEqual(count, length)
+            result = bytes(self.rd(0x20) for _ in range(count))
+            self.ep0(0x42, 0)
+            return result
+        self.ep0(0x60, 1)
+
+    def enumerate(self):
+        self.host()
+        self.assertEqual(b'\x12\x01', self.control(0x80, 6, 0x100, 18)[:2])
+        self.control(0, 5, 3)
+        self.wr(0x80, 3)
+        descriptor = self.control(0x80, 6, 0x200, 32)
+        self.assertEqual((32, 8, 6, 0x50), (len(descriptor), *descriptor[14:17]))
+        self.control(0, 9, 1)
+        self.wr(0x0e, 1)
+        self.wr(0x10, 512, 'w')
+        self.wr(0x14, 512, 'w')
+        self.wr(0x1a, 0x62)  # local TX1 -> device bulk OUT2
+        self.wr(0x1c, 0x61)  # local RX1 <- device bulk IN1
+        self.wr(0x88, 3)
+        self.wr(0x8c, 3)
+        self.wr(0x0e, 0)
+        self.assertEqual(0x62, self.rd(0x11a))
+
+    def dma(self, length, out=None, split=0):
+        rx = out is None
+        channel = 16 if rx else 1
+        base = 0x1c00 + 32 * (channel - 1)
+        self.m.store(self.DATA - 4, b'left' + (b'?' * length if rx else out) + b'end!')
+        nodes = [(self.DATA, length, 5)]
+        if split:
+            nodes = [(self.DATA, split, 0), (self.DATA + split, length - split, 5)]
+        self.m.store(self.LL, b''.join(struct.pack('<IHHII', addr, 32, size, flags, 0)
+                                       for addr, size, flags in nodes))
+        self.wr(base + 8, 0x34, 'l')
+        self.wr(base + 20, self.LL, 'l')
+        self.wr(base + 4, 1, 'l')
+        for _ in range(100):
+            self.m.step(250_000)
+            if self.rd(0x100c, 'l'):
+                break
+        self.assertEqual(1 << (channel - 1), self.rd(0x100c, 'l'), self.m.errors()[-300:])
+        self.assertEqual(0, self.rd(2, 'w') | self.rd(4, 'w'))
+        self.assertEqual(0x40000, self.rd(base + 8, 'l') & 0x40000)
+        residual = self.rd(base + 16, 'l') >> 16
+        self.wr(base + 8, 0x14000034, 'l')
+        self.assertEqual(0, self.rd(0x100c, 'l') | self.rd(0x1008, 'l'))
+        data = self.m.load(self.DATA - 4, length + 8)
+        self.assertEqual(b'leftend!', data[:4] + data[-4:])
+        self.assertLessEqual(residual, length)
+        return data[4:4 + length - residual]
+
+    def scsi(self, cdb, length, split=0, status=0):
+        # USB Mass Storage Bulk-Only Transport, CBW + optional data + CSW.
+        cbw = struct.pack('<4sIIBBB16s', b'USBC', 706, length, 0x80, 0, len(cdb), cdb)
+        self.assertEqual(cbw, self.dma(31, cbw))
+        data = self.dma(length, split=split) if length else b''
+        csw = self.dma(13)
+        self.assertEqual((b'USBS', 706, 0, status), struct.unpack('<4sIIB', csw))
+        return data
+
+    def test_opt_in_only(self):
+        with Machine() as m:
+            self.assertEqual(0, m.read(self.USB + 0x60, 'b'))
+            self.assertEqual(0, m.read(self.USB + 0x1f, 'b'))
+        reject = subprocess.run([str(EXE), '-machine', 'k706,recovery-usb=on', '-accel', 'qtest',
+                                 '-nodefaults', '-display', 'none', '-S'], capture_output=True, timeout=15)
+        self.assertNotEqual(0, reject.returncode)
+        self.assertIn(b'recovery-usb requires chain=on', reject.stderr)
+
+    def test_no_connect_without_device(self):
+        self.machine('absent')
+        self.host(False)
+
+    def test_drop_and_restore_session(self):
+        self.machine()
+        self.enumerate()
+        self.wr(0x60, 0)
+        self.assertEqual(0x20, self.rd(10))
+        self.assertEqual(0x80, self.rd(0x60))
+        self.wr(0x34b, 0)
+        self.host()
+        self.wr(0x80, 0)
+        self.assertEqual(18, len(self.control(0x80, 6, 0x100, 18)))
+
+    def ready_storage(self):
+        self.enumerate()
+        inquiry = self.scsi(bytes.fromhex('120000002400'), 36)
+        self.assertEqual(0, inquiry[0] & 31)
+        self.assertIn(b'QEMU', inquiry)
+        # The SCSI disk reports power-on/reset unit attention once. Handle
+        # it through the real BOT status and REQUEST SENSE, not a retry loop.
+        self.scsi(bytes(6), 0, status=1)
+        sense = self.scsi(bytes.fromhex('030000001200'), 18)
+        self.assertEqual((6, 0x29, 0), (sense[2] & 15, *sense[12:14]))
+        self.scsi(bytes(6), 0)
+        capacity = self.scsi(bytes.fromhex('25000000000000000000'), 8)
+        self.assertEqual((131071, 512), struct.unpack('>II', capacity))
+
+    def test_real_bulk_only_storage(self):
+        self.machine()
+        self.ready_storage()
+        first_two = self.scsi(bytes.fromhex('28000000000000000200'), 1024, split=76)
+        self.assertEqual(bytes(1024), first_two)
+
+    def test_partitioned_fat32_through_usb(self):
+        if __package__:
+            from . import recovery_fat
+        else:
+            import recovery_fat
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        stick = recovery_fat.Medium(folder, 'fat32-ro', None)
+        self.m = self.enterContext(Machine(*stick.args(), machine=self.MACHINE))
+        self.ready_storage()
+        expected = recovery_fat.empty_image()
+        for lba in (0, 2048, 2049, 2054, 2080, 3073, 4066):
+            read10 = struct.pack('>BBIBHB', 0x28, 0, lba, 0, 1, 0)
+            data = self.scsi(read10, 512)
+            self.assertEqual(expected[lba * 512:(lba + 1) * 512], data, lba)
+
+    def test_sprd_global_pause_for_ep0_fifo(self):
+        # MUSB_DMA_PAUSE is separate from the per-channel abort register.
+        self.machine()
+        self.host()
+        self.assertEqual(0, self.rd(0x1000, 'l'))
+        self.wr(0x1000, 0x10000, 'l')  # cannot set ACK from software
+        self.assertEqual(0, self.rd(0x1000, 'l'))
+        self.wr(0x1000, 1, 'l')
+        self.assertEqual(0x10001, self.rd(0x1000, 'l'))
+        self.wr(0x1002, 0, 'w')  # cannot drop the grant this way either
+        self.assertEqual(1, self.rd(0x1002, 'w'))
+        self.assertEqual(b'\x12\x01', self.control(0x80, 6, 0x100, 18)[:2])
+        self.wr(0x1000, 0, 'l')
+        self.assertEqual(0, self.rd(0x1000, 'l'))
+        self.wr(0x1000, 1)
+        self.wr(0x60, 0)
+        self.assertEqual(0, self.rd(0x1000, 'l'))
+
+    def test_global_pause_parks_and_resumes_same_list(self):
+        self.machine()
+        self.ready_storage()
+        cdb = bytes.fromhex('28000000000000000200')
+        cbw = struct.pack('<4sIIBBB16s', b'USBC', 707, 1024, 0x80, 0, len(cdb), cdb)
+        self.dma(31, cbw)
+        base = 0x1de0  # RX channel 16
+        self.m.store(self.DATA - 4, b'left' + b'?' * 1024 + b'end!')
+        self.wr(0x1000, 1, 'l')
+        self.m.store(self.LL, bytes(16))  # no descriptor fetch while paused
+        self.wr(base + 8, 0x34, 'l')
+        self.wr(base + 20, self.LL, 'l')
+        self.wr(base + 4, 1, 'l')
+        self.m.step(5_000_000)
+        self.assertEqual(1, self.rd(base + 4, 'l') & 1)
+        self.assertEqual(0, self.rd(0x1008, 'l') | self.rd(4, 'w'))
+        self.assertEqual(b'?' * 1024, self.m.load(self.DATA, 1024))
+        self.m.store(self.LL, struct.pack('<IHHII', self.DATA, 32, 1024, 5, 0))
+        self.wr(0x1000, 0, 'l')
+        for _ in range(100):
+            self.m.step(125_000)
+            if self.m.load(self.DATA, 1) == b'\0':
+                break
+        self.wr(0x1000, 1, 'l')
+        self.assertEqual(0x10001, self.rd(0x1000, 'l'))
+        self.m.step(5_000_000)
+        self.assertEqual(bytes(512) + b'?' * 512, self.m.load(self.DATA, 1024))
+        self.assertEqual(0, self.rd(0x100c, 'l'))
+        self.wr(0x1000, 0, 'l')
+        self.wr(0x1000, 0, 'l')  # releasing twice cannot duplicate a packet
+        self.m.step(500_000)
+        self.assertEqual(1 << 15, self.rd(0x100c, 'l'))
+        self.wr(base + 8, 0x14000034, 'l')
+        self.assertEqual(b'left' + bytes(1024) + b'end!', self.m.load(self.DATA - 4, 1032))
+        self.assertEqual((b'USBS', 707, 0, 0), struct.unpack('<4sIIB', self.dma(13)))
+        self.assertEqual(0, self.rd(0x1008, 'l'))
+
+    def test_clearing_parked_channel_cancels_resume(self):
+        self.machine()
+        self.enumerate()
+        self.wr(0x1000, 1, 'l')
+        self.wr(0x1c14, self.USB, 'l')  # invalid descriptor; a fetch would signal TX error
+        self.wr(0x1c04, 1, 'l')
+        self.wr(0x1c00, 0x8000, 'l')
+        self.assertEqual(0, self.rd(0x1c04, 'l') & 1)
+        self.wr(0x1c00, 0, 'l')
+        self.wr(0x1000, 0, 'l')
+        self.m.step(5_000_000)
+        self.assertEqual(0, self.rd(2, 'w') | self.rd(4, 'w') | self.rd(0x1008, 'l'))
+
+    def test_invalid_dma_does_not_complete_or_touch_mmio(self):
+        self.machine()
+        self.enumerate()
+        for addr in (0x94000000, 0x93fffff0, self.USB, 0xfffffff0):
+            self.m.store(self.LL, struct.pack('<IHHII', addr, 32, 31, 5, 0))
+            self.wr(0x1c14, self.LL, 'l')
+            self.wr(0x1c04, 1, 'l')
+            self.m.step(250_000)
+            self.assertEqual(0, self.rd(0x100c, 'l'))
+            self.assertEqual(0, self.rd(0x1c04, 'l') & 1)
+            self.assertEqual(2, self.rd(2, 'w'))
+            self.assertEqual(4, self.rd(0x112, 'w') & 4)
+            self.wr(0x112, 0, 'w')
+            self.assertEqual(0x5d, self.rd(0x60))
+
+
 class SecureControl(unittest.TestCase):
     def test_aliases_and_gates(self):
         with Machine() as machine:

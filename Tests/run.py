@@ -3798,6 +3798,210 @@ class VirtualRestoreTests(unittest.TestCase):
         from Emulation.QEMU import restore_trials
         self.lab = restore_trials
 
+    def test_fat32_geometry_and_empty_root(self):
+        fat = self.lab.chain.recovery_fat
+        image = fat.empty_image()
+        info = fat.validate(image)
+        self.assertEqual((67108864, 2048, 129024, 993, 127006, 127005, 4066, 0, False),
+                         tuple(info[key] for key in ('bytes', 'partition_lba', 'partition_sectors', 'fat_sectors',
+                                                     'clusters', 'free', 'root_lba', 'root_entries', 'dirty')))
+        self.assertEqual(bytes(512), image[4066 * 512:4067 * 512])
+        # Reject duplicate partitions, small non-FAT32 layouts, altered BPB, FSInfo,
+        # mismatched FATs, a nonempty root, hidden data and a dirty input volume.
+        for offset in (462, 454, 510, 2048 * 512 + 13, 2054 * 512 + 11, 2049 * 512 + 488,
+                       2055 * 512 + 484, 2080 * 512 + 12, 3073 * 512 + 8, 4066 * 512, -1, fat.DIRTY_BYTE):
+            image[offset] ^= 1
+            with self.assertRaises(ValueError, msg=offset):
+                fat.validate(image)
+            image[offset] ^= 1
+        with self.assertRaises(ValueError):
+            fat.validate(image[:-512])
+
+    def test_fat32_usb_log_keeps_transient_writes_and_rejects_wrong_target(self):
+        fat = self.lab.chain.recovery_fat
+        image = fat.empty_image()
+        raw = bytearray(512)
+        struct.pack_into('<QQQI', raw, 0, 0x6a736677736872, 1, 2, 512)
+        primary = image[2048 * 512:2049 * 512]
+        for value in (1, 0):
+            raw += struct.pack('<QQQQ', 2048, 1, 0, 0) + bytes(480)
+            primary[65] = value
+            raw += primary
+        requests = [(2048, 1)] * 2
+        self.assertEqual([0, 1, 0], fat.writes_from_log(raw, requests, image)['state_history'])
+        for entries in ([], requests[:1], [(2049, 1)] * 2):
+            with self.assertRaises(ValueError):
+                fat.writes_from_log(raw, entries, image)
+        for bad in (raw[:-1], raw + bytes(512)):
+            with self.assertRaises(ValueError):
+                fat.writes_from_log(bad, requests, image)
+        raw[1024 + 71] ^= 1  # an extra metadata modification, overwritten before exit
+        with self.assertRaisesRegex(ValueError, 'unexpected metadata'):
+            fat.writes_from_log(raw, requests, image)
+
+    def test_fat32_source_is_never_supplied_or_replaced(self):
+        fat = self.lab.chain.recovery_fat
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'usb-clean.raw'
+            path.write_bytes(b'not part of the test')
+            for mode in (*fat.MODES, 'file', 'usb-host'):
+                with self.assertRaises(ValueError):
+                    fat.Medium(folder, mode, None)
+            for mode in fat.MODES:
+                with self.assertRaises(FileExistsError):
+                    self.lab.chain.Run(Path(folder), None, None, None, cpus=8, gpio=self.lab.KEY, recovery_usb=mode)
+            self.assertEqual(b'not part of the test', path.read_bytes())
+
+    def test_usb_scsi_write_requires_matching_out_and_status(self):
+        log = '\n'.join(('scsi_req_parsed target 0 lun 0 tag 69 command 42 dir 2 length 512',
+                         'scsi_req_parsed_lba target 0 lun 0 tag 69 command 42 lba 2048',
+                         'sprd-musb: bulk out ep=2 bytes=31 left=0',
+                         'sprd-musb: bulk out ep=2 bytes=512 left=0',
+                         'usb_msd_cmd_complete status 0, tag 0x45',
+                         'usb_msd_send_status status 0, tag 0x45, len 13'))
+        transfers = []
+        parsed = self.lab.usb_transport(log, transfers=transfers)
+        self.assertEqual([('write', 2048, 1)], transfers)
+        self.assertEqual((1, 0, 0), (parsed['writes'], parsed['faults'], parsed['reads']))
+        for old, new in (('bytes=512', 'bytes=12'), ('command 42 lba', 'command 40 lba'),
+                         ('status 0', 'status 1'), ('ep=2', 'ep=1'), ('lba 2048', 'lba 131072')):
+            bad = []
+            observed = self.lab.usb_transport(log.replace(old, new), transfers=bad)
+            self.assertEqual([], bad)
+            self.assertEqual(1, observed['faults'])
+
+    def test_usb_profile_has_no_input_path_and_requires_key_entry(self):
+        chain = self.lab.chain
+        for other in ('', 'stick.img', 'host', 'usb-host', 1):
+            with self.assertRaises(chain.ChainError):
+                chain.recovery_usb_args(other)
+        args = chain.recovery_usb_args('blank')
+        self.assertIn('driver=null-co,node-name=empty-stick,size=67108864,read-zeroes=on,read-only=on', args)
+        self.assertIn('usb-storage,bus=usb-bus.0,port=1,drive=empty-stick,removable=on', args)
+        self.assertNotIn('-device', chain.recovery_usb_args('absent'))
+        # All rejections precede even scratch directory creation.
+        for params in ({}, {'cpus': 8}, {'cpus': 8, 'gpio': self.lab.KEY, 'changes': [('misc', 0, b'x')]},
+                       {'cpus': 8, 'gpio': self.lab.KEY, 'used_memory': True}):
+            with self.assertRaises(chain.ChainError):
+                chain.Run(None, None, None, None, recovery_usb='blank', **params)
+
+    def test_usb_scsi_success_requires_tagged_completion_and_data(self):
+        # Synthetic trace, no private payload. Tag in decimal vs hexadecimal.
+        log = '\n'.join(('scsi_req_parsed target 0 lun 0 tag 29 command 40 dir 1 length 4096',
+                         'scsi_req_parsed_lba target 0 lun 0 tag 29 command 40 lba 0',
+                         'usb_msd_cmd_complete status 0, tag 0x1d',
+                         'sprd-musb: bulk in ep=1 bytes=4096 left=0',
+                         'usb_msd_send_status status 0, tag 0x1d, len 13'))
+        parsed = self.lab.usb_transport(log)
+        self.assertTrue(parsed['sector_zero'])
+        self.assertEqual((1, 4096, 0), (parsed['reads'], parsed['read_bytes'], parsed['faults']))
+        for old, new in (('lba 0', 'lba 1'), ('bytes=4096', 'bytes=2048'), ('left=0', 'left=1'),
+                         ('status 0', 'status 1'), ('0x1d', '0x1e'), ('len 13', 'len 12'),
+                         ('cmd_complete', 'missing'), ('send_status', 'missing')):
+            self.assertFalse(self.lab.usb_transport(log.replace(old, new))['sector_zero'])
+        self.assertEqual(1, self.lab.usb_transport(log.replace('command 40', 'command 42'))['writes'])
+        self.assertEqual(1, self.lab.usb_transport('sprd-musb: invalid DMA channel=5')['faults'])
+
+    def test_usb_hub_only_is_not_media_or_a_repair(self):
+        from copy import deepcopy
+        valid = self.lab.usb_control_ok
+        usb = {'guest_s': {'controller': 1, 'root_hub': 2, 'host': 4}, 'transport': self.lab.usb_transport('')}
+        proof = {'usb': usb, 'permanent': False, 'still_running': False,
+                 'child': {'target': 'matches V3', 'protected_differences': [], 'protected_checked': list(range(8))},
+                 'prodnv_trace': {'strict_equal': True, 'writes': [], 'replay_matches_closed_child': True},
+                 'restart_trace': {'entry': 'key', 'boot_types': ['2'], 'source': 'recovery',
+                                   'bcb_command_empty': True, 'bcb_recovery_empty': True,
+                                   'service_guest_s': 3, 'request_guest_s': 15}}
+        self.assertTrue(valid(proof, 'absent'))
+        self.assertFalse(valid(proof, 'blank'))
+        usb['guest_s'].update(attached=5, storage=6, scsi_host=7, scsi_disk=8, capacity=9, protected=10, disk=11)
+        self.assertFalse(valid(proof, 'blank'))
+        usb['transport'].update(connects=1, high_speed_resets=2, ep0=30, bulk_in=5, bulk_out=3,
+                                capacity=1, reads=1, read_bytes=4096, sector_zero=True)
+        self.assertTrue(valid(proof, 'blank'))
+        self.assertFalse(valid(proof, 'absent'))
+        for part, key, val in (('guest_s', 'disk', 16), ('guest_s', 'unwanted_reset', 8),
+                               ('guest_s', 'partition', 10), ('transport', 'faults', 1),
+                               ('transport', 'sector_zero', False), ('transport', 'writes', 1),
+                               ('transport', 'unfinished', 1), ('restart_trace', 'source', 'unresolved'),
+                               ('restart_trace', 'boot_types', ['0']), ('prodnv_trace', 'writes', [{}]),
+                               ('child', 'protected_differences', ['persist'])):
+            trial = deepcopy(proof)
+            (trial['usb'] if part in usb else trial)[part][key] = val
+            self.assertFalse(valid(trial, 'blank'), (part, key, val))
+
+    def test_usb_clock_is_diagnostic_and_separates_guest_gaps(self):
+        timing = self.lab.usb_timing
+        self.assertIsNone(timing('sprd-musb: connect mask=24'))
+        events = ('connect us=10 ch=0 dt=10', 'dispatch us=500 ch=0 dt=200',
+                  'complete us=520 ch=0 dt=220', 'end-irq us=700 ch=0 dt=400',
+                  'dispatch us=31000 ch=0 dt=300', 'complete us=31300 ch=0 dt=600',
+                  'end-irq us=31500 ch=0 dt=800', 'reset us=90000 ch=0 dt=59300',
+                  'dispatch us=91000 ch=0 dt=500', 'complete us=91001 ch=0 dt=501')
+        result = timing('\n'.join('sprd-musb-time: ' + event for event in events))
+        self.assertEqual((3, 3, 1000, 500, 30000, 1, False), tuple(result[key] for key in
+                         ('dispatches', 'completions', 'queued_total_us', 'queued_max_us',
+                          'ep0_between_us', 'ep0_intervals', 'bounded')))
+
+    def test_usb_pause_requires_request_acknowledgement_then_release(self):
+        def measured(*events):
+            log = '\n'.join(f'sprd-musb-time: {name} us={i} ch=0 dt=0' for i, name in enumerate(events))
+            return self.lab.usb_timing(log)
+
+        req, ack, release = 'pause-request', 'pause-ack', 'pause-release'
+        correct = measured(req, ack, ack, release, req, ack, release)
+        self.assertTrue(correct['pause_complete'])
+        self.assertEqual((2, 2, 2), tuple(correct[k] for k in ('pause_requests', 'pause_acks', 'pause_releases')))
+        for sequence in (('connect',), (req, release), (req, ack), (ack, req, release),
+                         (req, req, ack, release), (req, ack, release, release)):
+            self.assertFalse(measured(*sequence)['pause_complete'], sequence)
+
+    def test_partition_discovery_is_not_a_fat32_mount(self):
+        from copy import deepcopy
+        valid = self.lab.usb_control_ok
+        usb = {'guest_s': {'controller': 1, 'root_hub': 2, 'host': 4, 'attached': 5, 'storage': 6,
+                           'scsi_host': 7, 'scsi_disk': 8, 'capacity': 9, 'protected': 10, 'partition': 11,
+                           'sda1_only': 11, 'disk': 12}, 'transport': self.lab.usb_transport(''),
+               'clock': {'bounded': False, 'pause_complete': True, 'dispatches': 95, 'completions': 95},
+               'media': {'mode': 'fat32-ro', 'read_only': True, 'seed_unchanged': True, 'writes': 0,
+                         'geometry': {'root_entries': 0, 'dirty': False}, 'state_history': [0],
+                         'final_equal': True, 'replay_matches': None, 'read_regions': ['mbr']}}
+        usb['transport'].update(connects=1, high_speed_resets=2, ep0=34, bulk_in=31, bulk_out=19,
+                                capacity=1, reads=1, read_bytes=4096, sector_zero=True)
+        proof = {'usb': usb, 'permanent': False, 'still_running': False,
+                 'child': {'target': 'matches V3', 'protected_differences': [], 'protected_checked': list(range(8))},
+                 'prodnv_trace': {'strict_equal': True, 'writes': [], 'replay_matches_closed_child': True},
+                 'restart_trace': {'entry': 'key', 'boot_types': ['2'], 'source': 'recovery',
+                                   'bcb_command_empty': True, 'bcb_recovery_empty': True,
+                                   'service_guest_s': 3, 'request_guest_s': 20}}
+        self.assertTrue(valid(proof, 'fat32-ro'))
+        self.assertFalse(valid(proof, 'blank'))
+        self.assertFalse(valid(proof, 'fat32-cow'))
+        usb['guest_s']['writable'] = usb['guest_s'].pop('protected')
+        media = usb['media']
+        media.update(mode='fat32-cow', read_only=False, replay_matches=True)
+        self.assertFalse(valid(proof, 'fat32-cow'))
+        usb['transport'].update(reads=4, read_bytes=5632, writes=1)
+        media.update(read_regions=['mbr', 'bpb', 'fsinfo', 'root'], writes=1, state_history=[0, 1], final_equal=False)
+        media['geometry']['dirty'] = True
+        self.assertTrue(valid(proof, 'fat32-cow'))
+        media.update(writes=2, state_history=[0, 1, 0], final_equal=True)
+        media['geometry']['dirty'] = False
+        usb['transport']['writes'] = 2
+        self.assertTrue(valid(proof, 'fat32-cow'))
+        for key, val in (('read_regions', ['mbr', 'bpb', 'fsinfo']), ('replay_matches', False),
+                         ('writes', 1), ('state_history', [0]), ('seed_unchanged', False),
+                         ('final_equal', False), ('geometry', {'root_entries': 1, 'dirty': False})):
+            invalid = deepcopy(proof)
+            invalid['usb']['media'][key] = val
+            self.assertFalse(valid(invalid, 'fat32-cow'), key)
+        for key, value in (('bounded', True), ('pause_complete', False), ('completions', 94)):
+            invalid = deepcopy(proof)
+            invalid['usb']['clock'][key] = value
+            self.assertFalse(valid(invalid, 'fat32-cow'), key)
+        del usb['guest_s']['sda1_only']
+        self.assertFalse(valid(proof, 'fat32-cow'))
+
     def test_interruption_is_in_live_content_not_the_zero_tail(self):
         sector = bytes(512)
         content = b'a' * 512 + sector + b'b' * 512 + sector * 12

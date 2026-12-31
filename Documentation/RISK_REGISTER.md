@@ -34,6 +34,30 @@ would write. The VM has no USB update medium in this test. A key held low by the
 path on a subsequent power-up; a repeating boot was not verified. No physical recovery trial is authorised.
 See [P3/R01c](BOOT_CHAIN_AUDIT.md).
 
+**31 December 2026 · P3.1, virtual USB only.** The original recovery can now see a real QEMU USB mass
+storage device in the optional model. Missing media and an accessible unformatted disk **both** lead to
+NO_COMMAND and reset. Do not diagnose a controller fault from the reboot alone. The medium is immutable,
+zero-reading, has no partition and cannot carry an installer. A probe of a blank disk does not qualify
+filesystem mounting, power interruption, flash layout, package acceptance, rollback, preservation during
+an installation, or the electrical interface on the vehicle. The simulated USB host is not a physical
+recovery method. W-19 and W-20 stay open. Partition discovery and an empty filesystem are assessed
+separately on synthetic media only. See [P3.1 and P3.2](BOOT_CHAIN_AUDIT.md).
+
+**31 December 2026 · P3.2, empty synthetic FAT32.** The original recovery does not request a read-only
+mount. A write-protected virtual stick can enumerate in time yet fail at open (`-EROFS` observed in the
+vendor kernel), even with a correct partition table. Use a disposable USB overlay over an immutable seed,
+not a writable backup. A clean final comparison alone misses the two transient BPB state writes. Record
+and replay the operations, and distinguish a dirty final volume. Do not generalise FAT case behaviour:
+the original `iocharset=utf8` option generates a warning. No alternative spellings were tested.
+
+The earlier optional MUSB implementation did not acknowledge the global DMA pause, making discovery
+sometimes miss the original search window on TCG. The handshake now gates bulk work, not timeouts or
+userspace. The virtual model has no calibrated electrical behaviour, multi-device concurrency or power-loss
+qualification. An empty mount, a normal reboot and no changes in the checked ranges say nothing about an
+actual update's writes, recovery from a failed installation, or whether the owner's unit could recover.
+W-19 and W-20 remain open. Do not introduce an archive, issue an install/wipe request or test a physical
+unit on the strength of [this experiment](BOOT_CHAIN_AUDIT.md).
+
 Protect both GPTs and all original images, BOOT0/1, SPL, U-Boot, secure monitor, TrustOS, TEE config, calibration, MCU and device-specific data. Current V3 is not a verified restore and lacks userdata and RPMB. Existing analysis describes raw arm64 boot header v2, DT and recovery overlay, DHTB boot containers, stock OTA and AVB. U-Boot strings referencing Fastboot, download and unlocking establish neither physical access nor a supported install. Only evaluate manufacturer-supported releases, signing and documented owner processes. No bootloader alteration, bypass, partition change, physical connection or recovery trial.
 
 Future independent gates: (1) obtain authoritative compatibility, authorization and licensed recovery materials; (2) validate supported format, partition fit, rollback behavior, per-unit dependencies and unmodified reference hashes offline; (3) separately authorize and demonstrate a traceable restoration on an appropriate non-production equivalent; (4) verify power loss, rollback checkpoints and preservation of per-unit state under approved conditions; (5) independent product review and separate explicit owner authorization. No approved loader, eMMC recovery route or hard-brick recovery has been established. Do not infer that downgrade support extends to unsigned software.

@@ -191,6 +191,228 @@ class RecoveryLog(chain.KernelLog):
         return [record.text.rstrip() for record in records]
 
 
+# Only store names and guest times, not kernel lines, serials or USB payloads.
+USB_EVENTS = {
+    'controller': r'^musb-hdrc .*: MUSB HDRC host driver$',
+    'root_hub': r'^hub 1-0:1\.0: USB hub found$',
+    'host': r'^musb-sprd 5fff0000\.usb: is running as HOST$',
+    'attached': r'^usb 1-1: new high-speed USB device number \d+ using musb-hdrc$',
+    'storage': r'^usb-storage 1-1:1\.0: USB Mass Storage device detected$',
+    'scsi_host': r'^scsi host\d+: usb-storage 1-1:1\.0$',
+    'scsi_disk': r'^scsi \d+:\d+:\d+:\d+: Direct-Access\b',
+    'capacity': r'^sd \d+:\d+:\d+:\d+: \[sda\] 131072 512-byte logical blocks:',
+    'protected': r'^sd \d+:\d+:\d+:\d+: \[sda\] Write Protect is on$',
+    'writable': r'^sd \d+:\d+:\d+:\d+: \[sda\] Write Protect is off$',
+    'partition': r'^\s*sda:.*\bsda\d+\b',
+    'sda1_only': r'^\s*sda:\s+sda1\s*$',
+    'vfat_utf8': r'^FAT-fs \(sda1\): utf8 is not a recommended IO charset',
+    'fat_error': r"^FAT-fs \(sda1\): (?:Can't find|Volume was not properly|error|unable to|bogus)",
+    'disk': r'^sd \d+:\d+:\d+:\d+: \[sda\] Attached SCSI removable disk',
+    'unwanted_reset': r'^usb 1-1: reset high-speed',
+    'error': r'^(?:usb 1-1: .*error -|usb 1-1: USB disconnect|sd .*\[sda\].*(?:I/O error|failed))',
+}
+
+
+class RecoveryUsbLog(RecoveryLog):
+    """Retain selected guest timestamps, not USB identifiers or raw output."""
+
+    def __init__(self, image):
+        super().__init__(image)
+        self.usb = {}
+
+    def snapshot(self, run):
+        records = list(super().snapshot(run))
+        for record in records:
+            line = record.text.rstrip()
+            if not line.lstrip().startswith(('musb-', 'usb ', 'usb-storage ', 'hub ', 'scsi ', 'sd ', 'sda:', 'FAT-fs ')):
+                continue
+            for name, pattern in USB_EVENTS.items():
+                if name not in self.usb and re.match(pattern, line):
+                    self.usb[name] = round(record.timestamp_ns / 1e9, 6)
+        return records
+
+
+def usb_transport(log, *, transfers=None):
+    """Join a SCSI request, completion and actual USB status by tag, never by timing alone."""
+    counts = dict(connects=0, high_speed_resets=0, ep0=0, bulk_in=0, bulk_out=0,
+                  faults=0, capacity=0, reads=0, read_bytes=0, sector_zero=False, writes=0)
+    pending = {}
+    data_phase = None
+    for line in log.splitlines():
+        if 'sprd-musb:' in line:
+            msg = line.partition('sprd-musb: ')[2]
+            if msg.startswith('connect mask='):
+                counts['connects'] += 1
+            elif msg == 'port reset high-speed=1':
+                counts['high_speed_resets'] += 1
+            elif msg.startswith('ep0 '):
+                counts['ep0'] += 1
+            elif msg.startswith('bulk in '):
+                counts['bulk_in'] += 1
+                if data_phase is not None and pending[data_phase]['cmd'] != 0x2a:
+                    data = re.fullmatch(r'bulk in ep=1 bytes=(\d+) left=0', msg)
+                    if data:
+                        pending[data_phase]['received'] += int(data[1])
+            elif msg.startswith('bulk out '):
+                counts['bulk_out'] += 1
+                if data_phase is not None and pending[data_phase]['cmd'] == 0x2a:
+                    # The 31-byte command wrapper is distinct from its data phase.
+                    data = re.fullmatch(r'bulk out ep=2 bytes=(\d+) left=0', msg)
+                    if data and int(data[1]) != 31:
+                        pending[data_phase]['received'] += int(data[1])
+            elif not msg.startswith(('write ', 'bus IRQ=', 'disconnect')):
+                counts['faults'] += 1
+            continue
+        if 'usb_msd_fatal_error' in line or 'usb_msd_cmd_cancel' in line:
+            counts['faults'] += 1
+        if 'scsi_req_parsed' in line:
+            match = re.search(r'\bscsi_req_parsed target 0 lun 0 tag (-?\d+) command (\d+) dir \d+ length (\d+)', line)
+            if match:
+                tag, cmd, length = map(int, match.groups())
+                if cmd in (0x0a, 0x2a, 0x8a, 0xaa, 0x41, 0x42, 0x93):
+                    counts['writes'] += 1
+                if cmd in (0x25, 0x28, 0x2a):  # READ CAPACITY (10), READ (10), WRITE (10)
+                    if data_phase is not None:
+                        counts['faults'] += 1
+                    data_phase = tag & 0xffffffff
+                    pending[data_phase] = dict(cmd=cmd, length=length, lba=None, complete=False, received=0)
+                continue
+            match = re.search(r'\bscsi_req_parsed_lba target 0 lun 0 tag (-?\d+) command (40|42) lba (\d+)', line)
+            if match:
+                tag = int(match[1]) & 0xffffffff
+                if tag in pending and pending[tag]['cmd'] == int(match[2]):
+                    pending[tag]['lba'] = int(match[3])
+        if 'usb_msd_' not in line:
+            continue
+        match = re.search(r'\busb_msd_cmd_complete status (\d+), tag 0x([0-9a-f]+)', line)
+        if match:
+            tag = int(match[2], 16)
+            if tag in pending:
+                pending[tag]['complete'] = match[1] == '0'
+        match = re.search(r'\busb_msd_send_status status (\d+), tag 0x([0-9a-f]+), len (\d+)', line)
+        if match:
+            req = pending.pop(int(match[2], 16), None)
+            if req is None:
+                continue
+            data_phase = None
+            if (not req['complete'] or match[1] != '0' or int(match[3]) != 13 or
+                    req['received'] != req['length']):
+                counts['faults'] += 1
+            elif req['cmd'] == 0x25 and req['length'] == 8:
+                counts['capacity'] += 1
+            elif (req['cmd'] in (0x28, 0x2a) and req['lba'] is not None and req['length'] > 0 and
+                  req['length'] % 512 == 0 and req['lba'] * 512 + req['length'] <= chain.USB_BYTES):
+                write = req['cmd'] == 0x2a
+                if transfers is not None:
+                    transfers.append(('write' if write else 'read', req['lba'], req['length'] // 512))
+                if not write:
+                    counts['reads'] += 1
+                    counts['read_bytes'] += req['length']
+                    counts['sector_zero'] |= req['lba'] == 0
+            else:
+                counts['faults'] += 1
+    counts['unfinished'] = len(pending)
+    return counts
+
+
+def usb_timing(log):
+    """Optional virtual-clock metrics, not host elapsed time or userspace deadlines."""
+    samples = re.findall(r'sprd-musb-time: (\S+) us=(\d+) ch=(\d+) dt=(\d+)', log)
+    if not samples:
+        return None
+    queued, ep0_idle = [], []
+    last_ack = None
+    pauses = acknowledgements = releases = 0
+    state = 'running'
+    ordered = True
+    for event, when, channel, delta in samples:
+        if event == 'pause-request':
+            pauses += 1
+            ordered &= state == 'running'
+            state = 'requested'
+        elif event == 'pause-ack':
+            # A subsequent status read is not another pause transaction.
+            ordered &= state in ('requested', 'acknowledged')
+            acknowledgements += int(state == 'requested')
+            state = 'acknowledged'
+        elif event == 'pause-release':
+            releases += 1
+            ordered &= state == 'acknowledged'
+            state = 'running'
+        if event == 'dispatch':
+            queued.append(int(delta))
+            if channel == '0' and last_ack is not None:
+                ep0_idle.append(int(when) - int(delta) - last_ack)
+        if event in ('dispatch', 'reset', 'connect'):
+            last_ack = None
+        elif event == 'end-irq' and channel == '0':
+            last_ack = int(when)
+    return dict(events=len(samples), dispatches=len(queued), completions=sum(row[0] == 'complete' for row in samples),
+                pause_requests=pauses, pause_acks=acknowledgements, pause_releases=releases,
+                pause_complete=bool(pauses and ordered and state == 'running' and pauses == acknowledgements == releases),
+                queued_total_us=sum(queued), queued_max_us=max(queued, default=0),
+                ep0_between_us=sum(ep0_idle), ep0_intervals=len(ep0_idle), bounded=len(samples) >= 2048)
+
+
+def usb_control_ok(proof, mode):
+    """Require block-level evidence and the original reboot path. No mount by inference from sda1."""
+    restart = proof['restart_trace']
+    trace = proof['prodnv_trace']
+    guest = proof['usb']['guest_s']
+    host = proof['usb']['transport']
+    volume = mode in chain.recovery_fat.MODES
+    writable = mode == 'fat32-cow'
+    if (mode not in ('absent', 'blank', *chain.recovery_fat.MODES) or proof['permanent'] or proof['still_running'] or
+            restart['entry'] != 'key' or restart['boot_types'] != ['2'] or restart['source'] != 'recovery' or
+            not restart['bcb_command_empty'] or not restart['bcb_recovery_empty'] or
+            proof['child']['target'] != 'matches V3' or proof['child']['protected_differences'] or
+            len(proof['child']['protected_checked']) != 8 or not trace['strict_equal'] or trace['writes'] or
+            not trace['replay_matches_closed_child'] or host['faults'] or host['unfinished'] or
+            (not writable and host['writes']) or (not volume and 'partition' in guest) or
+            any(key in guest for key in ('unwanted_reset', 'error', 'fat_error'))):
+        return False
+    common = ('controller', 'root_hub', 'host')
+    access = 'writable' if writable else 'protected'
+    device = ('attached', 'storage', 'scsi_host', 'scsi_disk', 'capacity', access)
+    device += ('sda1_only', 'disk') if volume else ('disk',)
+    required = common if mode == 'absent' else common + device
+    if not all(key in guest for key in required):
+        return False
+    timeline = [guest[key] for key in required] + [restart['request_guest_s']]
+    if timeline != sorted(timeline) or not restart['service_guest_s'] <= guest['host'] < restart['request_guest_s']:
+        return False
+    if mode == 'absent':
+        return not any(key in guest for key in (*device, 'writable', 'sda1_only')) and not any(host.values())
+    if ('writable' in guest) != writable or ('protected' in guest) == writable:
+        return False
+    if not (host['connects'] == 1 and host['high_speed_resets'] > 0 and host['ep0'] > 0 and
+            host['bulk_in'] > 0 and host['bulk_out'] > 0 and host['capacity'] > 0 and
+            host['reads'] > 0 and host['read_bytes'] >= 512 and host['sector_zero'] and
+            guest['disk'] < restart['request_guest_s']):
+        return False
+    if not volume:
+        return True
+    clock = proof['usb'].get('clock')
+    if (not clock or clock['bounded'] or not clock['pause_complete'] or
+            not clock['dispatches'] or clock['dispatches'] != clock['completions']):
+        return False
+    media = proof['usb']['media']
+    regions = set(media['read_regions'])
+    if (media['mode'] != mode or media['read_only'] == writable or not media['seed_unchanged'] or
+            media['geometry']['root_entries'] or media['writes'] != host['writes'] or 'mbr' not in regions or
+            'partition' not in guest):
+        return False
+    history = media['state_history']
+    if (not history or media['writes'] < len(history) - 1 or media['geometry']['dirty'] != bool(history[-1]) or
+            media['final_equal'] != (history[-1] == 0)):
+        return False
+    if not writable:
+        # Partition recognition is the negative control, not a claim that mount() ran.
+        return history == [0] and 'root' not in regions
+    return (media['replay_matches'] and history in ([0, 1], [0, 1, 0]) and
+            {'bpb', 'fsinfo', 'root'} <= regions)
+
+
 def recovery_requester(events, console, reset, *, ended):
     """Attribute an *empty-target normal reboot*, not the reason inside recovery.
 
@@ -287,7 +509,7 @@ def audit_writes(run, parent, folder, log, messages, effect, reference=None):
 
 
 def observe(disk, args, folder, mode, expected, *, settle=0, key=False, watch=None, trace_writes=False,
-            trace_reset=False):
+            trace_reset=False, recovery_usb=None):
     """Every boot, even a negative control, writes only to its own throw-away grandchild."""
     folder.mkdir()
     recovery = mode == 'recovery'
@@ -296,11 +518,14 @@ def observe(disk, args, folder, mode, expected, *, settle=0, key=False, watch=No
     if trace_reset:
         require(recovery and expected == 'recovery' and watch and trace_writes, 'passive recovery only')
     log_class = RecoveryLog if trace_reset else chain.KernelLog
+    if recovery_usb is not None:
+        require(trace_reset and key and watch[0] == 'recovery', 'key-only USB trial')
+        log_class = RecoveryUsbLog
     kernel = log_class(disk.read(*disk.partitions[part], folder))
     request = [('misc', 0, chain.recovery_request())] if recovery and not key else []
     gpio = KEY if recovery and key else chain.GPIO_LEVELS
     run = chain.Run(folder / 'guest', args, disk, spl, cpus=8, changes=request, gpio=gpio,
-                    thread='multi', log_emmc=trace_writes)
+                    thread='multi', log_emmc=trace_writes, recovery_usb=recovery_usb)
     try:
         result = run.wait(expected, settle, kernel, trace_reset=trace_reset)
         require(not result['permanent'], 'permanent-operation alarm')
@@ -326,6 +551,12 @@ def observe(disk, args, folder, mode, expected, *, settle=0, key=False, watch=No
                 detail.update(entry='key' if key else 'boot-message', boot_types=sorted(kernel.boot_types),
                               bcb_command_empty=not any(message[:32]), bcb_recovery_empty=not any(message[64:832]))
                 proof['restart_trace'] = detail
+                if recovery_usb is not None:
+                    transfers = []
+                    proof['usb'] = {'guest_s': kernel.usb, 'transport': usb_transport(log, transfers=transfers)}
+                    if run.usb_medium is not None:
+                        proof['usb']['media'] = chain.recovery_fat.audit(run.usb_medium, transfers)
+                        proof['usb']['clock'] = usb_timing(log)
             if trace_writes:
                 control = watch[1] if watch[0] == 'prodnv' else None
                 proof['prodnv_trace'] = audit_writes(run, disk, folder, log, result['messages'],
@@ -630,9 +861,39 @@ def watch_sensor(reference, entries, args, receipt, folder):
     record(args.report, receipt)
 
 
+def watch_usb(reference, entries, args, receipt, folder):
+    """Compare fixed synthetic media on the same machine with identical key and parent."""
+    name = args.case[0]
+    if name == 'recovery-fat32':
+        receipt['readback'] = '49 acquired inputs; recovery and protected ranges; whole synthetic USB and COW replay'
+        modes = chain.recovery_fat.MODES
+        item = {'measurements': {}, 'purpose': 'empty VFAT volume controls, no package or install',
+                'medium_bytes': chain.USB_BYTES, 'filesystem': 'FAT32', 'physical_media': False}
+    else:
+        modes = ('absent', 'blank')
+        item = {'measurements': {}, 'purpose': 'detect an empty device, not mounting, updating or restoring',
+                'medium_bytes': chain.USB_BYTES, 'read_only': True, 'filesystem': None}
+    receipt['cases'][name] = item
+    record(args.report, receipt)
+    recovery, offset, length = entries['recovery']
+    donor = recovery.read_bytes()
+    require(len(donor) == length and donor == reference.read(offset, length, folder), 'wrong recovery control')
+    misc = reference.read(reference.partitions['misc'][0], 2048, folder)
+    require(len(misc) == 2048 and not any(misc[:32] + misc[64:832]), 'non-empty bootloader command')
+    for mode in modes:
+        proof = observe(reference, args, folder / mode, 'recovery', 'recovery', key=True, settle=90,
+                        watch=('recovery', donor), trace_writes=True, trace_reset=True, recovery_usb=mode)
+        item['measurements'][mode] = proof
+        record(args.report, receipt)
+        require(usb_control_ok(proof, mode), f'USB {mode}: incomplete evidence or unexpected activity')
+    item['controls_confirmed'] = True
+    record(args.report, receipt)
+
+
 MEASUREMENTS = {'activity': activity, 'recovery-watch': watch_recovery, 'mount-watch': watch_mount,
                 'prodnv-writes': watch_mount, 'prodnv-recovery': watch_recovery,
-                'prodnv-marker': watch_sensor, 'recovery-reset': watch_recovery}
+                'prodnv-marker': watch_sensor, 'recovery-reset': watch_recovery, 'recovery-usb': watch_usb,
+                'recovery-fat32': watch_usb}
 
 
 def main():
@@ -647,7 +908,7 @@ def main():
     require(base.is_file() and base.suffix == '.qcow2', 'expected a regular stock image')
     before = stamp(base)
     try:
-        if args.case[0].startswith('prodnv-') or args.case[0] == 'recovery-reset':
+        if args.case[0].startswith('prodnv-') or args.case[0] in ('recovery-reset', 'recovery-usb', 'recovery-fat32'):
             from Scripts.known_digests import known
             require(before[0] == known(base.name), 'stock SHA-256 differs from private record')
         with tempfile.TemporaryDirectory(dir=report.parent, prefix='p3-') as work:
