@@ -402,6 +402,22 @@ class RecoveryUsb(unittest.TestCase):
         self.m.step(5_000_000)
         self.assertEqual(0, self.rd(2, 'w') | self.rd(4, 'w') | self.rd(0x1008, 'l'))
 
+    def test_large_recovery_read_across_two_frame_bursts(self):
+        if __package__:
+            from . import recovery_fat
+        else:
+            import recovery_fat
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        stick = recovery_fat.Medium(folder, 'fat32-ro', None)
+        self.m = self.enterContext(Machine(*stick.args(), '-global', 'sprd-musb.hs-burst=on', machine=self.MACHINE))
+        self.ready_storage()
+        image = recovery_fat.empty_image()
+        # Two frames with an unaligned list split, placing non-zero BPB
+        # data in the second frame on the first READ and first on the next.
+        for lba in (1940, 2048, 3960):
+            cdb = struct.pack('>BBIBHB', 0x28, 0, lba, 0, 120, 0)
+            self.assertEqual(image[lba * 512:(lba + 120) * 512], self.scsi(cdb, 61440, split=23457))
+
     def test_invalid_dma_does_not_complete_or_touch_mmio(self):
         self.machine()
         self.enumerate()

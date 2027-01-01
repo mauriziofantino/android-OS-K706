@@ -58,6 +58,19 @@ actual update's writes, recovery from a failed installation, or whether the owne
 W-19 and W-20 remain open. Do not introduce an archive, issue an install/wipe request or test a physical
 unit on the strength of [this experiment](BOOT_CHAIN_AUDIT.md).
 
+**31 December 2026 · P3.3, same-build virtual OTA.** A successful whole-file signature verification
+on the host is not evidence that the original recovery accepted or installed anything. All 16 direct
+prefixes and all 1,059,205 defined blocks already match the reference, and an old success report is
+present in cache. Require a *new* guest report, per-sector writes reconciled at two levels, payload
+comparison after closure and an independent cold boot. Protect the write logs like the source dumps.
+A normal virtual reinstall does not establish a downgrade route, rollback, power-loss survival or
+preservation of real user data. The owner unit is excluded, as are V3 modifications and real USB.
+The guest may report an error after writing all boot and system targets: a blank p46 reproduced this
+in trial01. A raw disk with matching bytes is not a safe rollback point. QF also writes an outcome marker
+in `great` *outside* the package's direct list. Assess it independently from `prodnv` and verify the
+existing vehicle configuration. A generated F2FS without user data does not qualify the original volume.
+Physical W-19/W-20 remain blocked. See [P3.3](BOOT_CHAIN_AUDIT.md) for the measured scope.
+
 Protect both GPTs and all original images, BOOT0/1, SPL, U-Boot, secure monitor, TrustOS, TEE config, calibration, MCU and device-specific data. Current V3 is not a verified restore and lacks userdata and RPMB. Existing analysis describes raw arm64 boot header v2, DT and recovery overlay, DHTB boot containers, stock OTA and AVB. U-Boot strings referencing Fastboot, download and unlocking establish neither physical access nor a supported install. Only evaluate manufacturer-supported releases, signing and documented owner processes. No bootloader alteration, bypass, partition change, physical connection or recovery trial.
 
 Future independent gates: (1) obtain authoritative compatibility, authorization and licensed recovery materials; (2) validate supported format, partition fit, rollback behavior, per-unit dependencies and unmodified reference hashes offline; (3) separately authorize and demonstrate a traceable restoration on an appropriate non-production equivalent; (4) verify power loss, rollback checkpoints and preservation of per-unit state under approved conditions; (5) independent product review and separate explicit owner authorization. No approved loader, eMMC recovery route or hard-brick recovery has been established. Do not infer that downgrade support extends to unsigned software.

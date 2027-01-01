@@ -323,10 +323,82 @@ report; do not extend the delay or infer a bad FAT. See the [P3.2 audit](../../D
 for the separate confirmation of the actual recovery calls and the remaining limitations. The unattended
 runner does not attach a debugger and deliberately cannot install anything from the synthetic medium.
 
+### Observe the original recovery installing a same-build stock package (P3.3)
+
+**Isolated full-system TCG experiment only.** Use an idle Windows bench, the pre-existing V3
+acquisition, its recorded, standalone QCOW2, private local digest record and a matching, identified
+2026 K706 full OTA. No physical disk, real USB connection, carOS package, Android installer on the PC,
+ADB, manual recovery command, downgrade, wipe, altered key or alternate boot policy is part of this
+procedure. A read-only host reference is not a deployable recovery medium. Do not attach the experiment
+to a radio. Keep the directory private: even a write journal can contain original firmware and data.
+
+Use the existing project Python with Brotli, the pinned QEMU tree, and a trusted local OpenSSL CLI with
+CMS support (tested with 4.1.1). Also use the installed Android platform-tools `make_f2fs.exe` (tested
+with 1.16.0). Set `K706_STOCK_OTA` to the existing, unmodified stock `update.zip` and `K706_OPENSSL`
+to the OpenSSL executable. From the worktree root, use a fresh stage and a fresh private run.
+Stop on preflight error; do not edit an input to force acceptance. Allow at least 35 GiB available scratch
+for the trial and 18 GiB for the subsequent audit. The scripts never invoke an updater on the host.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+python -B Emulation/QEMU/k706qemu.py prepare
+if ($LASTEXITCODE) { throw 'prepare' }
+python -B Emulation/QEMU/k706qemu.py build --jobs 4 --stage bin-p33
+if ($LASTEXITCODE) { throw 'build' }
+$exe = 'Local/k706-qemu/bin-p33/qemu-k706-system-aarch64.exe'
+python -B Emulation/QEMU/check_boot_chain.py --exe $exe RecoveryUsb
+if ($LASTEXITCODE) { throw 'USB controls' }
+python -B -m unittest Tests.run.StockOtaTests Tests.run.VirtualRestoreTests Tests.run.ProdnvAuditTests
+if ($LASTEXITCODE) { throw 'synthetic controls' }
+$tmp = python -B -c "from Emulation import emmc; print(emmc.BASE_IMAGE.resolve(strict=True).parents[2] / 'tmp')"
+if ($LASTEXITCODE) { throw 'private path' }
+$trial = Join-Path $tmp ('p33-' + [guid]::NewGuid().ToString('N'))
+$ota = (Resolve-Path -LiteralPath $env:K706_STOCK_OTA).Path
+$ssl = (Resolve-Path -LiteralPath $env:K706_OPENSSL).Path
+$mkfs = (Get-Command make_f2fs.exe -CommandType Application).Source
+python -B -u Emulation/QEMU/ota_trial.py --exe $exe --ota $ota --openssl $ssl --make-f2fs $mkfs --output $trial --limit 10800
+if ($LASTEXITCODE) { throw 'retain evidence and investigate the observation failure' }
+python -B -u Emulation/QEMU/ota_audit.py --trial $trial --ota $ota --report (Join-Path $trial 'audit.json') --reboot-exe $exe
+if ($LASTEXITCODE) { throw 'incomplete or negative independent evidence' }
+```
+
+- `recovery_ota.py` checks the private digest, ZIP CRCs, compatibility and updater contract. It checks the
+  Android whole-file detached CMS against the **stock recovery** trust anchor, not just a certificate from
+  the package. The guest is still responsible for its own checks. This fixture is not a generic OTA tool.
+- The stock source is deliberately missing real `userdata`. The optional `--make-f2fs` is a **tool**, not a
+  disk argument. It creates one new sparse Android file with encryption support in the new private directory.
+  The runner verifies the zero backing and seeds **only** the synthetic userdata range in an intermediate
+  QCOW2. It checks both superblocks, every allocation, and the crypto-footer reserve. Do not point any
+  formatting utility at a physical disk. Without that option the trial is the **blank negative control**:
+  the guest updater is expected to abort on the missing `/data`. The existing Android ext4 fixture is not
+  a substitute because this updater explicitly requests F2FS. Always use a different trial directory.
+- A new 3 GiB MBR/FAT32 seed holds only that archive from cluster 3. Two distinct recorders cover an
+  expendable USB child and a separate eMMC child. The key enters original type-2 recovery. The only optional
+  MUSB change, `hs-burst=on`, aggregates contiguous bulk IN data within at most one high-speed frame per
+  dispatch. It retains the pause handshake and a virtual-time budget, not a measured electrical throughput.
+  It is off for earlier profiles. No injected success, guest debugger or accelerated guest clock.
+- `observation.json` is a live status file, **not** an installation receipt. The limit bounds observation
+  after recovery starts, not an Android timeout. Never reopen the live QCOW2 in another writer. Do not
+  resume a prior disk as a fresh trial. A small closed USB top is for audit with its verified synthetic seed
+  only; it does not include the package. The large generated USB seed and temporary readback are removed.
+- The separate audit consumes closed evidence only. It joins SCSI completion, transferred length and CSW
+  by tag, checks complete archive coverage and replays USB writes. Only the observed BPB mount bit and
+  the short entry's last-access date clamped to 1980-01-01 are accepted metadata changes. It reconciles
+  the SD trace (8 MiB boot prefix) to the block log, re-parses GPT and LP mirrors, compares every direct
+  prefix and tail and independently reconstructs the four v4 block lists. Matching bytes without writes
+  are not enough. `erase` is separate from `new` and `zero`; re-reading inherited data is not a write.
+- The `gates` include boot route, new cache reports, guest verification and result, protected ranges,
+  F2FS mount evidence in the new kernel log, and the vendor outcome directory on `great`. That filesystem
+  is not exempted: inspect every existing entry, its configuration data, changed directory, journal and
+  all touched blocks. Also require bounded writes, cleared BCB and a recovery-initiated normal reset. No raw logs or digests in the summary.
+  Without `--reboot-exe` this step does not boot anything. With it, after all gates, one new grandchild
+  boots without USB and stops at the second init after logical mounts and SELinux. `post_boot` must exist
+  to claim this last observation. This is neither a launcher test nor a physical recovery certification.
+
 ## Tests
 
-`check_boot_chain.py --exe QEMU` checks the devices of `chain=on` and the eMMC clocks with QTest, without firmware: 49
-tests (including nine for recovery USB) with standard vectors and Python's own library as the reference, including a saved state, the closed memory, the
+`check_boot_chain.py --exe QEMU` checks the devices of `chain=on` and the eMMC clocks with QTest, without firmware: 50
+tests (including ten for recovery USB) with standard vectors and Python's own library as the reference, including a saved state, the closed memory, the
 `PERMANENT` reports and an RPMB that survives a restart. `check_kernel_devices.py --exe QEMU` does the same for the
 blocks that the original kernel needs on the way to its partitions (24 tests), and `check_hw_i2c5.py --exe QEMU` for
 I2C channel 5 (14 tests). `probe_hw_i2c5.py` runs the laboratory Linux 6.12 with that channel and needs a private probe folder;

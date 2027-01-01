@@ -346,7 +346,12 @@ class Run:
         if recovery_usb is not None:
             if changes or gpio != {**GPIO_LEVELS, 124: 0} or used_memory or cpus != 8:
                 raise ChainError('recovery USB requires an intact key-entry control with eight CPUs')
-            if recovery_usb not in recovery_fat.MODES:
+            if recovery_usb == 'stock-ota-2026':
+                from Emulation.QEMU import recovery_ota
+                if (not log_emmc or unique_key != UNIQUE_KEY or
+                        not isinstance(getattr(options, 'package', None), recovery_ota.Verified)):
+                    raise ChainError('stock OTA requires verified input and eMMC write accounting')
+            elif recovery_usb not in recovery_fat.MODES:
                 usb_args = recovery_usb_args(recovery_usb)
         self.usb_medium = None
         if recovery_usb is None:
@@ -355,6 +360,9 @@ class Run:
         folder.mkdir(parents=True, exist_ok=False)
         if recovery_usb in recovery_fat.MODES:
             self.usb_medium = recovery_fat.Medium(folder, recovery_usb, disk.tool)
+        elif recovery_usb == 'stock-ota-2026':
+            self.usb_medium = recovery_ota.Medium(folder, options.package, disk.tool)
+        if self.usb_medium is not None:
             usb_args = self.usb_medium.args()
         self.folder, self.quiet, self.limit = folder, options.quiet, options.seconds
         self.echo = options.console and options.action == 'run'

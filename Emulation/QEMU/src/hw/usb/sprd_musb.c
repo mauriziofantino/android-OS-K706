@@ -48,7 +48,8 @@ enum {
     HOST_MODE = 4, VBUS_VALID = 0x18, FSDEV = 0x40, BDEVICE = 0x80,
     EP0_RX = 1, EP0_TX = 2, EP0_STALL = 4, EP0_SETUP = 8, EP0_ERR = 16,
     EP0_REQ = 32, EP0_STATUS = 64, EP0_FLUSH = 0x100, EP0_BYTES = 64,
-    BULK_BYTES = 512,
+    BULK_BYTES = 512, HS_PACKETS = 13, HS_UFRAMES = 8,
+    HS_FRAME_BYTES = BULK_BYTES * HS_PACKETS * HS_UFRAMES,
 };
 
 enum {
@@ -75,6 +76,7 @@ struct SprdMusb {
     QEMUTimer *connect_timer;
     QEMUTimer *packet_timer;
     bool diagnostics;
+    bool hs_burst; /* opt-in bulk IN aggregation for large recovery media */
     unsigned records;
     uint64_t sequence;
     int64_t queued_us;
@@ -88,14 +90,14 @@ struct SprdMusb {
     bool busy;
     unsigned channel; /* 0 means EP0, not a DMA channel */
     unsigned target, endpoint, pid, length, retries;
-    uint8_t data[BULK_BYTES];
+    uint8_t data[HS_FRAME_BYTES];
     SprdSegment list[MAX_NODES];
     unsigned nseg, total, done, maxp;
 };
 
 /* Bounded, opt-in diagnostics. No FIFO payload, disk data or DMA addresses. */
 #define NOTE(s, fmt, ...) do {                                            \
-    if ((s)->diagnostics && (s)->records < 4096) {                        \
+    if ((s)->diagnostics && (s)->records < ((s)->hs_burst ? 1048576 : 4096)) {                        \
         (s)->records++;                                                   \
         qemu_log("sprd-musb: " fmt "\n", ## __VA_ARGS__);                \
     }                                                                     \
@@ -411,7 +413,7 @@ static void packet_done(SprdMusb *s, int status, unsigned len)
         return;
     }
     s->done += len;
-    if (s->done < s->total && len == s->maxp) {
+    if (s->done < s->total && len == s->length) {
         s->busy = true;
         s->retries = 0;
         schedule_packet(s);
@@ -447,7 +449,6 @@ static void issue_packet(void *opaque)
     if (!s->busy) {
         return;
     }
-    timestamp(s, "dispatch");
     dev = s->connected && s->reset_done ? usb_find_device(&s->port, s->target) : NULL;
     if (!dev || dev->state != USB_STATE_DEFAULT) {
         packet_done(s, USB_RET_NODEV, 0);
@@ -465,11 +466,30 @@ static void issue_packet(void *opaque)
             return;
         }
         s->length = MIN(s->maxp, s->total - s->done);
+        /* Bulk-only mass storage: optionally aggregate contiguous IN data
+         * within this list, never across endpoints, requests or the CSW.
+         * Account up to 13 high-speed 512-byte transactions per 125 us
+         * microframe and at most one frame per dispatch. The timer still
+         * runs on guest virtual time. Before dispatch the pause/abort path
+         * can park or discard the pending work without copying data. */
+        if (s->hs_burst && s->pid == USB_TOKEN_IN && s->maxp == BULK_BYTES) {
+            unsigned ticks;
+            int64_t deadline;
+
+            s->length = MIN(HS_FRAME_BYTES, s->total - s->done);
+            ticks = DIV_ROUND_UP(s->length, BULK_BYTES * HS_PACKETS);
+            deadline = s->queued_us + ticks * 125;
+            if (qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) < deadline) {
+                timer_mod(s->packet_timer, deadline);
+                return;
+            }
+        }
         if (s->pid == USB_TOKEN_OUT && !move_packet(s, s->length, false)) {
             packet_done(s, USB_RET_IOERROR, 0);
             return;
         }
     }
+    timestamp(s, "dispatch");
     usb_packet_setup(p, s->pid, ep, 0, ++s->sequence, false, true);
     usb_packet_addbuf(p, s->data, s->length);
     usb_handle_packet(dev, p);
@@ -816,6 +836,7 @@ static void musb_finalize(Object *obj)
 
 static const Property musb_properties[] = {
     DEFINE_PROP_BOOL("diagnostics", SprdMusb, diagnostics, false),
+    DEFINE_PROP_BOOL("hs-burst", SprdMusb, hs_burst, false),
 };
 
 static const VMStateDescription musb_vmstate = {

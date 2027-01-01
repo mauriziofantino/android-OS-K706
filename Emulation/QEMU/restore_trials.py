@@ -232,13 +232,13 @@ class RecoveryUsbLog(RecoveryLog):
         return records
 
 
-def usb_transport(log, *, transfers=None):
+def usb_transport(log, *, transfers=None, medium_bytes=chain.USB_BYTES):
     """Join a SCSI request, completion and actual USB status by tag, never by timing alone."""
     counts = dict(connects=0, high_speed_resets=0, ep0=0, bulk_in=0, bulk_out=0,
                   faults=0, capacity=0, reads=0, read_bytes=0, sector_zero=False, writes=0)
     pending = {}
     data_phase = None
-    for line in log.splitlines():
+    for line in log.splitlines() if isinstance(log, str) else log:
         if 'sprd-musb:' in line:
             msg = line.partition('sprd-musb: ')[2]
             if msg.startswith('connect mask='):
@@ -301,7 +301,7 @@ def usb_transport(log, *, transfers=None):
             elif req['cmd'] == 0x25 and req['length'] == 8:
                 counts['capacity'] += 1
             elif (req['cmd'] in (0x28, 0x2a) and req['lba'] is not None and req['length'] > 0 and
-                  req['length'] % 512 == 0 and req['lba'] * 512 + req['length'] <= chain.USB_BYTES):
+                  req['length'] % 512 == 0 and req['lba'] * 512 + req['length'] <= medium_bytes):
                 write = req['cmd'] == 0x2a
                 if transfers is not None:
                     transfers.append(('write' if write else 'read', req['lba'], req['length'] // 512))

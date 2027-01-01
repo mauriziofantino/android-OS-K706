@@ -3791,6 +3791,231 @@ class ProdnvAuditTests(unittest.TestCase):
                 self.audit.annotate(changed, {1068})
 
 
+class StockOtaTests(unittest.TestCase):
+    """P3.3 synthetic inputs; no stock file, trust material or QEMU runtime required."""
+    def setUp(self):
+        from Emulation.QEMU import ota_audit
+        self.audit = ota_audit
+        self.ota = ota_audit.ota
+
+    def test_only_verified_profile(self):
+        lab = self.audit.lab
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'no-guest'
+            for cpus, gpio, logged in ((4, lab.KEY, True), (8, {}, True), (8, lab.KEY, False), (8, lab.KEY, True)):
+                with self.assertRaises(lab.chain.ChainError):
+                    lab.chain.Run(path, None, None, None, cpus=cpus, gpio=gpio, log_emmc=logged,
+                                  recovery_usb=self.ota.PROFILE)
+            with self.assertRaises(ValueError):
+                self.ota.Medium(path, 'not verified', None)
+            self.assertFalse(path.exists())
+
+    def test_whole_file_footer_bounds(self):
+        body = b'synthetic'
+        signature = b'placeholder'
+        size = len(signature) + 6
+        end = b'PK\x05\x06' + bytes(16) + struct.pack('<H', size) + signature + struct.pack('<HHH', size, 65535, size)
+        length = len(body + end)
+        self.assertEqual((len(body) + 20, signature), self.ota.eocd_bounds(end, length))
+        for bad in (end[1:], end[:-1], end[:-4] + bytes(4), end[:24] + b'PK\x05\x06' + end[28:]):
+            with self.assertRaises(ValueError):
+                self.ota.eocd_bounds(bad, length)
+        with self.assertRaises(ValueError):
+            self.ota.copy_range(io.BytesIO(body), len(body) + 1)
+
+    def test_large_archive_fat_and_lowercase_alias(self):
+        ota = self.ota
+        length = (2 << 30) + 513
+        meta = ota.header(length)
+        self.assertEqual((2048, ota.SECTORS - 2048), struct.unpack_from('<II', meta, 454))
+        first, second, root = (sector * 512 for sector in (ota.FAT1, ota.FAT2, ota.ROOT))
+        self.assertEqual(meta[first:second], meta[second:root])
+        end = (length + 4095) // 4096 + 2
+        self.assertEqual((end, 0xfffffff, 0), struct.unpack_from('<III', meta, first + (end - 1) * 4))
+        entry = meta[root:root + 64]
+        self.assertEqual('update.zip', (entry[1:11] + entry[14:26]).decode('utf-16le').split('\0')[0])
+        self.assertEqual(b'UPDATE  ZIP', entry[32:43])
+        self.assertEqual((3, length), struct.unpack_from('<HI', entry, 58))
+        for length in (0, ota.SIZE, 1 << 32):
+            with self.assertRaises(ValueError):
+                ota.directory_entry(length)
+
+    def test_access_date_is_not_a_content_exception(self):
+        ota = self.ota
+        meta = ota.header(513)
+        meta[ota.fat.DIRTY_BYTE] = 1
+        meta[ota.LAST_ACCESS:ota.LAST_ACCESS + 2] = ota.FAT_EPOCH
+        self.assertTrue(ota.check_header(meta, 513, mounted=True)['accessed_at_epoch'])
+        with self.assertRaises(ValueError):
+            ota.check_header(meta, 513)
+        for location in (ota.LAST_ACCESS + 1, ota.ROOT * 512, ota.ROOT * 512 + 60, ota.FAT2 * 512 + 12):
+            meta[location] ^= 8
+            with self.assertRaises(ValueError):
+                ota.check_header(meta, 513, mounted=True)
+            meta[location] ^= 8
+
+    def test_transport_bigger_than_p32_requires_explicit_opt_in(self):
+        lab = self.audit.lab
+        lines = ['scsi_req_parsed target 0 lun 0 tag 1 command 40 dir 1 length 4096',
+                 'scsi_req_parsed_lba target 0 lun 0 tag 1 command 40 lba 140000',
+                 'sprd-musb: bulk in ep=1 bytes=4096 left=0',
+                 'usb_msd_cmd_complete status 0, tag 0x1',
+                 'usb_msd_send_status status 0, tag 0x1, len 13']
+        self.assertEqual(1, lab.usb_transport('\n'.join(lines))['faults'])
+        self.assertEqual(4096, lab.usb_transport(iter(lines), medium_bytes=self.ota.SIZE)['read_bytes'])
+        self.assertEqual(1, lab.usb_transport(iter(lines[:-1]), medium_bytes=self.ota.SIZE)['unfinished'])
+
+    @staticmethod
+    def recorder(records):
+        raw = struct.pack('<QQQI', 0x6a736677736872, 1, len(records), 512).ljust(512, b'\0')
+        for sector, data in records:
+            raw += struct.pack('<QQQQ', sector, len(data) // 512, int(not data), 0).ljust(512, b'\0') + data
+        return io.BytesIO(raw)
+
+    def test_independent_write_recorder_and_boot_prefix(self):
+        from types import SimpleNamespace
+        parts = {p: (self.audit.chain.USER_AREA + k * 512, 512) for k, p in enumerate(sorted(self.audit.TARGETS))}
+        disk = SimpleNamespace(areas={}, partitions=parts, size=32 << 20)
+        rows = [b'sdcard_write_block addr 0x0 size 0x200\n', b'sdcard_erase addr first 0x1 last 0x1\n']
+        first = self.audit.chain.USER_AREA // 512
+        log = [(first, b'x' * 512), (0, b''), (first + 1, bytes(512))]
+        test = self.audit.Writes(disk, self.recorder(log))
+        test.consume(rows)
+        self.assertEqual(2, test.finish()['controller'])
+        self.assertEqual(1, test.maps[sorted(parts)[0]][0])
+        self.assertEqual(2, test.maps[sorted(parts)[1]][0])
+        for bad in (log[:-1], [(0, bytes(512))], log + log, log[:-1] + [(first + 1, b'X' * 512)]):
+            with self.assertRaises(ValueError):
+                audit = self.audit.Writes(disk, self.recorder(bad))
+                audit.consume(rows)
+                audit.finish()
+
+    def test_transferred_bytes_do_not_prove_unique_sector_coverage(self):
+        ota = self.ota
+        meta = ota.header(513)
+        primary = meta[ota.START * 512:(ota.START + 1) * 512]
+        primary[65] = 1
+        rows = [('write', ota.START, 1), ('read', ota.FILE_LBA, 1), ('read', ota.FILE_LBA, 1)]
+        log = [(ota.START, bytes(primary))]
+        self.assertFalse(self.audit.usb_readback(rows, self.recorder(log), 513)['all_read'])
+        rows.append(('read', ota.FILE_LBA + 1, 1))
+        self.assertTrue(self.audit.usb_readback(rows, self.recorder(log), 513)['all_read'])
+        with self.assertRaises(ValueError):
+            self.audit.usb_readback(rows, self.recorder([(ota.FILE_LBA, bytes(primary))]), 513)
+
+    def test_defined_write_requires_the_correct_operation(self):
+        mark = bytes([1, 2, 3])
+        state = bytearray([1] * 8 + [2] * 8 + [0] * 8)
+        self.assertTrue(self.audit.defined_coverage(mark, state)['covered'])
+        self.assertEqual(8, self.audit.defined_coverage(mark, state)['missing_erase_sectors'])
+        state[16:] = bytes([2]) * 8
+        self.assertEqual(0, self.audit.defined_coverage(mark, state)['missing_erase_sectors'])
+        state[19] = 1
+        self.assertEqual(1, self.audit.defined_coverage(mark, state)['missing_erase_sectors'])
+        state[7] = 2
+        self.assertFalse(self.audit.defined_coverage(mark, state)['covered'])
+        state[7] = 1
+        state[12] = 0
+        self.assertFalse(self.audit.defined_coverage(mark, state)['covered'])
+        with self.assertRaises(ValueError):
+            self.audit.defined_coverage(mark, state[:-1])
+
+    def test_private_f2fs_only_covers_the_unacquired_range(self):
+        ota = self.ota
+        size = 32 * 4096
+        self.assertEqual(size, ota.fs_size(size + 16384 + 3584))
+        sb = bytearray(3072)
+        struct.pack_into('<I', sb, 0, 0xf2f52010)
+        struct.pack_into('<4I', sb, 8, 9, 3, 12, 9)
+        struct.pack_into('<Q', sb, 36, size // 4096)
+        struct.pack_into('<I', sb, 2180, 1)
+        two = (bytes(1024) + sb) * 2
+        blob = (struct.pack('<I4H4I', 0xed26ff3a, 1, 0, 28, 12, 4096, 32, 3, 0) +
+                struct.pack('<2H2I', 0xcac1, 0, 2, 8204) + two +
+                struct.pack('<2H2I', 0xcac2, 0, 3, 16) + bytes(4) +
+                struct.pack('<2H2I', 0xcac3, 0, 27, 12))
+        with tempfile.TemporaryDirectory() as temp:
+            fixture = Path(temp) / 'fresh.sparse'
+            fixture.write_bytes(blob)
+            self.assertEqual([('userdata', 0, two)], ota.sparse_userdata(fixture, size))
+            with self.assertRaises(ValueError):
+                ota.sparse_userdata(fixture, size + 4096)
+            for index in (0, 12, 16, 28, 32, 40 + 1024, 40 + 5120, len(blob) - 16, len(blob) - 8):
+                wrong = bytearray(blob)
+                wrong[index] ^= 2
+                fixture.write_bytes(wrong)
+                with self.assertRaises(ValueError):
+                    ota.sparse_userdata(fixture, size)
+            fixture.write_bytes(blob + b'X')
+            with self.assertRaises(ValueError):
+                ota.sparse_userdata(fixture, size)
+
+    def test_data_requires_fresh_f2fs_mount_evidence_on_partition_46(self):
+        baseline = {'/recovery/last_kmsg': b'F2FS-fs (mmcblk0p46): Mounted with checkpoint version = 1'}
+        self.assertFalse(self.audit.guest_result(baseline, baseline, '42')['data_mounted'])
+        fresh = {'/recovery/last_kmsg': b'F2FS-fs (mmcblk0p45): Mounted with checkpoint version = 2'}
+        self.assertFalse(self.audit.guest_result(baseline, fresh, '42')['data_mounted'])
+        fresh['/recovery/last_kmsg'] = fresh['/recovery/last_kmsg'].replace(b'p45', b'p46')
+        self.assertTrue(self.audit.guest_result(baseline, fresh, '42')['data_mounted'])
+        failure = {'/recovery/last_kmsg': b'F2FS-fs (mmcblk0p46): Magic Mismatch',
+                   '/recovery/last_install': b'file\n0\nerror: 25\n',
+                   '/recovery/last_log': (b'mount: failed to mount userdata at /data: Invalid argument\n'
+                                          b'Failed to unmount /data: No such volume\nscript aborted\n(status 7)')}
+        result = self.audit.guest_result(baseline, failure, '42')
+        self.assertTrue(result['script_failed'] and result['exit_seven'] and result['data_mount_error'])
+        self.assertEqual(1, result['data_magic_mismatch'])
+        self.assertFalse(result['data_mounted'])
+
+    def test_success_requires_all_independent_gates(self):
+        guest = {'/recovery/last_install': b'package\n1\ntarget_build: 42\n',
+                 '/recovery/last_log': (b'Verifying update package\nwhole-file signature verified\nInstalling update\n'
+                                        b'Patching product\nPatching vendor\nPatching system\nPatching socko')}
+        receipt = dict(base_unchanged=True, ota_unchanged=True, package_verified=True, permanent=False,
+                       types=['2'], requester=dict(source='recovery'), reset=dict(kernel_panic=False),
+                       guest={key: 1.0 for key in ('host', 'storage', 'writable', 'capacity_3g', 'sda1_only', 'vfat_utf8')})
+        evidence = dict(guest=self.audit.guest_result({}, guest, '42'), empty_bcb=True,
+                        erase_exact={'super': True, 'socko': True},
+                        emmc=dict(untouched_protected=True, written_sectors={'super': 8}, erased_sectors={}),
+                        stick=dict(all_read=True, recorder=dict(records=3), states=[0, 1, 0],
+                                   final_dirty=False, accessed_at_epoch=True),
+                        closed=dict(stock_package_unchanged=True, final_dirty=False, accessed_at_epoch=True),
+                        stable=dict.fromkeys(self.audit.STABLE, True),
+                        transport=dict(faults=0, unfinished=0, writes=3, sector_zero=True, capacity=1),
+                        payload=dict(matches=True, covered=True, direct={'boot': dict(tail_same=True)}))
+        evidence['great'] = dict(verified=True, marker='success')
+        evidence['userdata'] = dict(mode='synthetic-f2fs', end_in_range=True, superblocks_same=True, footer_same=True)
+        evidence['emmc']['written_sectors'].update(userdata=8, great=32)
+        evidence['guest'].update(needs_journal_replay=False, data_mounted=True)
+        verdict = self.audit.installation_evidence
+        self.assertTrue(all(verdict(receipt, evidence).values()))
+        for field, key, bad in ((receipt, 'package_verified', False), (receipt, 'types', ['0']),
+                                (receipt['requester'], 'source', 'unresolved'), (evidence['transport'], 'unfinished', 1),
+                                (evidence['closed'], 'final_dirty', True), (evidence['guest'], 'status', 'failure'),
+                                (evidence['guest'], 'new_log', False), (evidence['guest'], 'matching_build', False),
+                                (evidence['payload'], 'covered', False), (evidence['erase_exact'], 'super', False),
+                                (evidence['stable'], 'prodnv', False), (evidence['great'], 'marker', 'failure'),
+                                (evidence['guest'], 'data_mount_error', True), (evidence['guest'], 'data_mounted', False),
+                                (evidence['userdata'], 'footer_same', False),
+                                (evidence['emmc'], 'written_sectors', {'persist': 1}), (evidence, 'empty_bcb', False)):
+            before = field[key]
+            field[key] = bad
+            self.assertFalse(all(verdict(receipt, evidence).values()), key)
+            field[key] = before
+
+    def test_a_rotated_or_preexisting_report_is_not_evidence(self):
+        old = {'/recovery/last_install': b'file\n1\ntarget_build: 12\n',
+               '/recovery/last_log.1': b'whole-file signature verified\ninstalling update'}
+        same = dict(old, **{'/recovery/last_log': old['/recovery/last_log.1']})
+        info = self.audit.guest_result(old, same, '12')
+        self.assertEqual('unknown', info['status'])
+        self.assertFalse(info['verified'])
+        damaged = {'/recovery/last_install': b'file\n0\ntarget_build: 12\n',
+                   '/recovery/last_log': b'Verification failed'}
+        info = self.audit.guest_result(old, damaged, '12')
+        self.assertEqual('failure', info['status'])
+        self.assertTrue(info['verification_error'])
+
+
 class VirtualRestoreTests(unittest.TestCase):
     """Synthetic P3 checks. No V3 images, firmware, QEMU or hardware."""
 
@@ -4308,7 +4533,7 @@ def public_suite():
     loader = unittest.defaultTestLoader
     suite = unittest.TestSuite()
     for group in (ProtocolTests, ModelTests, StockToolTests, GraphicsToolTests, AdaptationToolTests,
-                  Pi4GicV2SourceTests, BootChainTests, VirtualRestoreTests, ProdnvAuditTests, DigestRecordTests):
+                  Pi4GicV2SourceTests, BootChainTests, VirtualRestoreTests, StockOtaTests, ProdnvAuditTests, DigestRecordTests):
         suite.addTests(loader.loadTestsFromTestCase(group))
     for name in ('test_physical_mode_unavailable', 'test_panel_packet_validation',
                  'test_static_source_filter'):

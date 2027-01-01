@@ -2525,6 +2525,111 @@ pre-fix timing data are diagnostic only. No trial overlay is a deployable image.
 checks using the [QEMU guide](../Emulation/QEMU/README.md) and fresh, private reports. P3 remains open:
 no payload acceptance, recovery from interruption, rollback or physical validation. No owner-device test.
 
+### P3.3 — same-build K706 stock reinstall on isolated USB and eMMC children | 2026-12-31
+
+**Scope.** PC/Windows, QEMU 11.1.4, TCG, eight vCPUs, key entry. Existing SPL RAM-only DDR training
+substitute. Original SML, TrustOS, U-Boot, kernel, DT, stock recovery and updater. No physical device,
+real USB, network, queued BCB command, modified package, debugger, key injection, wipe request or
+change in verification policy. No use of the external carOS installer. No acquisition of real `userdata`
+or RPMB is claimed. This is the stock 2026 K706 full OTA **on its own release**, not a version transition.
+The 2023 archive is older; the separate carOS recovery header issue remains out of scope.
+
+**Input controls.** The initial hash checks, all 49 eMMC acquisition ranges, original recovery and
+empty BCB passed. ZIP: 2,470,661,318 bytes, 31 members with matching CRCs, pinned local identity.
+K706, platform 7862, board condition, timestamp, incremental revision, SDK 29 and full block type
+checked. The packaged certificate matches the single public anchor in V3 recovery. OpenSSL verified
+the original detached Android CMS over all 2,470,659,738 signed bytes using only that anchor. This is
+not, by itself, the guest's verdict or a manufacturer identity check. Never publish the records.
+
+**Negative control against a false positive.** A 97.0 s independent reconstruction in fresh temporary
+files found all 16 direct prefixes (54,559,718 bytes) and every defined 4 KiB block already present
+in the acquisition. Prior cache contained a success record and several historical logs. A simple hash
+match, reboot or search for a success string would therefore be a false test. The script writes the
+five primary/backup pairs (U-Boot, SML, TrustOS, TEE configuration and vbmeta), two subordinate
+vbmeta images, DTBO and two modem targets, then updates dynamic metadata and partitions, `socko`
+and finally `boot`. It does not replace SPL or recovery. A later package-cache cleanup requests `/data`;
+that synthetic volume is not representative of owner data.
+
+| Target | New blocks | Zero | Erase, not defined payload |
+|---|---:|---:|---:|
+| product | 295052 | 1236 | 0 |
+| vendor | 76094 | 278 | 0 |
+| system | 670055 | 1975 | 1003 |
+| socko | 12449 | 2066 | 4685 |
+| Total | 1053650 | 5555 | 5688 |
+
+**Transport.** A synthetic 3 GiB disk presents just one MBR/FAT32 partition at LBA 2048. Its root
+contains only the unmodified archive (`update.zip`, matching short alias, first file LBA 14372). The
+USB overlay and recorded eMMC overlay are distinct. The opt-in `hs-burst` controller path groups at
+most 13 high-speed 512-byte transactions per 125 µs microframe, at most 8 microframes per dispatch,
+within the original DMA request. This is a timing model, not a physical bandwidth measurement. It
+is off by default. EP0, OUT, DMA pause and status checks remain required. The ten USB QTests passed,
+including a 61,440-byte read traversing two descriptors and two dispatch windows.
+
+**Measurement notes.** First run provisional SD counters used a missing 8 MiB offset. They are excluded:
+the authoritative audit adds both eMMC boot areas to controller user addresses and checks every operation
+against the independent block log. The guest addresses and data were not affected. The initial USB checker
+also expected the empty-volume metadata pattern from P3.2. On opening the archive the guest additionally
+updated the short entry last-access date (root-sector bytes 50 and 51) to the FAT epoch. The revised
+check permits that specific date or the original one; no exception for names, sizes, other timestamps,
+file payload or unused sectors. Do not change a guest clock to conceal this difference.
+
+#### Trial01 — deliberately blank unacquired userdata: FAIL, useful negative control
+
+Type 2 entered from the original key path. The service appeared at 59.6 wall seconds after guest start;
+`sda1` at 32.807 guest seconds. 42,421 completed reads, 2,473,083,904 bytes transferred, covering all
+4,825,511 archive sectors. Four completed writes (BPB dirty/clean and last-access date twice) and four
+flushes, zero transport faults and zero pending requests. The original observation process rejected
+that directory timestamp after the guest had already exited. Its failure receipt is retained, not edited.
+A separate observer captured the closed USB layer before temporary cleanup. Independent full readback
+against the verified seed and replay of all four writes proved only those metadata transitions, a clean
+volume and identical package. **This checker failure did not cause the guest failure.**
+
+The new recovery reports confirm its signature check, all four block patches and an actual **failure**.
+After `boot` the script requires an F2FS mount of `/data`. V3 has no acquired user data; the base is
+all zero there. The guest kernel recorded two F2FS magic mismatches on p46. The updater recorded mount
+`EINVAL`, then `Failed to unmount /data: No such volume`, script abort, status **7**, error **25**.
+In the [Android 10 mount and unmount implementation](https://android.googlesource.com/platform/bootable/recovery/+/refs/tags/android-10.0.0_r39/updater/install.cpp),
+mount failure can return an empty string and unmount without a volume returns null. The [updater](https://android.googlesource.com/platform/bootable/recovery/+/refs/tags/android-10.0.0_r39/updater/updater.cpp)
+returns 7 for evaluation failure; [25 is generic script execution failure](https://android.googlesource.com/platform/bootable/recovery/+/refs/tags/android-10.0.0_r39/otautil/include/otautil/error_code.h),
+not a signature verdict. These references explain the observed sequence; they are not a claim that the
+vendor binary is identical to AOSP.
+
+Despite this, **all payload comparisons and all required sector writes passed**, including the exact
+ERASE addresses and counts for system and socko. All 8,741,967 SD requests matched the independent
+recorder, with 6,448 additional flushes. Both LP layouts and mirrors checked, the BCB was clear, and no
+writes, erases or final differences affected the eight protected areas, recovery, Boot0/1 or either GPT.
+The OTA and original eMMC remained unchanged. Guest install timer 5,638 s; one normal reboot request
+from recovery at guest 5,706.828 s; kernel restart 5,712.105 s and PMIC reset, no panic. Whole control
+including host checks 6,345.4 s. No normal post-boot of the failed child was allowed.
+
+**Unexpected write, kept in the record.** In addition to housekeeping (`uboot_log`, `misc`, `cache`),
+264 sector writes on `great` touched 22 distinct 4 KiB blocks, 18 different at exit. The recovery's
+post-update path mounted it. One empty `protect_dir/first_boot_after_update_fail` directory appeared:
+40 objects became 41, no removal, only the existing parent directory changed. No net change in any
+other existing object's content or inode, including `car.config`. The remaining traffic mapped to the
+superblock, group descriptors, allocation bitmaps, inode tables and internal journal. No blanket write
+exception was added. The failure marker is an independent negative signal, never an acceptable success.
+
+#### Trial02 — isolated synthetic F2FS control
+
+Same OTA, verification, machine, kernel, guest program, key, timing, USB and 49 acquired ranges. A new
+intermediate QCOW2 contains **only** the previously unacquired p46 filesystem. `make_f2fs` 1.16.0 produced
+an Android sparse file; seven bounded raw runs (61,440 B) over verified zero space. 119,917,211,648
+filesystem bytes; 19,968 B left at the end (16 KiB encryption-footer reserve plus 3,584 B alignment).
+Both F2FS superblocks, the 4 KiB geometry, encryption support, every new allocation and both GPTs were
+checked before boot. This is not the owner's encrypted filesystem. The ordinary synthetic ext4 Android
+fixture cannot answer the explicit F2FS request. New independent eMMC/USB children, never resumed trial01.
+
+**Overnight checkpoint · 2027-01-01 00:22 UTC — INTERRUPTED BY REQUEST.** Trial02 reached the service
+at 62.6 s from VM start. All 4,825,511 archive sectors transferred. Last sample: 1524.4 MiB of super
+writes requested. The audit waiter was cancelled and the guest session interrupted before completion.
+No associated process remained. This is neither a guest failure nor a successful install or a controlled
+power-loss experiment. `STOPPED.json` supersedes the stale live receipt. Do not boot or reuse this child.
+Use a new directory and the F2FS control from a verified base next time. No final source recheck of this
+interrupted run. Public 131/131; clean source-only 130 passed and one private-record case skipped by design;
+12/12 OTA synthetic, 10/10 USB QTests. Full lab, all device suites and final V3 comparison still due.
+
 ## K6.01 — 29 December 2026 — Kernel 6.12 build and handoff check (local)
 
 **Question.** Does the original lab chain start the newly built kernel? **Not
