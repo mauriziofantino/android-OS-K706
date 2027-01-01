@@ -2630,6 +2630,468 @@ Use a new directory and the F2FS control from a verified base next time. No fina
 interrupted run. Public 131/131; clean source-only 130 passed and one private-record case skipped by design;
 12/12 OTA synthetic, 10/10 USB QTests. Full lab, all device suites and final V3 comparison still due.
 
+#### Trial03 — positive same-build control | 2027-01-01 · Windows TCG
+
+**PASS for the virtual reinstall and the specified cold boot checkpoint.** New trial from `a127f78`;
+no use of either failed/stopped child. This is **not** an upgrade to another release or carOS. The only
+intentional input change relative to trial01 was the separate synthetic F2FS seed on unacquired p46,
+with the geometry described above. No change to the stock images, recovery, updater, boot checks or
+command, and no console correction. The eight-vCPU bench, training surrogate, signed 2026 full archive,
+stock recovery trust, GPIO key and instrumented mass-storage path were the same. All 49 source ranges
+matched. SHA-256, sizes and modification times of the eMMC reference, OTA and private seed matched their
+pre-run checks after the trial. A new closed-image read confirmed the guest installer duration.
+
+| Independent check | Result from the closed trial03 evidence |
+|---|---|
+| USB transport and payload | 42,421 completed reads, 2,473,083,904 bytes including filesystem traffic; coverage 4,825,511/4,825,511 archive sectors. Four USB writes and four flushes. Dirty-state sequence 0 → 1 → 0, access date as expected, file unchanged. No transport fault or unfinished command. |
+| Guest installer | New `last_install` success, correct target build; new `last_log` with whole-file verification and product, vendor, system, socko patch events. No abort, status 7, error 25 or outstanding cache journal replay. No reuse of the old success record. |
+| User data | New `last_kmsg` reports F2FS mounted with checkpoint on p46, no magic mismatch or updater mount/unmount error. 264 sectors written, highest end 20,975,616 bytes, inside the generated filesystem. Superblocks and footer reserve unchanged. |
+| Payload | All 16 direct targets matched, with explicit prefix writes and unchanged tails. 1,059,205 defined new/zero blocks matched, none missing. Both logical layouts and metadata mirrors intact. ERASE coverage exact: 8,024 sectors in super and 37,480 in socko. |
+| Storage | 8,776,035 controller requests matched independent records; 5,100 flushes. No request or final difference in the eight protected areas, recovery, either boot area or either GPT. `cache` and `uboot_log` housekeeping erases are not payload. Do not add overlapping sector counts as if they were unique. |
+| QF result | `great`: 264 sector writes, 22 touched blocks, 18 different. Only `protect_dir/first_boot_after_update` added, 40 objects became 41. Existing configuration and all other objects outside the parent unchanged, no replay pending, zero unexplained blocks. This is the **success** counterpart of trial01's failure directory. |
+| Reset | Empty BCB command and recovery arguments. One empty-target reboot requested by the recovery executable, kernel restart then virtual SC2730 reset. No sampled panic or permanent-operation alarm. |
+| Post-install cold boot | Only after 13/13 independent gates: new grandchild without USB or forced key, SPL → SML → U-Boot → verified boot → kernel → expected partitions → second init. Matching `system`, `vendor`, `product` mapper mounts and SELinux policy before second init. No change to the completed trial03 parent. |
+
+**Times in separate domains.** Guest installer timer **2,640 s**. The recovery service started at guest
+12.046 s, requested restart at 2,679.946 s and Linux restarted at 2,682.708 s. Host elapsed to the
+recovery service from VM start **33.5 s**; final VM trace sample **2,818.9 s**. The trial including
+preflight and final source checks took **2,876.0 s**, excluding the independent audit and second boot.
+On that next cold VM, verified boot was seen at 10.8 s, kernel at 14.7 s, the partition list at 18.8 s
+and second init at **27.0 s** from VM start. Sampling and I/O distort real time; do not extrapolate to
+the head unit or infer a speedup from the different duration of trial01.
+
+**Finding.** The earlier status 7 was reproducible as a dependency on the unacquired data filesystem,
+not evidence of a bad package signature. Supplying a valid, *empty* F2FS in scratch resolved the
+observed blocker. The control says nothing about the owner's encrypted data, a launcher, a different
+release, a downgrade, real eMMC power loss or a means of recovery on the physical unit.
+
+### P3.4 — interruption during original recovery writes | 2027-01-01 · Windows TCG
+
+**Question.** What does the unmodified boot chain actually do on the next cold start without the USB
+medium after an update is interrupted? This is the outstanding real-guest-write case from R01, not a
+request to alter the BCB, repair a filesystem or disable a check. The condition for starting was the
+positive trial03 with its post-boot, not a reusable update child. See the [procedure](../Emulation/QEMU/README.md).
+
+**Boundary fixed in advance.** Another fresh signed same-build install, on an independent empty F2FS
+seed. Stop at the first observed 8 MiB of `super` writes after 15 early direct targets; reject 32 MiB
+or more, `socko`, `boot`, `userdata`, `great`, an unexplained event or a late stop. Require a confirmed
+QMP pause and exit **without** Android shutdown. QEMU can drain I/O. This is loss of guest execution,
+not a power interruption in a real controller. Read the closed layers, compare all early prefixes, the
+recorded writes and neighbours over **every** allocated or touched page. Leave the actual BCB unchanged.
+Boot a new child with normal GPIO levels and the MUSB host still present **without** storage. The QEMU
+process exits on a guest reset (`-no-reboot`); a second clean machine starts on a further descendant only
+after controller, write-log, cold route and reset attribution checks. No resume of CPU or device state.
+
+#### Trial04 — pilot, including the failed expectation
+
+- At 429.34 host seconds the paused run had covered all 4,825,511 USB archive sectors. Two writes, FAT
+  dirty (0 → 1), no USB fault or incomplete transfer. The closed archive was intact; this top and its
+  dirty filesystem were **not** used again as a stick. 51,802 SD requests and 41 flushes; 42 checked
+  1 MiB pages. Fifteen verified prefixes and 16,400 distinct sectors of `super` (8,396,800 bytes),
+  none of the late destinations. Zero net sector differences on any OTA target. BCB: `boot-recovery`,
+  recovery program and `--retry_count=1`, **no package path**. Not an installation success receipt.
+- **Cold 1:** type 0 rather than the original forced USB type 2. Service at 29.6 host s. One restart
+  request from the recovery program, 7.608 guest seconds after start; one normal kernel reboot and one
+  emulated PMIC reset. 291 SD requests, housekeeping only. BCB cleared. No media activity or payload writes.
+- **Cold 2:** normal kernel, expected mapper mounts, SELinux and second init at 23.6 host s. 58 SD requests,
+  no USB transfers and no target or protected writes. **Original three-area footprint check FAILED:**
+  `metadata` (p42) received 24 sectors. The trial04 report remains negative, not edited into a success.
+  The cut, parent chain, V3 reference, private seed and archive all passed their unchanged checks.
+- **Independent control, no update:** sibling of the cut on the unmodified seed; no preceding recovery,
+  forced key or medium. Normal init at 28.7 host s and 58 SD operations. The same strict footprint check
+  **also failed**: the same 24 sectors in the same order, the same 30 changed bytes in five sectors and
+  **byte-for-byte identical final 16 MiB**. Neither strict failure was waived or overwritten. The
+  independent offline recheck below re-read the closed parents and matched both recorders.
+
+#### Why p42 changed
+
+The two normal boots started with exactly the acquired p42. It already had the ext4 needs-recovery flag
+and one committed transaction in the internal journal (inode 8). The descriptor was for block 4 only,
+with LAST_TAG, the expected transaction number and corresponding commit. The stored 4 KiB journal payload
+was **exactly** the final inode block. Checking the firmware archive alone cannot explain or detect this.
+
+| Ordered p42 requests | Actual effect over the acquired view |
+|---|---|
+| Sectors 32–39, block 4 | The committed data is the inode table block. Exactly the 24 bytes of `i_ctime` for directory inodes 12–17 differed; no regular file payload change. |
+| Sectors 0–7, block 0 | Four bytes differed in `s_mtime`, `s_wtime`, `s_mnt_count` (one additional mount) and `s_kbytes_written` (4 KiB increase). |
+| Sectors 1104–1111, block 138 | Two bytes differed in the JBD2 superblock: sequence advanced by two and log start changed from 1 to 0. The ext4 needs-recovery bit remained set in the mounted snapshot. No claim of a clean unmount. |
+
+These are volume-relative sectors, **not** eMMC addresses. References: [ext4 superblock](https://docs.kernel.org/filesystems/ext4/super.html),
+[inode fields](https://docs.kernel.org/filesystems/ext4/inodes.html), [JBD2 layout](https://docs.kernel.org/filesystems/ext4/journal.html)
+and [Linux 4.14 recovery passes](https://github.com/torvalds/linux/blob/v4.14/fs/jbd2/recovery.c).
+No host mount, journal replay into a file, filesystem check with repairs or guest modification. This is
+separate from the p1 sensor observations and from the logical partition metadata **inside** `super`.
+
+**Repeat criterion, defined before trial05:** require a no-install normal sibling on a new seed, then an
+independent interrupted install on that same seed. The raw housekeeping-only check remains visible. Only
+on normal init require the exact V3 journal descriptor, payload, commit, field-level result, sector order,
+no extra or transient data, plus **complete equality of p42** against the no-install sibling. No blanket
+permission for `metadata`, no new recovery write allowance. A changed target or protected region stops the
+sequence. The older two negative reports are not the positive control. All generated evidence stays private.
+
+#### Trial05 — path reproduced, raw equality failed by two bytes
+
+A fresh sibling reached normal init at host 23.3 s. The separate OTA guest was paused at 468.92 s.
+Again: 51,802 SD requests, 15 complete early prefixes, 16,400 distinct sectors in `super`, no later
+targets, no net payload change, same package-less BCB and dirty synthetic FAT after interruption.
+The USB archive was intact. First cold boot again took the recovery route (type 0), cleared the request,
+then restarted normally via the recovery process, Linux and SC2730; 291 requests. Second cold boot
+took the normal route with logical mounts and policy, second init at host 51.5 s and 58 requests.
+Neither reboot touched a payload or a protected range. All frozen parents and source checks passed.
+
+The original equality criterion **FAILED**. Both normal starts had kernel p42 recovery complete, ext4
+mounted and successful init mount events. Both independently passed the same journal and sector checks.
+In all 16,777,216 bytes, the two outputs differed **only** at 1,068 and 1,072, the low bytes of the
+little-endian `s_mtime` and `s_wtime` words. They were both 4 s in the control and 11 s in the post-cut boot
+on the relative bench clock. No other change. The 7 s difference is in the two clock values, not the
+measured host boot time. The trial did **not** save independent guest clock samples at mount, so it is
+not retroactively qualified. The negative receipt is retained as generated.
+
+**Clock pilot before a new pair.** A separate unmodified guest on the untouched seed, no OTA or medium,
+reported p42 recovery complete at guest 11.074199 s, mounted at 11.089578 s, and a successful mount
+return at 11.090624 s. The two disk words were both 11. No clock or program modification. Linux 4.14
+[`ext4_setup_super` and `ext4_commit_super`](https://github.com/torvalds/linux/blob/v4.14/fs/ext4/super.c)
+use whole seconds for the mount and write fields. The guest printk timestamp is not generally civil time;
+the following prediction is specific to this measured bench clock, **not** the physical RTC.
+
+**Trial06 criterion set in advance.** Require unique ordered first init, p42 journal recovery completion,
+mount, successful mount return and second init. The two ext4 events must be in the same guest second.
+Predict both little-endian superblock words from that measured second of **each** paused guest, before
+opening its closed layer. Reject ambiguity, out-of-domain time or mismatch of **any** reconstructed byte,
+including either clock. Also compare the two full volumes directly, retain raw equality and number of
+clock bytes differing, and reject any difference outside those two independently verified words. The two
+checks answer different questions. No timestamp is set, no field of either image is normalised on disk.
+
+#### Trial06 — paired interruption and two cold boots, 1 January 2027
+
+**PASS for observing this bounded route with reconciled writes. Not an installation, repair or rollback
+PASS.** New independent full run after the clock pilot, using the verified trial03 evidence only as a
+prerequisite. No reuse of an interrupted or completed guest disk. All parents were checked before and
+after use. Wall time **1,194.6 s** including preflight, the independent no-update sibling, the interrupted
+install, two cold observations and readbacks. The 49 acquired V3 ranges matched. Original eMMC, signed
+archive, generated seed, frozen cut, control and each cold parent were unchanged by their descendants.
+
+| Stage | Host observation | Independent evidence |
+|---|---|---|
+| No-update sibling | Normal init at 48.7 s | 58 SD operations, normal GPIOs, no USB medium or BCB request. Loaded SELinux and mounted the three logical volumes. |
+| Guest interruption | Paused at 838.81 s from that VM's start | 51,778 SD operations and 51 flushes, 41 checked pages. 15 verified early prefixes and 16,400 distinct sectors of `super`. No later target. No net change on **any** OTA target. |
+| Cold 1 | Recovery service at 65.6 s | Type 0, service at guest 27.527377 s, one `reboot,` request at 38.986752 s, normal Linux restart at 40.810208 s then PMIC. 291 operations: only `uboot_log`, `misc` and `cache`. BCB clear. |
+| Cold 2 | Verified boot 21.6 s; kernel 31.2 s; partitions 39.5 s; normal second init **55.9 s** | 58 operations. Both init stages in order, SELinux policy and mapped `system`, `vendor`, `product` mounts. Empty BCB; no observed reset by the checkpoint. |
+
+**At interruption:** USB coverage 4,825,511/4,825,511 package sectors, 42,421 completed reads, two writes,
+no faults or unfinished transactions. The closed USB overlay had the expected mount bit still set; complete
+archive readback matched, unlike a clean normal unmount. The BCB retained a retry count of one but no
+package path, as in the earlier pilots. Neither cold guest had a storage device on USB, made any USB
+transfer, or wrote/erased a payload destination or protected area. No panic or permanent-operation alarm.
+The first recovery boot cleared the command; it did **not** resume rewriting the package.
+
+**Normal-boot p42 result:** both normal boots had a single ordered journal-recovery, mount and successful
+mount-return sequence between first and second init. The control reported recovery complete at 12.378743 s,
+mount 12.394287 s, return 12.395630 s; the post-cut guest at 10.841009 s, 10.849548 s and 10.850392 s.
+Predictions of 12 and 10 whole seconds respectively matched both timestamps on each disk. Each full 16 MiB
+prediction including its own clocks matched, with the same 24 ordered sectors and the same committed
+journal payload. **Strict raw equality between the two outputs: NO**, with two clock bytes different;
+**equality outside the clock fields: YES**, zero unexplained differences. The flag requiring recovery is
+still set on the mounted filesystem. The two previous failures remain negative receipts.
+
+**Limits and next test.** Three separate interrupted guests took the same retry → recovery → normal-init
+route. Only the last used the complete pre-registered paired clock evidence. No package path is not proof
+of how the program would behave with a stick left in place. All firmware targets already held this release;
+normal init would be possible even if no update were applied. This is **not** evidence for recovering from a
+mixed build, replacing erased bytes, changing version or preserving real data. A distinct subsequent
+virtual-only question is the same interruption with the original medium still present through the cold
+start. Preserve the actual FAT state; a freshly rebuilt clean stick is a different experiment. No real-unit
+recovery attempt, key change, hardware approval, launcher claim or carOS result.
+
+#### Regression and integrity checks after the paired run
+
+- **252/252** offline laboratory tests, none skipped. **148/148** public-profile checks including 17 new
+  interruption tests. **81/81** targeted boot, recovery, storage and interruption checks (overlap, not
+  additive). Source-only run documented in the logbook; the digest-presence test requires a private record.
+- Same Windows bench binary, firmware-free QTests: **50/50** boot chain (includes ten recovery USB),
+  **24/24** original-kernel peripherals, **14/14** I2C5. No skipped device test.
+- Read-only final reference check using the canonical private paths: 47 acquired images verified, both GPTs
+  agreeing on 46 entries, 5,368 historical checks, 10,710 original files rechecked. The standalone eMMC and
+  the original OTA matched their recorded SHA-256. The V3 acquisition excludes `userdata` and RPMB.
+- Reproducible procedure and isolation boundaries: [QEMU guide](../Emulation/QEMU/README.md). Keep all logs,
+  media, source fingerprints, per-unit data, and execution receipts out of Git. W-19/W-20 remain blocked.
+
+### P3.5 — medium still on the port at the next cold starts | 2027-01-01 · Windows TCG
+
+**Question:** after the real guest-write interruption in P3.4, does keeping the same USB disk attached
+make the original recovery rediscover the signed package or reapply any of it? This is **not** the
+original key entry, a new BCB, a reformat, an extra recovery command or a carOS installation.
+
+#### Paired design and custody
+
+- P3.4 trial06 is the absent-medium comparison. Use its exact point of loss of guest execution: 15 early
+  direct targets and 8,396,800 bytes in `super` already written, no changed firmware sectors. No second
+  approximation of the cut time. Revalidate the P3.3 signed positive control, original kernel and 49 source
+  ranges, both GPTs, seed geometry, cut, the no-update sibling and the no-stick restarts. The inputs to each
+  arm include the same real recovery-generated message with a retry count but no package path.
+- The saved USB **upper** layer is not a complete disk. Compose it over the verified lower bytes on a
+  new temporary path; the clean lower file alone is never connected for these cold boots. Check all 3 GiB
+  against the FAT structure, archive, length and free space and independently check the original USB writes.
+  In particular, the volume dirty bit is still set and the post-access directory state is preserved. The
+  interrupted archive had 4,825,511 covered sectors. No host mount, filesystem repair, guest-clock adjustment,
+  package replacement, forced GPIO or command edit. The archive remains subject to stock trust checks.
+- Each cold start uses its own eMMC and USB children. On the second, **both** parents are the closed results
+  of the first. No resumed CPU, RAM, live device or bus-power state. The control concerns a physically
+  present *modelled device at each cold power-up*, not a bus powered continuously during an actual outage.
+- Check QEMU's USB object and attached property, port number, USB listing and writable block recorder
+  **before guest observation and again at init**. Independently observe MUSB session/role, connection,
+  transfers, Linux recognition, SCSI commands with CSW and eMMC target writes. An empty USB log alone is
+  not proof. Require no SCSI write, no data allocation in its upper layer and equality of the full closed
+  USB view to its incoming parent. Full hash checks of the standalone eMMC and signed OTA and of 19 private
+  input files before and after the run, plus per-boot parent checks. All artifacts stay private.
+
+#### Trial07 — actual recovery and normal boot
+
+| Observation | P3.4 trial06, absent | P3.5 trial07, retained |
+|---|---|---|
+| Initial entry | BCB, type 0 | Same BCB, type 0. Device attached to port 1 and writable recorder present. |
+| Recovery service from VM start | 65.6 host s | 67.9 host s |
+| Request for normal restart | One from recovery | One from recovery. Service at 29.112446 guest s, request at 40.867682 s, Linux restart at 42.640058 s then SC2730. |
+| Writes before restart | 291 controller requests, BCB cleared | Same per-partition counts: `uboot_log`, `misc`, `cache`. BCB cleared. No target or protected-area request. |
+| Following cold start | Normal second init at 55.9 host s | Normal second init at 57.9 host s. SELinux, `system`, `vendor`, `product` confirmed, not the UI. |
+| Normal storage | 58 operations | Same counts. p42 clock prediction matched both fields at 11 s. Known journal and ordered requests verified. |
+| Package sectors read after the cut | No medium | **0** during recovery and **0** up to normal second init. No new payload write or erase on either start. |
+
+The retained run took 373.9 host s including source verification, closed readbacks and both boots. SD
+request counts match the no-stick pair; do not claim all cache bytes, event order, times or flushes equal.
+There were 11 recovery-side recorder flushes vs 12 without the stick. The normal `metadata` readback
+matched the per-boot prediction including both time fields. Raw p42 equality to the original no-update
+sibling remained false at two time bytes, with all other bytes identical. No panic or permanent alert.
+
+#### The device was present, not enumerated
+
+QEMU reported one attached disk on port 1 at all four observations. Linux saw the MUSB controller and
+root hub. During recovery the 19 controller diagnostics included two requests for `DEVCTL.SESSION` and
+**zero** for `OTG_EXT.FORCE_HOST`; the 19 diagnostic events have the same multiset as without the stick,
+not necessarily the same ordering. During normal boot up to second init neither request was asserted.
+No link connect, high-speed reset, EP0 enumeration, bulk I/O, READ CAPACITY, sector read/write, partition
+recognition or FAT mount occurred in these windows. Both USB outputs remained dirty, identical byte for
+byte to the incoming views; no new data clusters or recorder entries.
+
+This is an important distinction: the original software did not read and reject a dirty filesystem or
+verify and reject the archive in these boots. **There was no USB data path to the package.** In
+`sprd_musb.c`, `host_session()` requires bit 0 of both `DEVCTL` (offset `0x60`) and `OTG_EXT` (`0x34b`).
+`check_link()` only schedules a connect for that combination and an attached device. The original
+forced type-2 entry at the common cut had both settings, one connect and complete archive coverage.
+The unforced type-0 restart did not. This is consistent with the separate vendor path observed in R01c.
+It is not proof of the ID/VBUS/extcon behaviour, connector wiring or independent port power of a real K706.
+
+#### Independent positive port control
+
+Separate QTest, no guest instructions or eMMC in that controller test, and no injected host mode on the
+Android path. Recover the **same dirty view** from the frozen pair. SESSION by itself produced no link;
+asserting the controller host-role bit in QTest allowed connection and high-speed enumeration. INQUIRY,
+unit attention, REQUEST SENSE, readiness, READ CAPACITY: 6,291,456 sectors of 512 bytes. **10/10** complete
+READ(10) sample sectors matched the expected MBR, primary BPB, FSInfo, backup BPB, both FATs, directory
+and first, middle and last archive sectors. No new allocation or parent change. This is a transport check,
+not an Android mount or reinstall. The QTest receipt deliberately cannot serve as a guest boot receipt.
+
+#### Trial08 — independent repeat and explicit negative timing result
+
+Another pair of cold descendants from the **same frozen cut**, not from the final disk of trial07.
+Same positive input checks, attached mass storage on port 1 at all four observations, unchanged USB
+parents, zero data allocations, zero SCSI transfers and no enumeration. No storage-link fault or
+physical hardware claim. Type 0 recovery again requested normal reboot (guest service at 28.569759 s,
+request at 40.199028 s, Linux restart at 41.915854 s, one PMIC reset). The BCB was cleared, with 291
+controller requests, no OTA or protected-area operations. Normal second init at 59.3 host s after
+logical mounts and policy, 58 controller requests. The two boots plus verification took 378.2 host s.
+
+**The full repeat did not pass.** In the second boot the ext4 recovery-complete message occurred at
+14.021924 guest s, the mount message at 14.037333 s and successful return at 14.038700 s. The existing
+strict checker predicted 14 for both p42 superblock clock words. The recorded and closed values were
+both 13. A separate read-only comparison against trial07 confirmed the same incoming p42 bytes, same 24
+sector addresses in the same order, and every recorded value matched the respective closed volume.
+The **only** differences between those two complete 16 MiB volumes, and between the two write streams
+for this partition, are bytes 1,068 and 1,072 in the two time words. No other data, inode or journal
+byte differed between the two trials. No tolerance, clock edit, forced role or retroactive success.
+
+The completion messages are not timestamps for the actual earlier update of each superblock field.
+An integer-second boundary is plausible here, not established: these SD traces carry addresses and
+lengths, not a guest time at that write. If a tighter timestamp claim is required, observe the update
+in the guest clock domain separately rather than relaxing the comparison. The trial08 `observed=false`
+receipt is retained. This discrepancy does not explain the absence of a USB link on the earlier boot.
+
+**Disposition:** 2/2 pairs exhibited the same recovery and boot route and **no USB access**; only 1/2
+passed every strict storage-and-clock check. No automatic update resume, fresh installation or repair
+observed in this window. Stopping at normal second init is neither launcher nor full Android completion.
+There was no real power cut, crossing of builds, carOS guest, physical unit or USB passthrough. W-19 and
+W-20 remain blocked. Do not treat leaving the stick inserted as a safe physical recovery method.
+
+#### Regression and reference check after P3.5
+
+Laboratory 259/259, public 155/155. A clean 199-file source export produced 154 passes, one private-input
+skip and no failures. Independent QTests: 50 boot-chain (including 10 USB), 24 kernel peripheral and 14
+I2C5, all 88 passed. These suites do not convert the trial08 timing failure to a pass. The V3 verifier
+reported 47 images, 46 mirrored GPT entries, 5,368 historical checks and 10,710 originals rechecked.
+The reference eMMC, signed package and frozen comparison inputs remained unchanged. Local only.
+
+#### P3.5 clock diagnostic — where p42 is actually written (1 January 2027)
+
+**Scope.** Windows, MTTCG, private observation link of the matching QEMU 11.1.4 build. Both cold
+chains start from the verified P3.4 trial06 pair with unmodified ordinary GPIOs, the same ROCO 2026
+kernel in boot and recovery, and new descendants for every eMMC and USB observation. No timestamps,
+checks, OTA contents, firmware instructions or device roles were changed. The release source tree,
+objects and executable are not rewritten. This measures virtual events in this kernel, not physical
+NAND durability, performance or the ability of an interrupted upgrade to repair itself.
+
+**Points derived from the acquired kernel.** The two stores are not an atomic pair. The 4.14 ARM64
+`get_seconds` loads the cached seconds at `tk_core + 0x78`. `ext4_setup_super + 0x124` calls it and
+`+0x128` stores W0 to `s_mtime` at offset 44 in the superblock. `ext4_commit_super + 0x8c` calls it again
+and `+0x90` stores W0 to `s_wtime` at offset 48. At `+0x204` the latter calls `__sync_dirty_buffer`.
+In `ext4_fill_super` the call to setup at `+0x2270` precedes the recovery and mount messages at
+`+0x2760` and `+0x284c`. The message announcing the mount is not where either timestamp is sampled.
+
+**Attribution.** Use symbol-relative sites and a local instruction match, not an assumed first ext4
+mount. Check the return PCs of the two time reads and the values on both sides of each store. Select
+the single setup transaction enclosing the synchronous SD write at p42 start plus 1,024 bytes, after
+accounting for boot areas. Capture the two little-endian words at the block boundary and the return
+from that same call. This brackets the QEMU block operation, not an fsync of the host storage device.
+Verify every p42 write in the independent block recorder, then the entire closed 16 MiB volume. Use only
+the independently sampled register values as predictors. Keep the original `mount_clock` verdict and
+the original failed trial08 receipt. No +/- one-second window, timestamp exclusion or retry-until-pass.
+
+**Time domains.** `printk_get_ts` selects `ktime_get_boot_fast_ns`, **not** `sched_clock`. The ARM
+counter is configured at 26 MHz; this QEMU uses integer 38 ns periods on `QEMU_CLOCK_VIRTUAL` and the
+guest converts counts using its own multiplier, shift, epoch and mask. Wall time on Windows, VM time,
+Linux boot time and the cached whole real-time seconds are distinct. Probes run at translation sites,
+with no breakpoint or pausing at those sites; observations stay buffered until exit. Existing coarse
+boot monitoring remains enabled. Do not compare benchmark performance between instrumented builds.
+
+**First diagnostic pair (pair01).** Recovery cleared the retry again; cache accounted for 272 sectors
+versus 240 on trial07. No target rewrite. Second init was reached in 70.0 host s on the normal branch.
+In that normal boot both sampled and submitted time words were 18. Six consistent primary timekeeper
+snapshots identified an SD completion near 18.512769 s versus the mount record at 18.554318834 s.
+This first build did not sample the suspend offset. The two printk call brackets constrain boot minus
+monotonic time to -2,230 through +3,847 ns in this window. The SD completion therefore preceded the
+mount message by 41.545961 to 41.552038 ms. All 24 p42 sectors and the transaction matched. Do not
+claim nanosecond accuracy by assuming the offset. This pilot used an earlier event format; the final
+reader intentionally requires the direct fast clock samples below.
+
+**Final probe, pair02.** Run the same signed same-build cold pair from trial06, not the result of
+pair01. The guest timer callback was observed through `log_store`: fast monotonic counter read,
+monotonic return and final boot-time word. Six in-window samples verified the timekeeper against the
+active `tk_fast_mono` bank, including sequence checks, counter source, base, mask, multiplier and shift.
+The boot offset was zero. Converting the sampled CNTVCT reproduced the fast monotonic result and
+adding the observed boot offset reproduced the logged word with **zero ns residual** for both p42
+records. This was also checked for all 3 recovery and all 5 normal observed ext4 messages. Never use
+an assumed zero suspend offset, or the separate scheduler clock, to make these checks pass.
+
+| Normal guest event, in causal order | Boot time (seconds) | Evidence |
+|---|---:|---|
+| Entry to the call of `ext4_setup_super` | 16.934604066 | Start of the identified setup interval, not syscall entry |
+| Load of seconds for `s_mtime` | 16.934710027 to 16.934710104 | `get_seconds` returned 16 |
+| Store of `s_mtime` to RAM | 16.934720835 to 16.934720950 | 115 ns bracket, superblock offset 44 |
+| Load of seconds for `s_wtime` | 16.935136835 to 16.935136950 | `get_seconds` returned 16 |
+| Store of `s_wtime` to RAM | 16.935155066 to 16.935155181 | 115 ns bracket, superblock offset 48 |
+| Submission of the superblock sector | 16.939873681 | Both guest words 16; p42 relative sector 2 |
+| Successful block return | 16.940122373 | 248,692 ns request interval, 74,998,693 ns before mounted |
+| `__sync_dirty_buffer` returned | 16.959827027 | Success |
+| `ext4_commit_super` returned | 16.962496258 | Success |
+| `ext4_setup_super` returned | 16.962640296 | Success |
+| `recovery complete` | 16.985531066 | Actual printk timestamp |
+| `mounted filesystem` | 17.015121066 | Actual printk timestamp, not syscall return |
+
+These are guest clock readings at the probe boundaries. A 115 ns bracket is **not** an exact time
+for an individual CPU store. Nanosecond units are not an accuracy claim about the physical eMMC.
+In particular, the virtual block completion preceded both the synchronous buffer return and the
+mount announcement. The message does not timestamp the store or prove the OS had persisted it to NAND.
+
+**Disposition of the second pair: keep the original FAIL.** The old check rejected `ambiguous mount
+second` (return 1) before it could save the normal clock dictionary. The second-stage init marker was
+seen at 72.8 host s, the three logical mounts and successful `/metadata` return were observed, but
+there are no saved ring timestamps for the syscall return or the two init stages. Do not invent them.
+The summary still says `observed=false`. The separate read-only diagnostic selects the unique
+`log_store` value **within each corresponding ext4 call**, requires proof of the second boundary and
+checks both directly measured clocks. It cannot replace a saved clock or produce a passing pair.
+
+The independent closed-state audit reconciled SD requests and the block recorder, checked parent and
+child GPTs and the cleared BCB, then verified the 24 p42 writes in order and the whole 16 MiB output
+against the unchanged transaction model driven by the two independently captured 16 s values. Five
+sectors had net changes (30 bytes), zero bytes were unexplained. The remaining normal writes/erases
+were in `uboot_log`. There were no OTA-target writes, protected destination changes or USB transfers.
+The USB child had no allocated data. No retroactive overall USB or normal cold-pair acceptance.
+
+**Implication for trial08.** The demonstrated failure is a clock assumption in the diagnostic, not
+evidence of a damaged p42 in pair02. The earlier trial08 also read one second below the later mount
+announcement but its *two messages were both in second 14*. Pair02 instead straddled seconds 16 and
+17 between the messages. The measured lead provides a concrete mechanism for the old discrepancy, not
+an exact reconstruction of the old event. No timing tolerance, replacement word, boot bypass or
+post-hoc reclassification. For future measurements bind the expected fields to the actual time loads;
+retain the full sector/byte comparison and report the old prediction separately.
+
+**Clock follow-up verification.** 11 dedicated synthetic controls including the explicit second-boundary
+postmortem and its rejection cases. Laboratory 270/270, public 166/166, isolated 202-file source export
+165 passes and one private registry skip. The second instrumented link passed 50 boot-chain, 24 peripheral
+and 14 I2C5 QTests (88/88), separate from the clock trial. The second offline reading reproduced the timing
+report exactly; all 84 evidence files checked across trial07, trial08, pair01 and pair02 were unchanged.
+These component results do not turn either failed cold-pair receipt into a pass.
+
+#### P3.4 / P3.5 — automatic ext4 sample validator (1 January 2027)
+
+**Change in rule, not in the guest.** New Windows TCG normal-boot trials use `p42-ext4-get-seconds-v1`.
+The preflight expects the complete private 11.1.4 observer and its matching build output. Release, partial
+and missing probes must not become clock fallbacks. Observer-only requirements are not applied to the
+firmware-free USB port QTest. The P3.3 signed control, kernel, virtual hardware sources and all previous
+receipts remain unmodified. See the [build and test procedure](../Emulation/QEMU/README.md).
+
+1. Keep the five unique ordered ring markers from first init to second init. Capture and save them before
+   QEMU closes. They establish identity, chronology and successful mount return; neither ext4 message
+   supplies an expected on-disk second. Crossing the integer boundary is no longer an error by itself.
+2. After clean exit, require the matching p42 trace. Recheck symbol sources, counter conversions, the
+   two printk timestamps, monotonic cached-time bounds, ordered load/STR pairs, the superblock sector and
+   synchronous return. Select the two measured register values independently. `s_mtime` and `s_wtime`
+   may differ if the tick falls between the reads. They may not be reversed or inferred from disk.
+3. Pack exactly those two little-endian words. The existing full transaction prediction still checks all
+   16 MiB, the exact sequence of 24 sector writes, their intermediate contents, journal transaction, inode
+   changes and counters. A p42 request crossing the partition boundary is refused. No second candidate,
+   rounding correction, p42 exemption, changed clock, whole-second tolerance or write to a parent.
+4. Store the sanitized measurement under `clock.ext4`, including the observed intervals and the separate
+   `legacy_predictor` verdict. The latter is informative only. New frozen comparisons rederive the clock
+   using the recorded probe stream and require agreement with the saved receipt. A **previously accepted**
+   old P3.4 control can be checked only as `archived-printk-v0` with the old format, empty streams and the
+   original strict same-second prediction. Neither a rejected trial nor a new boot qualifies. The comparison
+   inventory now also covers the three probe streams, including empty ones in the historical input.
+
+**Read-only counterexample.** Replayed the actual pair02 block record and the full closed partition.
+The direct prediction (16, 16) passed every sector and byte. The later message estimate (17, 17), an
+individually early mount value (15, 16), and an individually late write value (16, 17) were each rejected.
+The historical failure is still present; the test of that transaction is not a reclassification of the
+old pair, which lacked complete saved clock/route evidence. Synthetic integration also exercises a real
+clock tick in the fixture between the two reads (13, 14), corruption of either field including matching
+forged sector contents, an unrelated guest, stale records, truncation and missing probes.
+
+**Live check — retained medium, Windows TCG, 14:09 UTC.** One new P3.5 pair, not a new P3.4
+interruption. Rechecked the frozen trial06 input (49 ranges and 22 comparison files) under the named
+historical policy. The two new overlays used the direct clock policy. The first boot entered recovery,
+cleared `recovery-retry-one` and requested reboot. The second followed `normal-init` to second-stage
+init with `system`, `vendor` and `product` mounted. The medium was present for both boots; no USB data
+transfers, OTA archive reads or OTA-target writes on either. The pair took 389.6 s including host-side
+checks. It did **not** install the package, prove a repaired system or reach a verified launcher.
+
+| Normal boot measurement, guest clock | Value |
+|---|---|
+| First register sample / second register sample | 13 / 13 s |
+| Superblock block-layer return | 13.320352414 s |
+| Later `mounted` message | 13.355313376 s |
+| Return before message | 34.960962 ms |
+| Counter cross-checks / old estimate | 2 exact / same second on this run |
+| Metadata verification | 24 sectors in order; 16 MiB checked; 30 changed bytes; 0 unexplained |
+
+A separate read-only analysis of the saved pair reproduced both samples and the full transaction.
+Compared with trial06 only two clock bytes differed on p42. The historical counterexample above, not
+this same-second pair, demonstrates why the rule had to change. The USB and disk parents, reference,
+package, comparison and 84 older evidence files were unchanged. The historical pair02 and trial08
+failures stand. This measurement is at the guest/block boundary, not physical flash persistence.
+
+**Regression totals for this change.** 52/52 focused (including 16 timing tests), 275/275 laboratory,
+171/171 public. On an isolated export of 202 public files: 170 passed, one private registry test skipped,
+no errors. The earlier 88 observer QTests are not a new run. No hardware or release QEMU change.
+
 ## K6.01 — 29 December 2026 — Kernel 6.12 build and handoff check (local)
 
 **Question.** Does the original lab chain start the newly built kernel? **Not

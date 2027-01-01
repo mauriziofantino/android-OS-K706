@@ -71,6 +71,66 @@ in `great` *outside* the package's direct list. Assess it independently from `pr
 existing vehicle configuration. A generated F2FS without user data does not qualify the original volume.
 Physical W-19/W-20 remain blocked. See [P3.3](BOOT_CHAIN_AUDIT.md) for the measured scope.
 
+**1 January 2027 · P3.3 positive control.** A newly created, empty F2FS for unacquired p46 made the
+same-build stock reinstall pass all 13 checks and a cold second-stage init. The earlier blank failure
+remains valid. The guest mounted and wrote the test volume; this is not a non-destructive update or a
+preservation guarantee for the real encrypted volume. The host provisioned no user files. No change to
+physical W-19/W-20 status.
+
+**1 January 2027 · P3.4, interruption and misleading success.** A retained retry count is not proof
+of a usable package path, nor is a cleared boot message proof of completion. Treat a normal boot with the
+same-build bytes as evidence of a boot route only. Require a separately successful control, stop on an
+unknown BCB or protected write, and read each closed layer before a subsequent cold boot. QMP exit may
+drain outstanding writes: no torn-sector, volatile cache, real boot counter, battery or regulator behaviour
+is qualified. No cross-version, real-device, rollback or carOS compatibility inference is permitted.
+
+**P3.4 pilot: `metadata` is not byte-invariant on normal startup.** The three-area housekeeping gate
+failed on the post-cut normal boot and a separate untouched control, never during the recovery retry.
+The source itself has a pending journal transaction. Require a fresh no-install sibling, the exact
+JBD2 replay, all ordered sectors and a complete 16 MiB prediction for **each** normal guest. Trial05 failed
+raw equality at two clock bytes; keep that verdict visible. In the repeat, require both time fields to
+match independent, unambiguous kernel observations and all other bytes to match across the two disks.
+Do not whitelist p42, change clocks, clear the journal, run a host repair or infer a clean unmount from the
+stopped Linux boot. This clock relationship is not established on real RTC hardware.
+
+**Trial06 result and remaining risk.** The virtual recovery cleared a retry on interrupted same-build
+media with the stick absent and requested a normal restart; it did not reapply the payload. Bootable bytes
+were already present. Neither retry, cleared BCB nor a later normal init proves restoration. The paired
+clock predictions matched both p42 volumes in full; raw equality across boots was false at two clock bytes.
+No torn-sector, on-device rollback, mixed-firmware, original user-data or physical recovery claim. W-19/W-20
+are still blocked; the owner's radio is not a test unit.
+
+**1 January 2027 · P3.5, retained USB medium.** A plugged-in update disk is **not** a recovery plan.
+In the measured type-0 recovery the VM still presented the exact dirty USB state on port 1. The guest
+never enabled the model's host role, enumerated the disk or read an archive sector. It cleared the BCB,
+requested restart and reached normal init on already matching bytes. A separate QTest showed the same
+medium readable with host role asserted. Do not mistake that isolated port test for guest behaviour, force
+host mode in an Android result or infer the real radio's ID/VBUS or power-cycle behaviour. No demonstration
+of rollback, mixed-version recovery or safe physical flashing. W-19/W-20 remain blocked.
+
+**P3.5 timing limitation.** Both retained runs had no package access and did reach second init. Only
+trial07 passed every strict gate. The trial08 normal p42 mount and write times were both 13 s versus a
+prediction of 14 s from the later mount messages. The exact whole-volume and per-write comparison with
+trial07 found no differences outside those two clock bytes. Retain the failed result. Do not equate kernel
+log completion with time of write at a second boundary or count both results as full integrity passes.
+
+**P3.5 clock follow-up — measured failure mechanism, 1 January 2027.** A separate instrumented cold
+pair crossed the second boundary without any clock injection. Both cached seconds and both SD payload
+words were 16. The virtual block returned at 16.940122373 boot s; recovery-complete was recorded at
+16.985531066 and mounted at 17.015121066. The original validator rejected this pair before saving a
+clock. A separate postmortem reproduced both timestamps from the actual fast counters and reconciled
+24 p42 sectors, with no unexplained bytes. A late printk is not a trustworthy oracle for an earlier
+whole-second store. Preserve both original negatives. The trial08 exact instant was not sampled;
+its cause is consistent with, not proven identical to, the new crossing. Never infer real flash
+persistence or safe hardware recovery from virtual block completion.
+
+**P3.4/P3.5 direct timing gate, 1 January 2027.** For new instrumented runs require the two independent
+ext4 time loads, validated store/sector linkage, complete kernel markers, counter verification and the
+exact resulting volume. A tick between loads is not a waiver for any other value. Without a calibrated
+trace the storage check is incomplete, never a pass based on the mounted message. Legacy acceptance is
+confined to rechecking an already successful pre-probe P3.4 comparison. Keep both P3.5 negatives, even
+though the measured historical transaction now reconciles in isolation. No physical rollback claim.
+
 Protect both GPTs and all original images, BOOT0/1, SPL, U-Boot, secure monitor, TrustOS, TEE config, calibration, MCU and device-specific data. Current V3 is not a verified restore and lacks userdata and RPMB. Existing analysis describes raw arm64 boot header v2, DT and recovery overlay, DHTB boot containers, stock OTA and AVB. U-Boot strings referencing Fastboot, download and unlocking establish neither physical access nor a supported install. Only evaluate manufacturer-supported releases, signing and documented owner processes. No bootloader alteration, bypass, partition change, physical connection or recovery trial.
 
 Future independent gates: (1) obtain authoritative compatibility, authorization and licensed recovery materials; (2) validate supported format, partition fit, rollback behavior, per-unit dependencies and unmodified reference hashes offline; (3) separately authorize and demonstrate a traceable restoration on an appropriate non-production equivalent; (4) verify power loss, rollback checkpoints and preservation of per-unit state under approved conditions; (5) independent product review and separate explicit owner authorization. No approved loader, eMMC recovery route or hard-brick recovery has been established. Do not infer that downgrade support extends to unsigned software.

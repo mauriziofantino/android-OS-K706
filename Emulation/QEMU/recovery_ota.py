@@ -297,6 +297,64 @@ class Medium:
             path.unlink(missing_ok=True)
 
 
+class RetainedMedium(Medium):
+    """P3.5. Use an exact post-cut USB view, never regenerate a clean FAT state here."""
+
+    def __init__(self, folder, package, source, tool):
+        check(isinstance(package, Verified), 'verified package required for a retained stick')
+        self.folder = Path(folder).resolve(strict=True)
+        check(source.is_file() and not source.is_symlink() and source.stat().st_size == SIZE
+              and source.parent.resolve(strict=True) == self.folder and source.name in ('retained-0.raw', 'retained-1.raw'),
+              'expected a retained private USB view')
+        self.seed = source.resolve(strict=True)
+        self.package = package
+        self.tool = tool
+        self.overlay = self.folder / 'usb-next.qcow2'
+        self.log = self.folder / 'usb-next.bin'
+        self.view = self.folder / ('retained-1.raw' if self.seed.name == 'retained-0.raw' else 'retained-2.raw')
+        check(not any(p.exists() or p.is_symlink() for p in (*self.paths(), self.view)), 'occupied retained scratch')
+        self.initial = check_volume(self.seed, package.size, dirty_ok=True)
+        if self.seed.name == 'retained-0.raw':
+            check(self.initial['final_dirty'] and self.initial['accessed_at_epoch'], 'not the original mounted cut')
+        self.stat = self.seed.stat().st_mtime_ns
+        tool('create', '-q', '-f', 'qcow2', '-F', 'raw', '-b', self.seed, self.overlay)
+        self.validate_layer()
+        self.log.touch(exist_ok=False)
+
+    def paths(self):
+        # Neither the immutable input nor the materialised output belongs to this VM's cleanup.
+        return (self.log, self.overlay)
+
+    def attachment(self, vm):
+        """Use device and block state, not a command line or an assumed guest mount."""
+        parent = '/machine/peripheral-anon'
+        devices = [d['name'] for d in vm.qmp('qom-list', path=parent) if d['type'] == 'child<usb-storage>']
+        check(len(devices) == 1, 'expected exactly one USB mass storage device')
+        path = parent + '/' + devices[0]
+        attached = vm.qmp('qom-get', path=path, property='attached')
+        port = vm.qmp('qom-get', path=path, property='port')
+        nodes = [d for d in vm.qmp('query-named-block-nodes') if d.get('node-name') == 'ota-stick']
+        check(len(nodes) == 1 and nodes[0]['drv'] == 'blklogwrites' and not nodes[0]['ro'],
+              'USB recording node missing or not writable')
+        listing = vm.qmp('human-monitor-command', **{'command-line': 'info usb'})
+        check(attached is True and port == '1' and listing.count(', Port 1,') == 1, 'USB stick not on port one')
+        return dict(devices=1, attached=True, port=1, writable_recorder=True)
+
+    def read_closed(self, root):
+        """Read the recorded top after QEMU exits, following only this trial's known parent."""
+        check(self.seed.stat().st_mtime_ns == self.stat, 'retained USB parent changed')
+        check(not self.view.exists() and not self.view.is_symlink(), 'occupied output')
+        layer = root / 'closed-stick.qcow2'
+        check(layer.is_file() and not layer.is_symlink(), 'missing retained USB layer')
+        info = json.loads(self.tool('info', '-f', 'qcow2', '--output=json', layer))
+        check(info['format'] == 'qcow2' and info['virtual-size'] == SIZE and
+              info['backing-filename-format'] == 'raw' and Path(info['full-backing-filename']).samefile(self.seed),
+              'unexpected retained USB parent')
+        self.tool('check', '-q', '-f', 'qcow2', layer)
+        self.tool('convert', '-f', 'qcow2', '-O', 'raw', layer, self.view)
+        return check_volume(self.view, self.package.size, dirty_ok=True)
+
+
 # The actual user's data was not acquired. Do not substitute an existing VM
 # state: this is a new, empty filesystem in a *separate* immutable layer.
 FS_BLOCK = 4096

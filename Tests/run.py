@@ -3791,6 +3791,659 @@ class ProdnvAuditTests(unittest.TestCase):
                 self.audit.annotate(changed, {1068})
 
 
+class Ext4ClockTests(unittest.TestCase):
+    """Guest timing only. Synthetic events, no firmware, disk access, compiler or VM."""
+    def setUp(self):
+        from Emulation.QEMU import ext4_clock
+        self.c = ext4_clock
+
+    def samples(self, ahead=0):
+        from types import SimpleNamespace
+        c = self.c
+        base = c.cut.chain.KERNEL_AT
+        symbols = {'arch_counter_read': 16, 'arch_counter_get_cntvct': 32,
+                   'clocksource_counter': 48, 'ktime_get_boot_fast_ns': 64}
+        syms = SimpleNamespace(lookup=symbols.__getitem__, find=lambda n: [(symbols[n], 't')])
+        cd = [0, 0, 0, c.MASK64, base + 16, 1, 0, 0, 0, 0, 0]
+        tk = [0, base + 48, c.MASK64, 13 * c.NS, 1] + [0] * 10 + [13]
+        tk[6] = 13 * c.NS
+        fast = [0] + tk[1:8] + [0] * 7
+        clock = tuple(cd + tk + [base + 32, base + 64, 0, base + 16] + fast + [0])
+        tags = list(c.STEPS)
+        for name in ('rec_ret', 'mount_ret'):
+            index = tags.index(name)
+            tags[index:index] = ['log_call', 'log_count', 'log_mono', 'log_value']
+        points = []
+        logs = {'first_init': 10 * c.NS, 'returned': 15 * c.NS, 'second_init': 16 * c.NS}
+        for index, name in enumerate(tags):
+            ns = 13 * c.NS + ahead + index * 1_000_000
+            value = 0
+            if name in ('m_value', 'm_store', 'm_done', 'w_value', 'w_store', 'w_done'):
+                value = 13
+            elif name.startswith('io_'):
+                value = 13 | (13 << 32)
+            elif name == 'log_count':
+                value = ns - 500
+            elif name == 'log_mono':
+                value = points[-1].value
+            elif name == 'log_value':
+                value = points[-1].value
+                logs['recovered' if tags[index+1] == 'rec_ret' else 'mounted'] = value
+            points.append(c.Event(name, ns, 2, 1, 0, c.NS, value, 0, clock))
+        return points, logs, syms
+
+    def direct(self, ahead=0, *, split=False):
+        """Synthetic complete trace. Only the private kernel's symbol lookup is stubbed."""
+        from dataclasses import replace
+        from unittest.mock import patch
+        c = self.c
+        events, times, syms = self.samples(ahead)
+        if split:
+            # The tick is between the two real reads. Move tk_core and its
+            # active fast bank together without changing the time mapping.
+            for i, ev in enumerate(events):
+                data = list(ev.data)
+                if ev.ns >= 14 * c.NS:
+                    data[11+3] = data[11+6] = 14 * c.NS
+                    data[11+15] = 14
+                    data[32:38] = data[12:18]
+                value = ev.value
+                if ev.tag in ('w_value', 'w_store', 'w_done'):
+                    value = 14
+                elif ev.tag.startswith('io_'):
+                    value = 13 | (14 << 32)
+                events[i] = replace(ev, data=tuple(data), value=value)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / 'guest').mkdir()
+        log = root / 'guest/messages.txt'
+        lines = ['P42COUNT ' + str(len(events))]
+        for ev in events:
+            fields = [ev.tag, ev.ns, ev.cpu, ev.period, ev.offset, ev.hz, ev.value, ev.bad]
+            lines.append('P42 ' + ' '.join(map(str, fields)) + ' ' + ' '.join(f'{v:x}' for v in ev.data))
+        log.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        image = bytearray(2056)
+        image[:8] = b'ANDROID!'
+        struct.pack_into('<I', image, 8, 8)
+        struct.pack_into('<I', image, 36, 2048)
+        (root / 'boot').write_bytes(image)
+        for ctx in (patch.object(c.cut.audit, 'acquired', return_value={'boot': root / 'boot'}),
+                    patch.object(c.Kallsyms, 'from_image', return_value=syms)):
+            ctx.start()
+            self.addCleanup(ctx.stop)
+        from types import SimpleNamespace
+        messages = ((c.cut.chain.FIRST_INIT, 'first_init'),
+                    ('EXT4-fs (mmcblk0p42): recovery complete', 'recovered'),
+                    ('EXT4-fs (mmcblk0p42): mounted filesystem with ordered data mode', 'mounted'),
+                    ('init: [libfs_mgr]__mount(source=x,target=/metadata,type=ext4)=0: Success', 'returned'),
+                    (c.cut.chain.SECOND_INIT, 'second_init'))
+        records = [SimpleNamespace(text=text, timestamp_ns=times[key]) for text, key in messages]
+        return root, c.cut.mount_clock(records), log
+
+    def test_direct_timestamps_not_rounded_message_seconds(self):
+        for delay, prior in ((0, 'match'), (978_000_000, 'ambiguous mount second'),
+                             (990_000_000, 'different clock words')):
+            with self.subTest(delay=delay):
+                root, pending, _ = self.direct(delay)
+                saved, samples = self.c.cut.verify_clock(root, pending)
+                self.assertEqual(samples, (13, 13))
+                self.assertEqual(saved['ext4']['legacy_predictor']['verdict'], prior)
+                self.assertEqual(saved['ext4']['legacy_predictor']['would_pass'], delay == 0)
+                self.assertEqual((saved, samples), self.c.cut.verify_clock(root, saved))
+
+    def test_tick_between_ext4_reads_needs_two_different_words(self):
+        cut = self.c.cut
+        root, pending, _ = self.direct(994_000_000, split=True)
+        clock, (m, w) = cut.verify_clock(root, pending)
+        self.assertEqual((m, w), (13, 14))
+        self.assertFalse(clock['ext4']['legacy_predictor']['would_pass'])
+        before, after, ops = InterruptedOtaTests.synthetic_metadata()
+        struct.pack_into('<II', before, 1068, 1, 1)
+        struct.pack_into('<II', after, 1068, 13, 14)
+        sectors = [(n, after[n * 512:(n + 1) * 512]) for n, _ in ops]
+        report = cut.metadata_transaction(before, after, sectors, mtime=m, wtime=w)
+        self.assertEqual((report['sectors'], report['unaccounted_bytes']), (24, 0))
+        for first, second in ((14, 14), (13, 13), (14, 13), (12, 14), (13, 15), (13, 14.0)):
+            with self.assertRaises(ValueError):
+                cut.metadata_transaction(before, after, sectors, mtime=first, wtime=second)
+        for where in (1068, 1072):
+            altered = after.copy()
+            altered[where] ^= 1
+            forged = [(n, altered[n * 512:(n + 1) * 512]) for n, _ in ops]
+            with self.assertRaises(ValueError):
+                cut.metadata_transaction(before, altered, forged, mtime=m, wtime=w)
+
+    def test_direct_proof_not_replaceable_by_a_receipt_or_unrelated_trace(self):
+        root, pending, log = self.direct()
+        cut = self.c.cut
+        saved, _ = cut.verify_clock(root, pending)
+        saved['ext4']['s_wtime'] += 1
+        with self.assertRaisesRegex(ValueError, 'disagrees with trace'):
+            cut.verify_clock(root, saved)
+        wrong = dict(pending, guest_ns=dict(pending['guest_ns']))
+        wrong['guest_ns']['mounted'] += 1
+        with self.assertRaises(ValueError):
+            cut.verify_clock(root, wrong)
+        valid = log.read_bytes()
+        for raw in (b'', b'P42COUNT 0\n', valid.rsplit(b'\n', 2)[0], valid + valid):
+            log.write_bytes(raw)
+            with self.assertRaises(ValueError):
+                cut.verify_clock(root, pending)
+        log.unlink()
+        with self.assertRaises(ValueError):
+            cut.verify_clock(root, pending)
+
+    def test_legacy_control_is_not_a_new_boot_or_a_fallback(self):
+        root, pending, log = self.direct()
+        archived = dict(guest_ns=pending['guest_ns'], mount_second=13)
+        cut = self.c.cut
+        with self.assertRaises(ValueError):
+            cut.verify_clock(root, archived, archived_v0=True)
+        log.write_bytes(b'')
+        self.assertEqual(cut.verify_clock(root, archived, archived_v0=True)[1], (13, 13))
+        with self.assertRaises(ValueError):
+            cut.verify_clock(root, archived)
+        with self.assertRaises(ValueError):
+            cut.verify_clock(root, pending, archived_v0=True)
+        archived['guest_ns']['recovered'] = 12 * self.c.NS
+        with self.assertRaises(ValueError):
+            cut.verify_clock(root, archived, archived_v0=True)
+
+    def test_agreeing_trace_words_still_need_plausible_cached_seconds(self):
+        from dataclasses import replace
+        points, times, syms = self.samples()
+        for i, p in enumerate(points):
+            if p.tag in ('w_value', 'w_store', 'w_done'):
+                points[i] = replace(p, value=14)
+            elif p.tag.startswith('io_'):
+                points[i] = replace(p, value=13 | (14 << 32))
+        with self.assertRaisesRegex(ValueError, 'cached clock bounds'):
+            self.c.timeline(points, times, syms)
+
+    def test_old_prediction_can_be_wrong_without_a_wrong_store(self):
+        run = self.c.timeline(*self.samples(982_000_000))
+        self.assertEqual(run['observed_seconds'], [13, 13])
+        self.assertLess(run['kernel_ns']['io_end'], 14 * self.c.NS)
+        self.assertGreater(run['printk_ns']['mounted'], 14 * self.c.NS)
+        self.assertFalse(run['printk_prediction_matches'])
+        self.assertTrue(self.c.timeline(*self.samples())['printk_prediction_matches'])
+
+    def test_mismatched_registers_or_sd_payload_are_not_a_clock_waiver(self):
+        from dataclasses import replace
+        for tag in ('m_value', 'm_store', 'w_done', 'io_begin', 'io_end', 'sync_ret'):
+            with self.subTest(tag=tag), self.assertRaises(ValueError):
+                points, logs, syms = self.samples()
+                points = [replace(p, value=p.value + 1) if p.tag == tag else p for p in points]
+                self.c.timeline(points, logs, syms)
+
+    def test_no_missing_or_duplicated_pair(self):
+        points, logs, syms = self.samples()
+        for events in (points[1:], points + points, points[:-1], list(reversed(points))):
+            with self.assertRaises(ValueError):
+                self.c.timeline(events, logs, syms)
+        with self.assertRaises(ValueError):
+            self.c.parse(['P42COUNT 2', 'P42 setup_call 0 0 0 0 0 0 0'])
+
+    def test_log_word_must_be_inside_the_calibrated_call(self):
+        from dataclasses import replace
+        points, logs, syms = self.samples()
+        logs['mounted'] = points[-2].ns + 1
+        points[-2] = replace(points[-2], value=logs['mounted'])
+        with self.assertRaisesRegex(ValueError, 'enclose'):
+            self.c.timeline(points, logs, syms)
+
+    def test_reject_torn_time_and_changing_counter(self):
+        from dataclasses import replace
+        for kw in (dict(bad=1), dict(period=2), dict(offset=3), dict(data=())):
+            points, logs, syms = self.samples()
+            points[0] = replace(points[0], **kw)
+            with self.assertRaises(ValueError):
+                self.c.timeline(points, logs, syms)
+
+    def test_printk_counter_cannot_be_inferred_from_the_final_word(self):
+        from dataclasses import replace
+        for tag in ('log_count', 'log_mono'):
+            with self.subTest(tag=tag), self.assertRaisesRegex(ValueError, 'agree exactly'):
+                points, logs, syms = self.samples()
+                points = [replace(p, value=p.value + 1) if p.tag == tag else p for p in points]
+                self.c.timeline(points, logs, syms)
+
+    def test_fast_latch_and_boot_offset_are_checked(self):
+        from dataclasses import replace
+        for field in (32, 46):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                points, logs, syms = self.samples()
+                words = list(points[0].data)
+                words[field] += 1
+                points[0] = replace(points[0], data=tuple(words))
+                self.c.timeline(points, logs, syms)
+
+    def test_read_only_boundary_does_not_invent_a_mount_return(self):
+        points, logs, syms = self.samples(978_000_000)
+        result = self.c.timeline(points, None, syms, straddle=True)
+        self.assertEqual(result['printk_ns'], {key: logs[key] for key in ('recovered', 'mounted')})
+        self.assertFalse(result['printk_prediction_matches'])
+        self.assertEqual(result['observed_seconds'], [13, 13])
+        self.assertEqual(result['printk_counter_checks'], 2)
+        with self.assertRaisesRegex(ValueError, 'init chronology'):
+            self.c.timeline(points, None, syms)
+
+    def test_postmortem_requires_real_straddle_and_no_saved_clock(self):
+        points, logs, syms = self.samples(978_000_000)
+        with self.assertRaisesRegex(ValueError, 'cannot replace'):
+            self.c.timeline(points, logs, syms, straddle=True)
+        for offset in (0, 990_000_000):
+            points, _, syms = self.samples(offset)
+            with self.assertRaisesRegex(ValueError, 'not a measured second boundary'):
+                self.c.timeline(points, None, syms, straddle=True)
+
+    def test_duplicate_log_word_is_not_an_unambiguous_observation(self):
+        points, _, syms = self.samples(978_000_000)
+        points.insert(-1, points[-2])
+        with self.assertRaisesRegex(ValueError, 'ambiguous message association'):
+            self.c.timeline(points, None, syms, straddle=True)
+
+    def test_clock_mask_and_wrap(self):
+        self.assertEqual(self.c.sched_ns(1, (100, 254, 255, 6, 1)), 109)
+        tk = [0, 0, 255, 254, 6 | (1 << 32), 2] + [0] * 9 + [3]
+        self.assertEqual(self.c.real_ns(1, tk), 3 * self.c.NS + 10)
+
+
+class RetainedUsbTests(unittest.TestCase):
+    """P3.5: entirely synthetic, no firmware, host device or guest process."""
+    def setUp(self):
+        from Emulation.QEMU import ota_retained
+        self.held = ota_retained
+        self.ota = ota_retained.ota
+
+    def dirty(self, length=513):
+        data = self.ota.header(length)
+        data[self.ota.fat.DIRTY_BYTE] = 1
+        data[self.ota.LAST_ACCESS:self.ota.LAST_ACCESS + 2] = self.ota.FAT_EPOCH
+        return data
+
+    def test_no_external_medium_or_key_mode(self):
+        chain = self.held.chain
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / 'must-not-exist'
+            for extra in ({}, dict(gpio=self.held.lab.KEY), dict(changes=[('misc', 0)]), dict(used_memory=True),
+                          dict(unique_key=None), dict(retained=object())):
+                with self.assertRaises(chain.ChainError):
+                    chain.Run(folder, None, None, None, cpus=8, log_emmc=True,
+                              recovery_usb='after-cut-retained', **extra)
+            for route in (None, 'absent', 'after-cut-no-drive', self.ota.PROFILE):
+                with self.assertRaises(chain.ChainError):
+                    chain.Run(folder, None, None, None, retained=object(), recovery_usb=route)
+            with self.assertRaises(ValueError):
+                self.ota.RetainedMedium(folder, None, Path(tmp), None)
+            self.assertFalse(folder.exists())
+
+    def test_no_mount_or_archive_read_inferred_from_role(self):
+        sample = self.held.role_evidence
+        request = b'sprd-musb: write offset=060 value=81'
+        off = b'sprd-musb: write offset=060 value=00'
+        force = b'sprd-musb: write offset=34b value=41'
+        self.assertFalse(sample([request])['both_requested'])
+        self.assertFalse(sample([request, off, force])['both_requested'])
+        joined = sample([request, force, b'sprd-musb: connect mask=f7', b'sprd-musb: disconnect'])
+        self.assertTrue(joined['both_requested'])
+        self.assertEqual((1, 1), (joined['connect_events'], joined['disconnect_events']))
+
+    def test_device_must_actually_be_attached_and_writable(self):
+        from unittest.mock import Mock
+        vm = Mock()
+        device = [{'type': 'child<usb-storage>', 'name': 'device[0]'}]
+        node = [dict(drv='blklogwrites', ro=False, **{'node-name': 'ota-stick'})]
+        medium = self.ota.RetainedMedium
+        responses = [device, True, '1', node, 'Device 0.0, Port 1, Speed 480 Mb/s']
+        vm.qmp.side_effect = responses
+        self.assertTrue(medium.attachment(None, vm)['attached'])
+        for pos, bad in ((0, []), (0, device + device), (1, False), (2, '2'),
+                         (3, [dict(node[0], ro=True)]), (4, 'No device')):
+            wrong = responses.copy()
+            wrong[pos] = bad
+            vm.qmp.side_effect = wrong
+            with self.assertRaises(ValueError):
+                medium.attachment(None, vm)
+
+    def test_sector_coverage_is_not_file_consumption(self):
+        begin = self.ota.FILE_LBA
+        rows = [('read', 0, 1), ('read', self.ota.ROOT, 1)]
+        result, commands = self.held.media_activity(rows, 1025)
+        self.assertEqual((['directory', 'mbr'], 0, []), (result['read_regions'], result['archive_sectors'], commands))
+        rows += [('read', begin - 1, 2), ('read', begin, 2), ('read', begin, 1)]
+        info, _ = self.held.media_activity(rows, 1025)
+        self.assertEqual(2, info['archive_sectors'])
+        self.assertFalse(info['all_archive_sectors'])
+        rows += [('read', begin + 2, 5), ('write', self.ota.START, 1)]
+        complete, commands = self.held.media_activity(rows, 1025)
+        self.assertTrue(complete['all_archive_sectors'])
+        self.assertEqual([(self.ota.START, 1)], commands)
+        for bad in [('read', -1, 1), ('write', self.ota.SECTORS, 1), ('read', 0, 0), ('other', 0, 1)]:
+            with self.assertRaises(ValueError):
+                self.held.media_activity([bad], 1025)
+
+    def test_idle_logger_requires_three_independent_checks(self):
+        first = self.dirty()
+        replay = self.held.replay_usb
+        out = replay(io.BytesIO(), [], 513, first, first, unchanged=True, allocated=False)
+        self.assertTrue(out['empty_log'] and out['full_view_equal'])
+        self.assertEqual([1], out['dirty_history'])
+        for unchanged, allocated, writes in ((False, False, []), (True, True, []),
+                                             (True, False, [(self.ota.START, 1)])):
+            with self.assertRaises(ValueError):
+                replay(io.BytesIO(), writes, 513, first, first, unchanged=unchanged, allocated=allocated)
+        with self.assertRaises(ValueError):
+            replay(io.BytesIO(), [], 513, first, self.ota.header(513), unchanged=True, allocated=False)
+
+    def test_cold_uses_prior_fat_state_not_a_clean_substitute(self):
+        before = self.dirty()
+        second = bytearray(before)
+        second[self.ota.fat.DIRTY_BYTE] = 0
+        origin = self.ota.START
+        payload = bytes(second[origin * 512:(origin + 1) * 512])
+        record = StockOtaTests.recorder
+        replay = self.held.replay_usb
+        out = replay(record([(origin, payload)]), [(origin, 1)], 513, before, second, unchanged=False, allocated=True)
+        self.assertEqual([1, 0], out['dirty_history'])
+        self.assertTrue(out['final']['accessed_at_epoch'])
+        with self.assertRaises(ValueError):
+            replay(record([(origin, payload)]), [(origin, 1)], 513, self.ota.header(513), second,
+                   unchanged=False, allocated=True)
+        altered = bytes([payload[0] ^ 8]) + payload[1:]
+        with self.assertRaises(ValueError):
+            replay(record([(origin, altered), (origin, payload)]), [(origin, 1), (origin, 1)], 513,
+                   before, second, unchanged=False, allocated=True)
+        with self.assertRaises(ValueError):
+            replay(record([(self.ota.FILE_LBA, payload)]), [(self.ota.FILE_LBA, 1)], 513,
+                   before, second, unchanged=False, allocated=True)
+
+    def test_reject_stale_missing_or_stopped_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp)
+            with self.assertRaises(ValueError):
+                self.held.frozen_pair(source, {})
+            report = source / 'report.json'
+            report.write_text('{"observed":false}', encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'signed control'):
+                self.held.frozen_pair(source, {})
+            (source / 'STOPPED.json').touch()
+            with self.assertRaisesRegex(ValueError, 'frozen report'):
+                self.held.frozen_pair(source, {})
+
+
+class InterruptedOtaTests(unittest.TestCase):
+    """P3.4 safety, replay and causality checks. No guest or original input in this suite."""
+    def setUp(self):
+        from Emulation.QEMU import ota_interruption
+        self.cut = ota_interruption
+
+    def test_boot_message_is_classified_not_rewritten(self):
+        classify = self.cut.command_state
+        self.assertEqual('clear', classify(bytes(2048)))
+        header = b'boot-recovery'.ljust(64, b'\0')
+        request = b'recovery\n/system/bin/recovery\n--retry_count=1\n'
+        command = (header + request).ljust(2048, b'\0')
+        self.assertEqual('recovery-only', classify((header + b'recovery\n').ljust(2048, b'\0')))
+        self.assertEqual('recovery-retry-one', classify(command))
+        for extra in (b'--wipe_data\n', b'--update_package=x\n', b'--retry_count=2\n'):
+            self.assertEqual('other', classify((header + request + extra).ljust(2048, b'\0')))
+        for index in (0, 31, 63, 831, 832, 2047):
+            changed = bytearray(command)
+            changed[index] ^= 1
+            self.assertEqual('other', classify(changed))
+        with self.assertRaises(ValueError):
+            classify(command[:-1])
+
+    def test_only_interrupt_inside_the_first_partial_super_window(self):
+        cut = self.cut
+        counts = dict.fromkeys(cut.EARLY, 512)
+        self.assertEqual(15, len(counts))
+        self.assertFalse(cut.trigger(counts))
+        self.assertFalse(cut.trigger(dict(counts, super=cut.TRIGGER - 512)))
+        counts['super'] = cut.TRIGGER
+        self.assertTrue(cut.trigger(counts))
+        for field in cut.LATE:
+            with self.assertRaises(ValueError):
+                cut.trigger({**counts, field: 512})
+        for bad in (dict(counts, uboot_bak=0), dict(counts, super=cut.MAX_PREFIX)):
+            with self.assertRaises(ValueError):
+                cut.trigger(bad)
+
+    def test_no_implicit_key_or_change_or_unrecorded_restart(self):
+        cut = self.cut
+        plain = dict(cpus=8, log_emmc=True, recovery_usb=cut.NO_DRIVE)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'must-not-start'
+            for wrong in (dict(changes=[('misc', 0)]), dict(used_memory=True), dict(gpio=cut.lab.KEY),
+                          dict(log_emmc=False), dict(unique_key=None), dict(cpus=4)):
+                with self.assertRaises(cut.chain.ChainError):
+                    cut.chain.Run(path, None, None, None, **{**plain, **wrong})
+            self.assertFalse(path.exists())
+        self.assertNotIn('-device', cut.chain.recovery_usb_args('absent'))
+
+    def test_allocation_holes_truncation_and_zero_clusters(self):
+        find = self.cut.allocated_pages
+        size = self.cut.PAGE
+        head = dict(start=0, length=size - 512, depth=1)
+        body = dict(start=size - 512, length=1024, depth=0, zero=True)
+        last = dict(start=size + 512, length=size - 512, depth=2)
+        self.assertEqual({0, 1}, find([head, body, last], 2 * size))
+        for rows in ([head, last], [head, body], [body, last], [head, body, body, last],
+                     [head, dict(body, depth=-1), last], [head, dict(body, length=0), last]):
+            with self.assertRaises(ValueError):
+                find(rows, 2 * size)
+        large = size * (self.cut.MAX_PAGES + 1)
+        with self.assertRaises(ValueError):
+            find([dict(start=0, length=large, depth=0)], large)
+
+    def test_identical_writes_do_not_prove_repair(self):
+        data = bytes(2048)
+        proof = self.cut.replay([(1, bytes(512))], {'super': (0, len(data))}, {0},
+                                lambda page: data, lambda page: data)
+        self.assertEqual({'super': 1}, proof['unique_sectors'])
+        self.assertEqual({}, proof['changed_sectors'])
+
+    def test_overlaps_last_write_wins_and_neighbours_must_stay_intact(self):
+        old = b'a' * 2048
+        new = b'a' * 512 + b'b' * 512 + bytes(512) + b'a' * 512
+        records = [(1, b'b' * 1024), (2, bytes(512))]
+        areas = {'cache': (0, 2048)}
+        evidence = self.cut.replay(records, areas, {0}, lambda n: old, lambda n: new)
+        self.assertEqual({'cache': 2}, evidence['changed_sectors'])
+        for wrong in (old, new[1:], b'c' + new[1:], new[:-1] + b'c', new[:1024] + b'b' * 512 + new[1536:]):
+            with self.assertRaises(ValueError):
+                self.cut.replay(records, areas, {0}, lambda n: old, lambda n: wrong)
+        for bad in ([], [(4, bytes(512))], [(0, bytes(511))], [(-1, bytes(512))]):
+            with self.assertRaises(ValueError):
+                self.cut.replay(bad, areas, set(), lambda n: old, lambda n: old)
+
+    def test_replay_includes_pages_not_present_in_recorder(self):
+        data = bytes(1024)
+        with self.assertRaises(ValueError):
+            self.cut.replay([(0, bytes(512))], {'cache': (0, 1024)}, {0, 2},
+                            lambda n: data, lambda n: data if n == 0 else b'x' * 1024)
+
+    def test_cut_requires_confirmed_pause_and_zero_exit(self):
+        from unittest.mock import Mock
+        machine = Mock()
+        machine.process.wait.return_value = 0
+        for status, running in (('paused', True), ('running', False), ('shutdown', False)):
+            machine.qmp.return_value = dict(status=status, running=running)
+            with self.assertRaises(ValueError):
+                self.cut.stop_guest(machine)
+        machine.process.wait.assert_not_called()
+        machine.qmp.return_value = dict(status='paused', running=False)
+        self.cut.stop_guest(machine)
+        machine.qmp.assert_called_with('quit')
+        machine.process.wait.return_value = 1
+        with self.assertRaises(ValueError):
+            self.cut.stop_guest(machine)
+
+    def test_missing_or_stopped_control_is_not_authority_to_boot(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            with self.assertRaises(ValueError):
+                self.cut.load_control(folder)
+            for name in ('observation.json', 'audit.json'):
+                (folder / name).write_text('{}', encoding='utf-8')
+            with self.assertRaises(ValueError):
+                self.cut.load_control(folder)
+            (folder / 'STOPPED.json').touch()
+            with self.assertRaisesRegex(ValueError, 'no completed'):
+                self.cut.load_control(folder)
+
+    def test_successful_control_cannot_be_replaced_by_a_claimed_success(self):
+        cut = self.cut
+        receipt, evidence = StockOtaTests.successful_control(cut.audit)
+        receipt.update(profile=cut.ota.PROFILE, ranges=49, seed_unchanged=True, child_checked=True,
+                       userdata=dict(mode='synthetic-f2fs'))
+        reached = dict.fromkeys([stage for stage, _ in cut.chain.STAGES] + ['partitions', 'init'], 1.0)
+        boot = dict(mode='normal', expected='init', permanent=False, reached_s=reached)
+        evidence.update(observed=True, gates=cut.audit.installation_evidence(receipt, evidence), post_boot=boot)
+        self.assertTrue(cut.control_passed(receipt, evidence))
+        for target, field, wrong in ((receipt, 'seed_unchanged', False), (receipt, 'child_checked', False),
+                                     (receipt, 'ranges', 48), (evidence, 'gates', {'inputs': True}),
+                                     (boot, 'mode', 'recovery'), (boot, 'reached_s', {'init': 1}),
+                                     (evidence['stable'], 'prodnv', False), (evidence['guest'], 'status', 'failure')):
+            old = target[field]
+            target[field] = wrong
+            self.assertFalse(cut.control_passed(receipt, evidence), field)
+            target[field] = old
+
+    @staticmethod
+    def synthetic_metadata():
+        # Small in-memory geometry matching the single-group, 128-byte-inode layout.
+        block = 4096
+        base = bytearray(16 << 20)
+        for offset, value in ((0, 4096), (4, 4096), (24, 2), (40, 4096), (44, 100), (48, 100),
+                              (92, 60), (96, 70), (100, 123), (224, 8)):
+            struct.pack_into('<I', base, 1024 + offset, value)
+        struct.pack_into('<H', base, 1024 + 56, 0xef53)
+        struct.pack_into('<H', base, 1024 + 88, 128)
+        struct.pack_into('<I', base, block + 8, 4)
+        table = 4 * block
+        inode = table + 7 * 128
+        struct.pack_into('<I', base, inode + 32, 0x80000)
+        struct.pack_into('<HHHHI', base, inode + 40, 0xf30a, 1, 4, 0, 0)
+        struct.pack_into('<IHHI', base, inode + 52, 0, 1024, 0, 138)
+        for number in range(12, 18):
+            struct.pack_into('<H', base, table + (number - 1) * 128, 0x4000)
+        jbd = 138 * block
+        magic = 0xc03b3998
+        struct.pack_into('>8I', base, jbd, magic, 4, 0, block, 1024, 1, 9, 1)
+        struct.pack_into('>IIIIHH', base, jbd + block, magic, 1, 9, 4, 0, 8)
+        base[jbd + 2 * block:jbd + 3 * block] = base[table:table + block]
+        for number in range(12, 18):
+            struct.pack_into('<I', base, jbd + 2 * block + (number - 1) * 128 + 12, 0x01020304)
+        struct.pack_into('>III', base, jbd + 3 * block, magic, 2, 9)
+        result = bytearray(base)
+        result[table:table + block] = base[jbd + 2 * block:jbd + 3 * block]
+        struct.pack_into('<IIH', result, 1024 + 44, 103, 103, 1)
+        struct.pack_into('<Q', result, 1024 + 376, 4)
+        struct.pack_into('>II', result, jbd + 24, 11, 0)
+        ops = [(n, result[n * 512:(n + 1) * 512]) for b in (4, 0, 138) for n in range(8 * b, 8 * b + 8)]
+        return base, result, ops
+
+    def test_exact_pending_directory_transaction(self):
+        before, after, ops = self.synthetic_metadata()
+        info = self.cut.metadata_transaction(before, after, ops, mtime=103, wtime=103)
+        self.assertEqual(30, info['changed_bytes'])
+        self.assertEqual(24, info['sectors'])
+        self.assertTrue(info['journal_payload_equal'] and info['needs_recovery_bit_still_set'])
+        self.assertNotIn('same_as_control', info)
+
+    def test_uncommitted_unrelated_or_additional_transaction_refused(self):
+        before, after, ops = self.synthetic_metadata()
+        for where in (1024 + 96, 138 * 4096 + 43, 139 * 4096 + 15, 139 * 4096 + 19,
+                      140 * 4096 + 101, 141 * 4096 + 11):
+            before[where] ^= 4
+            with self.assertRaises(ValueError):
+                self.cut.metadata_transaction(before, after, ops, mtime=103, wtime=103)
+            before[where] ^= 4
+        struct.pack_into('>I', before, 142 * 4096, 0xc03b3998)
+        with self.assertRaises(ValueError):
+            self.cut.metadata_transaction(before, after, ops, mtime=103, wtime=103)
+
+    def test_extra_sector_or_extra_change_is_not_an_ext4_mount(self):
+        before, after, ops = self.synthetic_metadata()
+        for where in (1024 + 52, 1024 + 378, 4 * 4096 + 1412, 138 * 4096 + 24, len(after) - 1):
+            after[where] ^= 1
+            with self.assertRaises(ValueError):
+                self.cut.metadata_transaction(before, after, ops, mtime=103, wtime=103)
+            after[where] ^= 1
+        for bad in (ops[:-1], ops[::-1], ops + ops[:1], [(32, b'X' * 512)] + ops[1:]):
+            with self.assertRaises(ValueError):
+                self.cut.metadata_transaction(before, after, bad, mtime=103, wtime=103)
+
+    def test_kernel_recovery_annotation_is_partition_specific(self):
+        classify = self.cut.metadata_events
+        events = ['EXT4-fs (mmcblk0p43): recovery complete', 'EXT4-fs (mmcblk0p41): mounted filesystem']
+        self.assertFalse(any(classify(events).values()))
+        events += ['EXT4-fs (mmcblk0p42): recovery complete',
+                   'EXT4-fs (mmcblk0p42): mounted filesystem with ordered data mode',
+                   'init: [libfs_mgr]__mount(source=x,target=/metadata,type=ext4)=0: Success']
+        self.assertTrue(all(classify(events).values()))
+
+    def test_shared_kernel_observation_requires_exact_payload(self):
+        header = bytearray(2048)
+        header[:8] = b'ANDROID!'
+        struct.pack_into('<I', header, 8, 16)
+        struct.pack_into('<I', header, 36, len(header))
+        payload = b'k' * 16
+        self.assertEqual(payload, self.cut.kernel_bytes(header + payload + b'different ramdisk'))
+        for short in (header[:12], header[1:] + payload, header, header + payload[:-1]):
+            with self.assertRaises(ValueError):
+                self.cut.kernel_bytes(short)
+
+
+    def test_capture_complete_mount_chronology_across_seconds(self):
+        from types import SimpleNamespace
+        chain = self.cut.chain
+        lines = [chain.FIRST_INIT, 'EXT4-fs (mmcblk0p42): recovery complete',
+                 'EXT4-fs (mmcblk0p42): mounted filesystem with ordered data mode',
+                 'init: [libfs_mgr]__mount(source=x,target=/metadata,type=ext4)=0: Success', chain.SECOND_INIT]
+        records = [SimpleNamespace(text=s, timestamp_ns=t * 1_000_000)
+                   for s, t in zip(lines, (98810, 103010, 103030, 103040, 112320))]
+        sample = self.cut.mount_clock(records)
+        self.assertNotIn('mount_second', sample)
+        self.assertEqual(self.cut.CLOCK_POLICY, sample['source'])
+        self.assertEqual(103030000000, sample['guest_ns']['mounted'])
+        for invalid in (records[:3], records + records, records[::-1], records[1:]):
+            with self.assertRaises(ValueError):
+                self.cut.mount_clock(invalid)
+        records[1].timestamp_ns = 102999000000
+        crossing = self.cut.mount_clock(records)['guest_ns']
+        self.assertEqual((102999000000, 103030000000), (crossing['recovered'], crossing['mounted']))
+        for invalid in (0, 103030000000, 104000000000, 103000000000.0, True):
+            records[1].timestamp_ns = invalid
+            with self.assertRaises(ValueError):
+                self.cut.mount_clock(records)
+
+    def test_raw_differences_remain_visible_and_wrong_clocks_refused(self):
+        before, after, ops = self.synthetic_metadata()
+        for wrong in (0, 102, 104, 100000):
+            with self.assertRaises(ValueError):
+                self.cut.metadata_transaction(before, after, ops, mtime=wrong, wtime=wrong)
+        later = bytearray(after)
+        struct.pack_into('<II', later, 1068, 110, 110)
+        later_ops = [(n, later[n * 512:n * 512 + 512]) for n, _ in ops]
+        with self.assertRaises(ValueError):
+            self.cut.metadata_transaction(before, later, later_ops, mtime=103, wtime=103)
+        info = self.cut.metadata_transaction(before, later, later_ops, mtime=110, wtime=110)
+        self.assertTrue(info['clock_prediction_matches'])
+        comparison = self.cut.compare_metadata(after, later)
+        self.assertFalse(comparison['same_as_control'])
+        self.assertTrue(comparison['identical_outside_times'])
+        self.assertEqual(2, comparison['different_clock_bytes'])
+        for pos in (1067, 1076, len(after) - 1):
+            later[pos] ^= 1
+            self.assertFalse(self.cut.compare_metadata(after, later)['identical_outside_times'])
+            later[pos] ^= 1
+        with self.assertRaises(ValueError):
+            self.cut.compare_metadata(after, later[:-1])
+
 class StockOtaTests(unittest.TestCase):
     """P3.3 synthetic inputs; no stock file, trust material or QEMU runtime required."""
     def setUp(self):
@@ -3966,26 +4619,31 @@ class StockOtaTests(unittest.TestCase):
         self.assertEqual(1, result['data_magic_mismatch'])
         self.assertFalse(result['data_mounted'])
 
-    def test_success_requires_all_independent_gates(self):
+    @staticmethod
+    def successful_control(audit):
         guest = {'/recovery/last_install': b'package\n1\ntarget_build: 42\n',
                  '/recovery/last_log': (b'Verifying update package\nwhole-file signature verified\nInstalling update\n'
                                         b'Patching product\nPatching vendor\nPatching system\nPatching socko')}
         receipt = dict(base_unchanged=True, ota_unchanged=True, package_verified=True, permanent=False,
                        types=['2'], requester=dict(source='recovery'), reset=dict(kernel_panic=False),
                        guest={key: 1.0 for key in ('host', 'storage', 'writable', 'capacity_3g', 'sda1_only', 'vfat_utf8')})
-        evidence = dict(guest=self.audit.guest_result({}, guest, '42'), empty_bcb=True,
+        evidence = dict(guest=audit.guest_result({}, guest, '42'), empty_bcb=True,
                         erase_exact={'super': True, 'socko': True},
                         emmc=dict(untouched_protected=True, written_sectors={'super': 8}, erased_sectors={}),
                         stick=dict(all_read=True, recorder=dict(records=3), states=[0, 1, 0],
                                    final_dirty=False, accessed_at_epoch=True),
                         closed=dict(stock_package_unchanged=True, final_dirty=False, accessed_at_epoch=True),
-                        stable=dict.fromkeys(self.audit.STABLE, True),
+                        stable=dict.fromkeys(audit.STABLE, True),
                         transport=dict(faults=0, unfinished=0, writes=3, sector_zero=True, capacity=1),
                         payload=dict(matches=True, covered=True, direct={'boot': dict(tail_same=True)}))
         evidence['great'] = dict(verified=True, marker='success')
         evidence['userdata'] = dict(mode='synthetic-f2fs', end_in_range=True, superblocks_same=True, footer_same=True)
         evidence['emmc']['written_sectors'].update(userdata=8, great=32)
         evidence['guest'].update(needs_journal_replay=False, data_mounted=True)
+        return receipt, evidence
+
+    def test_success_requires_all_independent_gates(self):
+        receipt, evidence = self.successful_control(self.audit)
         verdict = self.audit.installation_evidence
         self.assertTrue(all(verdict(receipt, evidence).values()))
         for field, key, bad in ((receipt, 'package_verified', False), (receipt, 'types', ['0']),
@@ -4533,7 +5191,8 @@ def public_suite():
     loader = unittest.defaultTestLoader
     suite = unittest.TestSuite()
     for group in (ProtocolTests, ModelTests, StockToolTests, GraphicsToolTests, AdaptationToolTests,
-                  Pi4GicV2SourceTests, BootChainTests, VirtualRestoreTests, StockOtaTests, ProdnvAuditTests, DigestRecordTests):
+                  Pi4GicV2SourceTests, BootChainTests, VirtualRestoreTests, StockOtaTests,
+                  InterruptedOtaTests, RetainedUsbTests, Ext4ClockTests, ProdnvAuditTests, DigestRecordTests):
         suite.addTests(loader.loadTestsFromTestCase(group))
     for name in ('test_physical_mode_unavailable', 'test_panel_packet_validation',
                  'test_static_source_filter'):

@@ -299,7 +299,7 @@ class RecoveryUsb(unittest.TestCase):
         self.wr(0x80, 0)
         self.assertEqual(18, len(self.control(0x80, 6, 0x100, 18)))
 
-    def ready_storage(self):
+    def ready_storage(self, *, sectors=131072):
         self.enumerate()
         inquiry = self.scsi(bytes.fromhex('120000002400'), 36)
         self.assertEqual(0, inquiry[0] & 31)
@@ -311,7 +311,7 @@ class RecoveryUsb(unittest.TestCase):
         self.assertEqual((6, 0x29, 0), (sense[2] & 15, *sense[12:14]))
         self.scsi(bytes(6), 0)
         capacity = self.scsi(bytes.fromhex('25000000000000000000'), 8)
-        self.assertEqual((131071, 512), struct.unpack('>II', capacity))
+        self.assertEqual((sectors - 1, 512), struct.unpack('>II', capacity))
 
     def test_real_bulk_only_storage(self):
         self.machine()

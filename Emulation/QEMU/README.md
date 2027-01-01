@@ -395,6 +395,182 @@ if ($LASTEXITCODE) { throw 'incomplete or negative independent evidence' }
   boots without USB and stops at the second init after logical mounts and SELinux. `post_boot` must exist
   to claim this last observation. This is neither a launcher test nor a physical recovery certification.
 
+### Build the required p42 observer for P3.4 and P3.5 (Windows TCG only)
+
+P3.3 and the deployment binary stay unchanged. Before **new** P3.4 or P3.5 guest observations use the
+private timing link below. The P3.3 executable `$exe` remains the input reference, not a replacement
+for `$diag`. An ordinary or partial observer is rejected **before** creating a guest or output layer.
+Use the original 11.1.4 MinGW build tree, objects and controls from above. A standalone USB QTest
+(`--port-control`) has no Linux guest and still uses `$exe`.
+
+```powershell
+$projectLocal = Split-Path $tmp
+$build = Join-Path $projectLocal 'k706-qemu/build'
+$cc = Join-Path $projectLocal 'msys64/ucrt64/bin/cc.exe'
+$work = Join-Path $tmp ('p35-clock-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $work -ErrorAction Stop | Out-Null
+$bin = Join-Path $work 'host'
+if (Get-Process -Name 'qemu*' -ErrorAction SilentlyContinue) { throw 'another emulator is active' }
+python -B -m unittest Tests.run.Ext4ClockTests
+if ($LASTEXITCODE) { throw 'clock tests failed' }
+python -B -u Emulation/QEMU/build_ext4_probe.py --build $build --exe $exe --cc $cc --out $bin
+if ($LASTEXITCODE) { throw 'probe build failed' }
+$diag = Join-Path $bin 'qemu-p42.exe'
+```
+
+Keep the locally generated match table and probe include beside `$diag` for the capability check. The
+builder compiles scratch copies of just the translation and SD units; do not distribute any generated
+files, raw traces, clock headers or binaries. Only the selected TCG host executable changes. No patch,
+clock adjustment or breakpoint is applied in Linux. `$diag` is **not** for production or timing benchmarks.
+Use private evidence paths under `$tmp`. Preserve the entire matching control chain and use a new output
+path per run.
+
+A new receipt declares `clock_policy=p42-ext4-get-seconds-v1`. The five ordered Linux markers still
+identify a successful p42 mount. The two calibrated printk events must match this boot's captured
+ring, even when the two messages are in different seconds. After the observer closes, the validator
+selects the sole p42 setup enclosing the matching sector. It checks the two `get_seconds()` results,
+each before and after its RAM store, the ordered clock bounds, both SD payload words and successful
+synchronous return. Each little-endian word is predicted independently before comparing the entire
+transaction. Different seconds are legitimate **only** if actually observed in the correct order.
+No inference from disk bytes, same-second requirement, rounding or tolerance. A missing, ambiguous,
+incomplete or inconsistent trace blocks acceptance. The standard error stream is private evidence.
+
+Inspect `clock.ext4.s_mtime`, `clock.ext4.s_wtime`, both load/store intervals, `block_ns`,
+`block_before_mount_ns` and `legacy_predictor`. `legacy_predictor.would_pass` describes the previous
+log-based rule only. It never overrides the direct result. A successful metadata comparison still
+requires the untouched parent, precise ext4/JBD2 effect, all 24 sectors in order and no other changes.
+
+### Interrupt a separate guest during a signed reinstall (P3.4)
+
+Windows TCG, K706 V3 lab only. This **never** interrupts the P3.3 control. Run after its command block above
+in the same PowerShell session, with the same private inputs and a completed positive `$trial` including
+`post_boot`. Allow 20 GiB free scratch **in addition to** the retained control. Do not attach a physical drive.
+The harness accepts no physical targets, firmware overrides, recovery commands or paths to a writable parent.
+
+```powershell
+if (Get-Process -Name 'qemu*' -ErrorAction SilentlyContinue) { throw 'another emulator is active' }
+python -B -m unittest Tests.run.StockOtaTests Tests.run.InterruptedOtaTests Tests.run.Ext4ClockTests
+if ($LASTEXITCODE) { throw 'offline OTA checks failed' }
+$cut = Join-Path $tmp ('p34-' + [guid]::NewGuid().ToString('N'))
+python -B -u Emulation/QEMU/ota_interruption.py --exe $diag --ota $ota --openssl $ssl --make-f2fs $mkfs --control $trial --output $cut
+if ($LASTEXITCODE) { throw 'retain the private report and layers; review before a further boot' }
+$proof = Get-Content -Raw (Join-Path $cut 'report.json') | ConvertFrom-Json
+$proof.status
+$proof.cut.bcb
+$proof.normal_control.clock.ext4
+$proof.restarts | Where-Object route -eq 'normal-init' | ForEach-Object { $_.clock.ext4 }
+$proof.restarts | Select-Object route,before_bcb,bcb,parent_unchanged
+```
+
+1. The positive receipt is a prerequisite, **not** a boot source. Recheck all reference ranges, the two
+   kernel payloads, trust against the acquired recovery and a fresh synthetic F2FS seed. Enter recovery by
+   virtual key with exactly the same signed archive **only after** a successful no-update normal boot
+   in a sibling of the cut on the new seed. No guest patch, debugger, clock change or host updater.
+2. After the first 15 direct targets, pause at the first observation of at least 8 MiB of SD write requests
+   to `super`. Confirm the QMP paused state before `quit`. Reject 32 MiB or more, any late target, guest
+   restart, error or unexpected operation. A pause is **not** a physical loss of power: QEMU can drain I/O.
+3. After close, verify USB read coverage, FAT metadata, both recorders, all early direct payloads, the
+   partial `super` footprint, BCB, GPT and parent links. Replay sectors over the actual parent including
+   overlaps and compare every page touched or allocated in the child, including neighbours and zero clusters.
+   The 192 MiB allocation budget is a guard for this specific early experiment, not a generic replay engine.
+4. With the original USB controller but **no** stick, key press or host BCB edit, boot the frozen state
+   through a new child. A further fresh boot is allowed only after an attributed recovery restart and a
+   checked, closed first restart. Bound the sequence at two starts. Refuse unknown commands, storage activity
+   on USB, unexplained exits and permanent alerts. In recovery only `cache`, `misc`, `uboot_log` are accepted.
+   At **normal** init the acquired p42 also has a pre-existing pending journal transaction. Require exactly
+   the 24 recorded sectors, their order, the existing ext4/JBD2 transaction and counter changes, no erase,
+   and an independently predicted **complete 16 MiB volume** on each boot. Use the two actual ext4 clock
+   samples from the same closed guest, never the later message second. An incomplete observation fails. Keep raw A/B equality (`metadata.same_as_control`) visible even if different clock values
+   are proven. Reject any other A/B difference. `housekeeping_only` is still false on this normal startup.
+   No general p42 exclusion; this is a V3 bench-specific test, not an assumption about real clocks. Unexpected
+   `prodnv` changes are analysed, **not** exempted. Recheck every ancestor and the no-update sibling.
+5. Read `cut.sectors`, `cut.net_target_changes` and each restart's `route`, `targets_touched`, `bcb`, `mounts`
+   and `requester` where present. Requested bytes, recorded sectors, distinct sectors and net differences are
+   different measurements. A normal route requires the original chain, both Android init stages, SELinux and
+   the three logical mounts. It does not establish launcher usability, auto-repair, rollback or safe flashing.
+
+`observed=true` describes the checked **route**, not a completed update. The measured case was a
+package-less retry, cleared BCB, then normal init without any payload repair. See the [P3.4 audit](../../Documentation/BOOT_CHAIN_AUDIT.md)
+for both rejected preliminary comparisons, the fresh control, and the clock-specific evidence.
+
+Never publish the working directory: even an apparently small write log or a frozen top can contain private
+firmware. Never boot an incomplete child directly, open a live layer for writing or edit a report to resume.
+
+### Keep the actual cut USB medium through both cold observations (P3.5)
+
+This is a **paired** comparison, not another install on a new stick. Requirements: the completed positive
+P3.3 `$trial`, the completed paired P3.4 `$cut` (including the kernel clock evidence) and their unchanged
+private backing chains, write recorders and traces. Use the same PowerShell definitions as above and
+at least 35 GiB of free private space. Do not supply a path to a physical device. Each command needs a
+new output directory and exclusive use of the bench.
+
+```powershell
+if (Get-Process -Name 'qemu*' -ErrorAction SilentlyContinue) { throw 'another emulator is active' }
+python -B -m unittest Tests.run.RetainedUsbTests Tests.run.InterruptedOtaTests Tests.run.StockOtaTests
+if ($LASTEXITCODE) { throw 'offline USB and OTA tests failed' }
+$held = Join-Path $tmp ('p35-' + [guid]::NewGuid().ToString('N'))
+$port = Join-Path $tmp ('p35-port-' + [guid]::NewGuid().ToString('N'))
+python -B -u Emulation/QEMU/ota_retained.py --exe $diag --ota $ota --openssl $ssl --control $trial --interrupted $cut --output $held
+if ($LASTEXITCODE) { throw 'keep the closed trial and review its receipts' }
+$proof = Get-Content -Raw (Join-Path $held 'report.json') | ConvertFrom-Json
+$proof.restarts | Select-Object route,before_bcb,bcb,role,access,targets_touched
+$proof.comparison_clock_policy
+$proof.restarts | Where-Object route -eq 'normal-init' | ForEach-Object { $_.clock.ext4 }
+# Independent read-only audit for a closed recovery-reboot followed by normal-init:
+python -B -u Emulation/QEMU/ext4_clock.py $held
+if ($LASTEXITCODE) { throw 'timing and storage could not be reverified' }
+python -B -u Emulation/QEMU/ota_retained.py --exe $exe --ota $ota --openssl $ssl --control $trial --interrupted $cut --output $port --port-control
+if ($LASTEXITCODE) { throw 'independent port check failed' }
+(Get-Content -Raw (Join-Path $port 'report.json') | ConvertFrom-Json).port_control
+```
+
+- The harness rechecks the private signatures and digests, all recorded V3 ranges and the control receipts.
+  It reconciles the original cut and the two **absent** cold traces again. The small archived USB top was
+  retained by P3.4 after an unclean guest exit. It has to be read over the verified original backing bytes.
+  The clean lower level alone is **not** the trial medium. The full 3 GiB closed view must reproduce both
+  the recorded FAT dirty bit and access date, file data and free space. Do not reformat, repair or mount it.
+- For the **retained** arm start a fresh eMMC child of that exact cut with normal GPIOs and no BCB edit.
+  Port 1 has a new writable USB child on that exact full view. After a verified guest restart, the next
+  eMMC and USB children inherit the immediately preceding closed results, not the clean pre-install seed.
+  USB device/controller runtime state is cold on every power-up; this is not a continuous powered-bus model.
+- Distinguish QOM attachment and the writable recorder from MUSB host requests, connect indication, actual
+  enumeration, tagged SCSI/CSW transfers, distinct file sectors read and actual eMMC writes. Reads alone
+  would not prove execution. An empty block log is not enough: without submitted writes, require a full
+  view comparison and no child data allocation. No rewriting of the package, request or FAT at startup.
+  An unexpected target change or protocol fault warrants a separate investigation, not an automatic PASS.
+- `--port-control` is intentionally separate: QTest runs the controller, **not** the guest. Its host-role
+  stimulus is never sent to Android. It checks device enumeration, readiness, capacity and samples from
+  metadata and the archive via READ(10), not Android package selection or installation. It cannot produce a
+  cold-boot success receipt. Raw traces, recorder contents, all backing media and snapshots stay private.
+
+For new P3.4 comparisons the observer logs are included in the checked input set: the P3.5 loader
+rederives each clock from its own trace and compares it with its saved receipt. The only legacy path
+is revalidation of a **previously accepted** uninstrumented P3.4 pair with both old-format clocks and
+empty observation streams. It keeps the strict old check and is identified as `archived-printk-v0`
+in `comparison_clock_policy`. There is no legacy option for a new run, and no upgrade of old FAILs.
+
+The original comparison, the independent USB control and the direct timing results are in the [P3.5 audit](../../Documentation/BOOT_CHAIN_AUDIT.md). The retained medium was attached,
+but neither automatic cold sequence negotiated a storage link. Check `observed`, not just `route`: a
+storage timing failure can occur **after** the two reported boot stages. Preserve failed receipts.
+
+### Inspect the historical second-boundary failure (not a boot command)
+
+Only for a **pre-correction**, complete-probe P3.5 pair which failed with `ambiguous mount second`
+prior to saving its five timestamps: set `$pair` to the existing private evidence directory. The
+controller interval is the host block submission/return, never a measurement of physical NAND durability.
+
+```powershell
+python -B Emulation/QEMU/ext4_clock.py --inspect-straddle $pair
+if ($LASTEXITCODE) { throw 'no independently verified boundary' }
+```
+
+This mode requires a verified predecessor and two unique in-call `log_store` samples on opposite sides
+of the boundary. It refuses a saved clock, a same-second pair, a torn clock latch, an unpaired counter,
+a conflicting sector, or a missing observation. It reconstructs neither a missing mount-return timestamp
+nor missing init times. Exit 0 from the **diagnostic** means the timing and closed transaction agree;
+it is not the exit code of the paired test. The measured case and its limits are in the
+[boot audit](../../Documentation/BOOT_CHAIN_AUDIT.md). Leave the original report unchanged.
+
 ## Tests
 
 `check_boot_chain.py --exe QEMU` checks the devices of `chain=on` and the eMMC clocks with QTest, without firmware: 50

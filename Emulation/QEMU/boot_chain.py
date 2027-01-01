@@ -341,9 +341,23 @@ class Run:
     """One start of the chain in its own folder."""
 
     def __init__(self, folder, options, disk, spl, cpus=1, changes=(), unique_key=UNIQUE_KEY, gpio=GPIO_LEVELS,
-                 used_memory=False, thread=None, log_emmc=False, recovery_usb=None):
+                 used_memory=False, thread=None, log_emmc=False, recovery_usb=None, retained=None):
         usb_args = []
-        if recovery_usb is not None:
+        if retained is not None and recovery_usb != 'after-cut-retained':
+            raise ChainError('retained medium only valid on its own cold path')
+        if recovery_usb in ('after-cut-no-drive', 'after-cut-retained'):
+            # The persisted message, not a key, must select the boot mode on both branches.
+            if (changes or used_memory or cpus != 8 or gpio != GPIO_LEVELS or
+                    unique_key != UNIQUE_KEY or not log_emmc):
+                raise ChainError('post-cut observation needs ordinary GPIOs, eight CPUs and recorded eMMC')
+            if recovery_usb == 'after-cut-retained':
+                from Emulation.QEMU import recovery_ota
+                if (not isinstance(retained, recovery_ota.RetainedMedium) or
+                        retained.package is not getattr(options, 'package', None)):
+                    raise ChainError('retained USB requires a validated post-cut medium')
+            else:
+                usb_args = recovery_usb_args('absent')
+        elif recovery_usb is not None:
             if changes or gpio != {**GPIO_LEVELS, 124: 0} or used_memory or cpus != 8:
                 raise ChainError('recovery USB requires an intact key-entry control with eight CPUs')
             if recovery_usb == 'stock-ota-2026':
@@ -362,6 +376,8 @@ class Run:
             self.usb_medium = recovery_fat.Medium(folder, recovery_usb, disk.tool)
         elif recovery_usb == 'stock-ota-2026':
             self.usb_medium = recovery_ota.Medium(folder, options.package, disk.tool)
+        elif recovery_usb == 'after-cut-retained':
+            self.usb_medium = retained
         if self.usb_medium is not None:
             usb_args = self.usb_medium.args()
         self.folder, self.quiet, self.limit = folder, options.quiet, options.seconds
